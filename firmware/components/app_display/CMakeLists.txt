@@ -1,0 +1,31 @@
+# app_display：LVGL 渲染 + 场景切换（开发文档 §1.2）
+# 分层红线：本组件禁止出现 app_net / app_mqtt（CI check_fw_layering.sh 强制）。
+# disp_policy.c 是纯逻辑（不依赖 LVGL/FreeRTOS），host 单测直接编它。
+# cand_layout.c 已迁 app_core：app_touch 只能依赖 app_core，几何是 display/touch 共享契约。
+# app_display_ui.c 只碰 LVGL 控件，不碰 esp_lcd / board_manager：换屏不该改布局代码。
+# fonts/ 是 lv_font_conv 按项目实际文案裁的字库（生成命令见 fonts/README.md）。
+idf_component_register(
+    SRCS
+        "app_display.c"
+        "app_display_ui.c"
+        "photo_view.c"
+        "disp_policy.c"
+        "fonts/ui_font_20.c"
+        "fonts/ui_font_28.c"
+        "fonts/ui_font_48.c"
+    INCLUDE_DIRS "include"
+    REQUIRES
+        app_core
+        app_ui_model
+        # photo_view.c 只用 cache_load() 读已落盘的 L1：这是**本地只读**依赖，
+        # 不是联网。红线仍是「渲染层不碰 app_net / app_mqtt」，见 check_fw_layering.sh。
+        app_storage
+        esp_board_manager
+        esp_lcd
+        esp_timer
+        freertos
+        heap
+        lvgl__lvgl
+        espressif__esp_lvgl_port
+        espressif__esp_new_jpeg
+)

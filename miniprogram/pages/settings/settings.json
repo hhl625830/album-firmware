@@ -1,0 +1,7 @@
+{
+  "navigationBarTitleText": "设置",
+  "backgroundTextStyle": "dark",
+  "usingComponents": {
+    "privacy-sheet": "/components/privacy-sheet/privacy-sheet"
+  }
+}

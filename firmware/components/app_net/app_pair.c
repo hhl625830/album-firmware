@@ -1,0 +1,218 @@
+/**
+ * app_pair.c — 配对任务（技术方案 §4.6 / 开发文档 §2.2）
+ *
+ * 分工：
+ *   pair_flow.c   纯逻辑：能不能按、能不能发、失败算什么（host 上 99 条断言）
+ *   keypad.c      纯逻辑：键在哪儿、点到哪个
+ *   本文件         把两者接起来：收按键 → 驱动状态机 → 发 claim → 报事件
+ *
+ * 为什么必须有一个独立任务：`net_claim()` 是一次最长 15s 的 HTTPS 往返。
+ * 放在事件分发任务里会把整条总线堵死（音频的 EV_AUDIO_OVERFLOW 都会卡在队尾）；
+ * 放在触摸回调里会让手指抬起后界面冻住。所以按键只走事件（`EV_PAIR_KEY`），
+ * 真正的请求在这个任务里跑。
+ *
+ * 配对成功后任务自杀：设备一辈子只配对一两次，留着 4KB 栈和一个空转循环没有意义。
+ */
+#include "app_net.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+#include "app_core.h"
+#include "keypad.h"
+#include "pair_flow.h"
+
+static const char *TAG = "app_pair";
+
+static pair_flow_t s_flow;
+static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
+static volatile int8_t s_key = -1; /* -1 = 无按键；否则 0~9 / KP_KEY_DEL */
+
+/* 提交闸门：传输失败后不要立刻重试。
+ *
+ * 真机实测（没配网）：输满 6 位 → claim 立即返回 -203 → on_result 把状态退回可提交、
+ * 输入保留 → 下一轮循环又满足条件 → 再失败，5ms 一轮的死循环，CPU0 被这个 prio4
+ * 任务占住。pair_flow 里「网络失败不计数」是对的（不惩罚用户），但**不计数 ≠ 立即重试**：
+ * 节奏是任务的事，状态机不管调度。这里 2s 起、翻倍、封顶 30s；键盘全程可编辑，
+ * 用户删一位重输不会等这个闸门。 */
+static uint32_t s_retry_at_ms;
+static uint32_t s_retry_delay_ms;
+
+/** 把当前状态播报给界面。一条事件带全 state/len/result —— 分开发会因到达顺序不同拼错界面 */
+static void post_progress(void)
+{
+    uint8_t st;
+    uint8_t len;
+    uint8_t rs;
+
+    taskENTER_CRITICAL(&s_lock);
+    st = s_flow.state;
+    len = s_flow.len;
+    rs = s_flow.last_result;
+    taskEXIT_CRITICAL(&s_lock);
+
+    app_event_t ev = {0};
+    ev.id = EV_PAIR_PROGRESS;
+    ev.len = 3;
+    ev.p.raw[0] = st;
+    ev.p.raw[1] = len;
+    ev.p.raw[2] = rs;
+    (void)app_event_post(&ev);
+}
+
+static void on_key(const app_event_t *ev, void *ctx)
+{
+    (void)ctx;
+    if (ev == NULL || ev->id != EV_PAIR_KEY) {
+        return;
+    }
+    /* 只记最后一次按键：用户在 15s 内连按 6 位，中间的被覆盖会不会丢码？
+     * 会 —— 所以按键按下时若已有待处理键，先不覆盖，让任务先消费。
+     * 实际节奏是「一次 HTTP 之外每 200ms 读一次」+ notify 立刻唤醒，
+     * 手指不可能快过这一轮。真要极限连按，丢的那一位用户看得见（格子没填），
+     * 再按一次即可 —— 比在这里排队（需要额外队列与内存）代价小。 */
+    __atomic_store_n(&s_key, (int8_t)ev->p.raw[0], __ATOMIC_RELEASE);
+    (void)app_task_notify(APP_TASK_PAIR);
+}
+
+static void pair_task(void *arg)
+{
+    (void)arg;
+
+    taskENTER_CRITICAL(&s_lock);
+    pair_flow_init(&s_flow);
+    taskEXIT_CRITICAL(&s_lock);
+    post_progress(); /* 未配对 → 屏幕直接进配对场景，不必等第一次按键 */
+
+    for (;;) {
+        const uint32_t now = app_core_uptime_ms();
+
+        /* ---- 1. 消费按键 ---- */
+        const int8_t k = __atomic_exchange_n(&s_key, -1, __ATOMIC_ACQ_REL);
+        if (k >= 0) {
+            bool changed;
+            taskENTER_CRITICAL(&s_lock);
+            const uint8_t len0 = s_flow.len;
+            const uint8_t st0 = s_flow.state;
+            if (keypad_is_digit((uint8_t)k)) {
+                /* 返回值是「刚好输满」，不用它判断是否重画：
+                 * 输满前每一位也要画出来 */
+                (void)pair_flow_digit(&s_flow, (char)('0' + (char)k), now);
+            } else if ((uint8_t)k == KP_KEY_DEL) {
+                (void)pair_flow_backspace(&s_flow, now);
+            }
+            changed = (s_flow.len != len0) || (s_flow.state != st0);
+            const bool incomplete = (s_flow.len < PAIR_CODE_LEN);
+            taskEXIT_CRITICAL(&s_lock);
+            if (incomplete) {
+                /* 用户改了码：退避闸门作废。他要试的是**另一个**码，
+                 * 压着不让发只会让人以为按键没生效 */
+                s_retry_at_ms    = 0U;
+                s_retry_delay_ms = 0U;
+            }
+            if (changed) {
+                post_progress();
+            }
+        }
+
+        /* ---- 2. 时间驱动：锁定到期 / 在途超时 / 空闲清空 ---- */
+        bool ticked;
+        taskENTER_CRITICAL(&s_lock);
+        ticked = pair_flow_tick(&s_flow, now);
+        taskEXIT_CRITICAL(&s_lock);
+        if (ticked) {
+            post_progress();
+        }
+
+        /* ---- 3. 提交（输满自动，没有确认键） ---- */
+        char code[PAIR_CODE_LEN + 1];
+        code[0] = '\0';
+        bool submit = false;
+
+        taskENTER_CRITICAL(&s_lock);
+        uint32_t        wait_ms = 0;
+        if (now >= s_retry_at_ms &&
+            pair_flow_can_submit(&s_flow, now, &wait_ms) == PAIR_SUBMIT_OK) {
+            const char *c = pair_flow_code(&s_flow);
+            if (c != NULL && c[0] != '\0') {
+                snprintf(code, sizeof(code), "%s", c);
+                /* 必须在发请求之前置 CLAIMING：否则这 15s 里用户还能改输入，
+                 * 而回来的结果对应的是改之前的码 */
+                pair_flow_mark_claiming(&s_flow, now);
+                submit = true;
+            }
+        }
+        taskEXIT_CRITICAL(&s_lock);
+
+        if (!submit) {
+            (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(200));
+            continue;
+        }
+
+        post_progress(); /* 屏幕显示「正在配对」，用户知道按键已收下 */
+
+        pair_result_t res = PAIR_RESULT_NET;
+        (void)net_claim(code, NULL, &res); /* 不重试：节奏由 pair_flow 决定 */
+
+        const uint32_t done_ms = app_core_uptime_ms();
+        taskENTER_CRITICAL(&s_lock);
+        pair_flow_on_result(&s_flow, res, done_ms);
+        taskEXIT_CRITICAL(&s_lock);
+        post_progress();
+
+        if (res == PAIR_RESULT_OK) {
+            app_event_t ev = {0};
+            ev.id = EV_PAIR_BOUND;
+            (void)app_event_post(&ev);
+            APP_LOGI(TAG, "bound", "task=self_delete");
+            vTaskDelete(NULL); /* 不返回 */
+        }
+
+        /* 传输失败退避；其它结果（码错/过期/在别处被认领）由 pair_flow 自己计数，
+         * 不需要额外的闸门 —— 那些是要用户重新输入的，压着反而像卡了。 */
+        if (res == PAIR_RESULT_NET) {
+            s_retry_delay_ms = (s_retry_delay_ms == 0U) ? 2000U : (s_retry_delay_ms * 2U);
+            if (s_retry_delay_ms > 30000U) {
+                s_retry_delay_ms = 30000U;
+            }
+            s_retry_at_ms = done_ms + s_retry_delay_ms;
+            APP_LOGW(TAG, "claim_backoff", "wait_ms=%u", (unsigned)s_retry_delay_ms);
+        } else {
+            s_retry_delay_ms = 0U;
+            s_retry_at_ms = 0U;
+        }
+    }
+}
+
+app_err_t net_pair_start(void)
+{
+    /* 幂等：app_main 的 stage 会调一次，网络恢复后也可能再调一次 ——
+     * 重复订阅 + 重复建任务会让同一次按键被两个任务各消费一半，码永远输不满。 */
+    static bool s_started;
+    if (s_started) {
+        return APP_OK;
+    }
+
+    /* 已配对：不起任务，也不进配对场景（否则开机就盖住待机界面） */
+    if (net_is_paired()) {
+        APP_LOGI(TAG, "skip", "reason=already_paired");
+        s_started = true;
+        return APP_OK;
+    }
+
+    const app_err_t err = app_event_subscribe(EV_PAIR_KEY, on_key, NULL);
+    if (err != APP_OK) {
+        APP_LOGE(TAG, "subscribe_fail", "err=%d", (int)err);
+        return err;
+    }
+    if (app_task_create(APP_TASK_PAIR, pair_task, NULL) != APP_OK) {
+        APP_LOGE(TAG, "task_fail", "stage=create");
+        return APP_ERR_NO_MEM;
+    }
+    s_started = true;
+    APP_LOGI(TAG, "started", "code_len=%u", (unsigned)PAIR_CODE_LEN);
+    return APP_OK;
+}

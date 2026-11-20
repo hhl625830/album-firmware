@@ -1,0 +1,69 @@
+<!--
+  gallery.wxml — 全部照片
+
+  数据：GET /v1/assets?limit=30&cursor=…（游标分页，开发文档 §4.2）
+  网格与状态胶囊沿用 home 的规格，保证同一张照片在两处长得一样。
+-->
+<view class="page">
+
+  <!-- ============ 加载中：骨架 ============ -->
+  <block wx:if="{{scene === 'loading'}}">
+    <view class="grid">
+      <view wx:for="{{[1,2,3,4,5,6,7,8,9]}}" wx:key="*this" class="grid-item skeleton"></view>
+    </view>
+  </block>
+
+  <!-- ============ 接口错误 ============ -->
+  <block wx:elif="{{scene === 'error'}}">
+    <view class="card center-block">
+      <text class="block-title">加载失败</text>
+      <text class="block-desc">网络或服务异常，下拉可重试</text>
+      <view class="btn-secondary block-btn" bindtap="retry">重试</view>
+    </view>
+  </block>
+
+  <!-- ============ 空 ============ -->
+  <block wx:elif="{{items.length === 0}}">
+    <view class="card center-block">
+      <text class="block-title">还没有照片</text>
+      <text class="block-desc">传第一张照片，相框就能看到了</text>
+      <view class="btn-primary block-btn" bindtap="goUpload">传照片</view>
+    </view>
+  </block>
+
+  <!-- ============ 正常 ============ -->
+  <block wx:else>
+    <view class="head">
+      <text class="head-count">{{items.length}} 张</text>
+      <text class="head-hint">长按照片可设为相框画面或删除</text>
+    </view>
+
+    <view class="grid">
+      <view
+        wx:for="{{items}}"
+        wx:key="asset_id"
+        class="grid-item"
+        data-index="{{index}}"
+        bindtap="onPreview"
+        bindlongpress="onActions"
+      >
+        <image wx:if="{{item.thumb_url}}" class="grid-img" src="{{item.thumb_url}}" mode="aspectFill" lazy-load />
+        <view wx:else class="grid-img ph"></view>
+
+        <!-- 上传失败的格叠蒙版：眼睛扫过就知道这张不能指望 -->
+        <view wx:if="{{item.badgeKey === 'upload_failed'}}" class="grid-mask"></view>
+        <view class="badge badge-{{item.badgeKey}}">{{item.badgeText}}</view>
+      </view>
+    </view>
+
+    <view class="foot">
+      <text wx:if="{{loadingMore}}" class="foot-text">正在加载…</text>
+      <text wx:elif="{{noMore}}" class="foot-text">没有更多了</text>
+    </view>
+  </block>
+
+  <view class="bottom-gap"></view>
+</view>
+
+<!-- 隐私授权弹窗：本页只读，但「设为相框画面」链路可能触达相册，统一挂上 -->
+<privacy-sheet />

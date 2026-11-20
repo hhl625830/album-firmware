@@ -1,0 +1,25 @@
+# 组件依赖（开发文档 §1.1 / §2.4）
+# 目标板 esp32_s31_korvo1 由 esp_board_manager 描述（display / lcd_touch / audio_codec / fs_sdcard …），
+# 板级参数一律取自 BSP，不在固件里重复写引脚。
+#
+# 版本按 2026-11-15 官方组件注册表核对；升级需同步跑 M0 十项。
+dependencies:
+  idf: ">=6.1"
+
+  espressif/esp_board_manager: "^0.5.0"
+
+  # GT1151 触摸：app_touch 的公开头文件用到 esp_lcd_touch 句柄类型
+  espressif/esp_lcd_touch_gt1151: "^1.1.0"
+
+  # 语音唤醒只用官方 ESP-SR（AFE + WakeNet9），对应 sdkconfig.defaults 的 CONFIG_SR_* 项
+  espressif/esp-sr: "^2.6.2"
+
+  # 屏幕渲染：LVGL 9 + 官方端口。用官方端口而不是自己接 lv_timer_handler：
+  # 它已经处理了 flush 时机、tick 源、LVGL 任务体与 tls，自己再写一遍只会漏掉其中一项。
+  lvgl/lvgl: "^9.6.0"
+  espressif/esp_lvgl_port: "^2.9.0"
+
+  # JPEG 解码：照片是预签名直下的 JPEG，屏幕要的是 RGB565。
+  # 用官方 esp_new_jpeg 而不是自己接 libjpeg-turbo：它在 S31 上有预编译库、
+  # 支持直接输出 RGB565 且能保证 16 字节对齐的 PSRAM 输出。
+  espressif/esp_new_jpeg: "^1"

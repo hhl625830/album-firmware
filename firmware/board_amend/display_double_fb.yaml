@@ -1,0 +1,9 @@
+version: 1.0.0
+# 单帧缓冲时 DMA 正在扫描 fb，CPU 同时往同一块 fb 写，必然撕裂（真机已复现）。
+# num_fbs: 2 后交给 IDF 的双缓冲路径：draw_bitmap 的 buffer 若恰好等于某个 fb 的地址，
+# 驱动不复制、只改 cur_fb_index 并在 VSYNC 里切 DMA link —— 整帧切换，不再半帧撕裂。
+devices:
+  - name: display_lcd
+    config:
+      rgb_panel_config:
+        num_fbs: 2

@@ -1,0 +1,60 @@
+import {
+  Body,
+  Controller,
+  Delete,
+  Get,
+  Param,
+  Post,
+  Query,
+  Req,
+  UseGuards
+} from '@nestjs/common'
+import { CtxRequest, DeviceGuard, SessionGuard, ctxOf } from '../common/auth'
+import { asObject, badRequest, notFound, optString, reqString } from '../common/http'
+import { Layer, isLayer } from '../common/storage'
+import { AssetService } from './asset.service'
+
+@Controller('v1/assets')
+export class AssetController {
+  constructor(private readonly assets: AssetService) {}
+
+  /** 资产列表（游标，不用 offset） */
+  @Get()
+  @UseGuards(SessionGuard)
+  list(@Req() req: CtxRequest, @Query('limit') limit?: string, @Query('cursor') cursor?: string) {
+    const n = limit === undefined ? 20 : Number(limit)
+    if (!Number.isInteger(n) || n <= 0 || n > 50) throw badRequest('INVALID_ARGUMENT', 'limit 必须是 1..50')
+    return this.assets.list(ctxOf(req).householdId, n, cursor || null)
+  }
+
+  @Delete(':assetId')
+  @UseGuards(SessionGuard)
+  remove(@Req() req: CtxRequest, @Param('assetId') assetId: string) {
+    return this.assets.remove(ctxOf(req).householdId, assetId)
+  }
+
+  /** 三层 PUT 完成后回填 etags；服务端按对象实况校验 */
+  @Post(':assetId/confirm')
+  @UseGuards(SessionGuard)
+  confirm(@Req() req: CtxRequest, @Param('assetId') assetId: string, @Body() body: unknown) {
+    const b = asObject(body)
+    const etags = asObject(b.etags, 'etags')
+    return this.assets.confirm(ctxOf(req).householdId, assetId, {
+      upload_id: reqString(b, 'upload_id', 64),
+      etags: {
+        L0: optString(etags, 'L0', 80) || '',
+        L1: optString(etags, 'L1', 80) || '',
+        L2: optString(etags, 'L2', 80) || ''
+      }
+    })
+  }
+
+  /** 设备换短时效 GET 凭证（≤15min） */
+  @Get(':assetId/download-url')
+  @UseGuards(DeviceGuard)
+  downloadUrl(@Req() req: CtxRequest, @Param('assetId') assetId: string, @Query('layer') layer?: string) {
+    const l = layer || 'L1'
+    if (!isLayer(l)) throw notFound('LAYER_NOT_FOUND', '未知层')
+    return this.assets.downloadUrl(ctxOf(req).householdId, assetId, l as Layer)
+  }
+}

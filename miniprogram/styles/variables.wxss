@@ -1,0 +1,74 @@
+/**
+ * variables.wxss — 设计 Token（与 docs/design/设计规范-v1.0.md 一一对应）
+ *
+ * 改色只改这里，不要在各页写死色值。
+ */
+
+page {
+  /* ---- 背景 ---- */
+  --bg-base: #FFFFFF;
+  --bg-grouped: #F2F2F7;
+  --bg-card: #FFFFFF;
+
+  /* ---- 文字 ---- */
+  --text-primary: #1C1C1E;    /* 17.0:1 */
+  --text-secondary: #6C6C70;  /*  5.2:1 */
+  --text-tertiary: #8E8E93;   /*  3.3:1 仅占位符/禁用 */
+  --accent: #0058D0;          /*  6.2:1 */
+
+  /* ---- 按钮 ---- */
+  --btn-primary-bg: #1C1C1E;
+  --btn-primary-text: #FFFFFF;
+
+  /* ---- 语义色（均 ≥5.1:1） ---- */
+  --success: #1D7A33;
+  --warning: #A85B00;
+  --danger: #D70015;
+
+  /* ---- 状态胶囊（home §9） ---- */
+  --status-online-bg: #E8F5EB;
+  --status-online-text: #1D7A33;
+  --status-offline-bg: #F2F2F7;
+  --status-offline-text: #6C6C70;
+  --tag-indexing-bg: #FFF4E5;
+  --tag-indexing-text: #A85B00;
+  --tag-failed-bg: #FDECEE;
+  --tag-failed-text: #D70015;
+  --tag-ready-bg: rgba(0, 0, 0, 0.55);
+  --tag-ready-text: #FFFFFF;
+
+  /* ---- 分隔线 ---- */
+  --separator: #E5E5EA;
+
+  /* ---- 字号 ---- */
+  --font-display: 68rpx;
+  --font-title-1: 56rpx;
+  --font-title-2: 44rpx;
+  --font-title-3: 40rpx;
+  --font-body: 34rpx;
+  --font-callout: 32rpx;
+  --font-subhead: 30rpx;
+  --font-footnote: 26rpx;
+  --font-caption: 24rpx;
+  --font-badge: 22rpx;
+
+  /* ---- 行高 ---- */
+  --lh-display: 80rpx;
+  --lh-title-1: 68rpx;
+  --lh-title-2: 56rpx;
+  --lh-title-3: 52rpx;
+  --lh-body: 48rpx;
+  --lh-callout: 44rpx;
+  --lh-subhead: 42rpx;
+  --lh-footnote: 38rpx;
+  --lh-caption: 34rpx;
+  --lh-badge: 30rpx;
+
+  /* ---- 圆角 ---- */
+  --radius-s: 16rpx;
+  --radius-m: 32rpx;
+  --radius-l: 40rpx;
+
+  /* ---- 间距 ---- */
+  --gap-page: 32rpx;
+}

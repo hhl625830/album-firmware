@@ -1,0 +1,68 @@
+/**
+ * touch_policy.c — 坐标到动作的判据实现
+ *
+ * 纯算术：不读面板、不发事件。命中用 cand_strip_hit（display 画条用的是同一份几何），
+ * 所以「画在哪儿」和「点到哪儿」不可能错位。
+ */
+#include "touch_policy.h"
+
+#include "ui_geom.h"
+
+static touch_action_t mk(touch_act_t act)
+{
+    touch_action_t a;
+    a.act = act;
+    a.index = 0;
+    return a;
+}
+
+touch_action_t touch_policy_tap(const cand_strip_t *strip, int16_t x, int16_t y)
+{
+    const int idx = cand_strip_hit(strip, x, y);
+    if (idx < 0) {
+        return mk(TOUCH_ACT_NONE);
+    }
+    touch_action_t a;
+    a.act = TOUCH_ACT_SELECT;
+    /* 命中返回的已是总下标：这里若再叠加 page*PER_PAGE，就会变成
+     * 「第二页点第 1 格，出来第 6 张」—— 这是最容易犯且最难查的一处。 */
+    a.index = (uint8_t)idx;
+    return a;
+}
+
+touch_action_t touch_policy_swipe(const cand_strip_t *strip,
+                                  int16_t x0, int16_t y0,
+                                  int16_t x1, int16_t y1)
+{
+    if (strip == NULL || !strip->visible || strip->pages <= 1U) {
+        return mk(TOUCH_ACT_NONE); /* 没有条或只有一页：翻不动就别发动作 */
+    }
+
+    /* 起点在候选条上：那是点选区。用户想点第 3 格结果手指滑了一下，
+     * 不该把整个条子翻走。 */
+    if (y0 >= strip->strip_y && y0 < (int16_t)(strip->strip_y + strip->cell_h)) {
+        return mk(TOUCH_ACT_NONE);
+    }
+
+    const int32_t dx = (int32_t)x1 - (int32_t)x0;
+    const int32_t dy = (int32_t)y1 - (int32_t)y0;
+    const int32_t adx = (dx < 0) ? -dx : dx;
+    const int32_t ady = (dy < 0) ? -dy : dy;
+
+    if (adx < CAND_SWIPE_MIN_PX) {
+        return mk(TOUCH_ACT_NONE); /* 太短：手指抖动 */
+    }
+    /* 竖直分量超过水平的一半就不算翻页：斜着划过去多半是想点别的东西。
+     * 用 2*ady > adx 而不是 ady > adx，避免 45° 附近来回跳。 */
+    if (2 * ady > adx) {
+        return mk(TOUCH_ACT_NONE);
+    }
+
+    return mk((dx < 0) ? TOUCH_ACT_PAGE_NEXT : TOUCH_ACT_PAGE_PREV);
+}
+
+bool touch_policy_mic_badge(int16_t screen_w, int16_t screen_h, int16_t x, int16_t y)
+{
+    const cand_rect_t r = ui_mic_badge_rect(screen_w, screen_h);
+    return ui_rect_hit(&r, x, y);
+}

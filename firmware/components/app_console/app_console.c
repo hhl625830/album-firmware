@@ -1,0 +1,544 @@
+/**
+ * app_console.c — 开发用串口控制台实现
+ *
+ * 命令集刻意很小，只覆盖「不这么做就得改代码重烧」的四件事：
+ *   wifi    写入 SSID / 密码（写 NVS，重启生效）
+ *   url     查看 / 切换后端基址（立即生效，无需重启）
+ *   net     一次性状态：online / paired / rssi / ip / base_url / sn
+ *   pair    直接提交 6 位配对码，绕过屏幕键盘 —— 触摸链路还没调好时这是唯一可用的入口
+ *   search  设备侧检索一句话，把「候选条 + 点选」整条路径跑通（不等麦克风）
+ *   mic     麦克风自检：开关与电平。语音链路第一段（ES8389 → I2S → 环形缓冲）
+ *           通不通只能看数字，靠「对着设备说话然后猜采到了没」是最贵的验证方式
+ *   voice   语音链路自检：stat 一次打全「静音四者是否同源」，say 用一句话跑通
+ *           上行 → 检索 → 出图整条路（不等麦克风，也不花 ASR 的钱）
+ *   tap     合成一次点击：候选条命中与点选取图不用手指也能回归
+ *   swipe   合成一次横向滑动：翻页判据同上
+ *   unbind  解绑（清 device_id / secret / token），用于反复验证配对
+ *   reboot  重启
+ *
+ * 不做的事：不解析业务、不打印令牌正文（令牌是凭据，串口日志会被贴进群里）。
+ */
+#include "app_console.h"
+
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#include "sdkconfig.h"
+
+#include "app_core.h"
+#include "app_audio.h"
+#include "app_net.h"
+#include "app_touch.h"
+#include "app_voice.h"
+#include "cand_layout.h"   /* CAND_PANEL_W/H：与 display 画条、touch 命中共用同一对值 */
+
+static const char *TAG = "app_console";
+
+#if CONFIG_APP_DEV_CONSOLE
+
+#include "esp_console.h"
+#include "esp_system.h"
+
+/* pair_result_t → 人读文本。放这里而不是 app_net 里，是因为它只服务调试输出；
+ * 屏幕上的文案另有唯一出处 app_pair_text.h。 */
+static const char *result_name(pair_result_t r)
+{
+    switch (r) {
+    case PAIR_RESULT_OK:            return "OK";
+    case PAIR_RESULT_CODE_NOT_FOUND: return "CODE_NOT_FOUND";
+    case PAIR_RESULT_CODE_USED:      return "CODE_USED";
+    case PAIR_RESULT_CODE_EXPIRED:   return "CODE_EXPIRED";
+    case PAIR_RESULT_RATE_LIMITED:   return "RATE_LIMITED";
+    case PAIR_RESULT_NET:            return "NET";
+    case PAIR_RESULT_MALFORMED:      return "MALFORMED";
+    default:                         return "?";
+    }
+}
+
+static int cmd_wifi(int argc, char **argv)
+{
+    if (argc < 2) {
+        printf("用法: wifi <ssid> [密码]   （空密码=开放网络；重启后生效）\n");
+        printf("      wifi clear          （清凭据，重启进 SoftAP 配网模式）\n");
+        return 1;
+    }
+    if (strcmp(argv[1], "clear") == 0) {
+        const app_err_t err = net_clear_wifi();
+        printf("清 Wi-Fi 凭据 err=%d（重启后进配网模式）\n", (int)err);
+        return (err == APP_OK) ? 0 : 1;
+    }
+    const char *psk = (argc >= 3) ? argv[2] : "";
+    const app_err_t err = net_set_wifi(argv[1], psk);
+    if (err != APP_OK) {
+        printf("写入失败 err=%d（ssid 1~32 字节；密码 8~63 字节或留空）\n", (int)err);
+        return 1;
+    }
+    printf("已写入 NVS: ssid=\"%s\" psk_len=%u\n输入 reboot 生效\n",
+           argv[1], (unsigned)strlen(psk));
+    return 0;
+}
+
+static int cmd_url(int argc, char **argv)
+{
+    if (argc < 2) {
+        printf("base_url=%s\n", net_base_url());
+        return 0;
+    }
+    const app_err_t err = net_set_base_url(argv[1]);
+    if (err != APP_OK) {
+        printf("设置失败 err=%d（须 http(s):// 开头且 <160 字节）\n", (int)err);
+        return 1;
+    }
+    printf("base_url=%s（立即生效，已落 NVS）\n", net_base_url());
+    return 0;
+}
+
+static int cmd_net(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    net_status_t st;
+    if (net_status(&st) != APP_OK) {
+        printf("状态读取失败\n");
+        return 1;
+    }
+    printf("online=%d paired=%d time_valid=%d has_wifi=%d\n",
+           (int)st.online, (int)st.paired, (int)st.time_valid, (int)st.has_wifi);
+    printf("ip=%s rssi=%d\n", st.ip[0] ? st.ip : "-", (int)st.rssi);
+    printf("sn=%s\n", st.sn[0] ? st.sn : "(mac 取不到)");
+    printf("device_id=%s\n", st.device_id[0] ? st.device_id : "-");
+    printf("base_url=%s\n", st.base_url);
+    if (st.prov_active) {
+        printf("prov=ACTIVE ap=%s open http://192.168.4.1/\n", st.ap_ssid);
+    }
+    return 0;
+}
+
+static int cmd_sn(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    const char *sn = net_sn();
+    printf("sn=%s len=%u\n", sn, (unsigned)strlen(sn));
+    return sn[0] ? 0 : 1;
+}
+
+static int cmd_pair(int argc, char **argv)
+{
+    if (argc < 2) {
+        printf("用法: pair <6位配对码>\n");
+        return 1;
+    }
+    if (strlen(argv[1]) != PAIR_CODE_LEN) {
+        printf("配对码必须是 %u 位数字\n", (unsigned)PAIR_CODE_LEN);
+        return 1;
+    }
+    printf("claim 提交中（最长 15s）...\n");
+    pair_result_t res = PAIR_RESULT_NET;
+    const app_err_t err = net_claim(argv[1], NULL, &res);
+    printf("claim err=%d result=%s\n", (int)err, result_name(res));
+    if (res == PAIR_RESULT_OK) {
+        printf("已绑定 device_id=%s\n", net_device_id());
+        return 0;
+    }
+    return 1;
+}
+
+/**
+ * 麦克风自检。
+ *
+ * 语音链路的第一段是「ES8389 → I2S → 环形缓冲」，这一段通不通只能靠数字：
+ * 取到的是静音、是削顶、还是四路 slot 里错位的那一路，波形/电平看一眼就知道，
+ * 而「对着设备喊一句然后猜采到了没」把所有情况都变成同一个结论。
+ *
+ * `mic level` 会独占环形缓冲 —— 验证是人的动作，不会与语音检索并发。
+ */
+static int cmd_mic(int argc, char **argv)
+{
+    if (argc < 2 || strcmp(argv[1], "status") == 0) {
+        printf("voice_muted=%d mic=%s\n", (int)voice_is_muted(),
+               audio_mic_enabled() ? "on" : "off");
+        return 0;
+    }
+
+    /* 开关一律走 voice_set_muted()：静音状态的写者只能有一个（voice），
+     * 控制台直接调 audio_mic_enable() 会造成「硬件开着、UI 说静音」这种双真相。 */
+    if (strcmp(argv[1], "on") == 0 || strcmp(argv[1], "off") == 0) {
+        const bool      on  = (strcmp(argv[1], "on") == 0);
+        const app_err_t err = voice_set_muted(!on);
+        printf("mic %s err=%d voice_muted=%d mic=%s\n", on ? "on" : "off", (int)err,
+               (int)voice_is_muted(), audio_mic_enabled() ? "on" : "off");
+        return (err == APP_OK) ? 0 : 1;
+    }
+
+    if (strcmp(argv[1], "level") == 0) {
+        int ms = (argc >= 3) ? atoi(argv[2]) : 1000;
+        if (ms < 100) {
+            ms = 100;
+        }
+        if (ms > 10000) {
+            ms = 10000;
+        }
+
+        /* 本来静音就临时开，测完还原：不留下「控制台把它打开后忘了关」的状态，
+         * 那会让「上电默认静音」这条契约在真机上悄悄失效 */
+        const bool restore_mute = voice_is_muted();
+        if (restore_mute) {
+            const app_err_t err = voice_set_muted(false);
+            if (err != APP_OK) {
+                printf("开麦失败 err=%d\n", (int)err);
+                return 1;
+            }
+        }
+
+        int16_t   frame[APP_AUDIO_FRAME_SAMPLES_2CH];
+        const int want = ms / (int)APP_AUDIO_FRAME_MS;
+
+        /* 两路分开统计：采集是双麦交织的，把左右混在一起算会掩盖「只有一路在工作」
+         * 这种情况 —— 混算时电平看起来正常，实际 AFE 拿到的是单麦 + 一路静音 */
+        uint32_t peak[APP_AUDIO_CHANNELS]  = {0};
+        uint64_t sumsq[APP_AUDIO_CHANNELS] = {0};
+        uint32_t nsamp = 0;
+        int      got_frames = 0;
+        int      miss = 0;
+
+        printf("采集 %dms（每 100ms 一行）...\n", want * (int)APP_AUDIO_FRAME_MS);
+        for (int i = 0; i < want; i++) {
+            size_t got = 0;
+            if (audio_read_frame(frame, sizeof(frame) / sizeof(frame[0]), &got, 100) != APP_OK) {
+                miss++;
+                continue;
+            }
+            got_frames++;
+            for (size_t k = 0; k < got; k++) {
+                const int32_t  v = frame[k];
+                const uint32_t a = (uint32_t)((v < 0) ? -v : v);
+                const size_t   c = k % APP_AUDIO_CHANNELS;
+                if (a > peak[c]) {
+                    peak[c] = a;
+                }
+                sumsq[c] += (uint64_t)((int64_t)v * v);
+            }
+            nsamp += (uint32_t)(got / APP_AUDIO_CHANNELS);
+            if (((i + 1) % 5) == 0) {
+                uint32_t r0 = 0;
+                uint32_t r1 = 0;
+                if (nsamp > 0U) {
+                    r0 = (uint32_t)sqrtf((float)((double)sumsq[0] / (double)nsamp));
+                    r1 = (uint32_t)sqrtf((float)((double)sumsq[1] / (double)nsamp));
+                }
+                printf("  %4dms  L rms=%5u peak=%5u | R rms=%5u peak=%5u\n",
+                       (i + 1) * (int)APP_AUDIO_FRAME_MS, (unsigned)r0, (unsigned)peak[0],
+                       (unsigned)r1, (unsigned)peak[1]);
+                for (size_t c = 0; c < APP_AUDIO_CHANNELS; c++) {
+                    sumsq[c] = 0;
+                    peak[c]  = 0;
+                }
+                nsamp = 0;
+            }
+        }
+        printf("frames=%d miss=%d\n", got_frames, miss);
+
+        if (restore_mute) {
+            (void)voice_set_muted(true);
+        }
+        return (got_frames > 0) ? 0 : 1;
+    }
+
+    /* 通道扫描：用来确认每一路到底接了什么。真机实测过一件反直觉的事 ——
+     * 单通道打开时电平只有 ~50，双通道打开时两路都 ~11400（同一声源），
+     * 因为 ES8389 每帧送两个槽而 I2S 按单槽打开只截得到一半。
+     * 所以「听起来很小」不一定是增益问题，可能是通道数不符。 */
+    if (strcmp(argv[1], "chans") == 0) {
+        const int ch = (argc >= 3) ? atoi(argv[2]) : (int)APP_AUDIO_MAX_CHANNEL;
+        if (ch < 1 || ch > (int)APP_AUDIO_MAX_CHANNEL) {
+            printf("通道数 1~%u\n", (unsigned)APP_AUDIO_MAX_CHANNEL);
+            return 1;
+        }
+        int ms = (argc >= 4) ? atoi(argv[3]) : 1000;
+        if (ms < 200) {
+            ms = 200;
+        }
+        if (ms > 10000) {
+            ms = 10000;
+        }
+
+        uint32_t        rms[APP_AUDIO_MAX_CHANNEL] = {0};
+        const app_err_t err = audio_mic_scan((uint8_t)ch, (uint32_t)ms, rms);
+        printf("scan ch=%d %dms err=%d\n", ch, ms, (int)err);
+        if (err == APP_OK) {
+            for (int c = 0; c < ch; c++) {
+                printf("  ch%d rms=%5u\n", c, (unsigned)rms[c]);
+            }
+        }
+        return (err == APP_OK) ? 0 : 1;
+    }
+
+    printf("用法: mic [status|on|off|level [ms]|chans [n] [ms]]\n");
+    return 1;
+}
+
+/**
+ * `voice stat` — 一次打全语音域的可观测状态。
+ *
+ * 存在的理由：静音这件事有四个载体（意图 / 硬件 / 运行时快照 / AFE 是否在跑），
+ * 而用户报的那句「喊它没反应」在任何单一载体上都看不出问题 —— 只能四个一起看。
+ * 另外把**角标矩形**打出来：配合 `tap <x> <y>` 就能不用手指验「点角标切静音」。
+ */
+static void voice_print_stat(void)
+{
+    voice_status_t vs;
+    memset(&vs, 0, sizeof(vs));
+    const app_err_t err = voice_status(&vs);
+
+    static const char *kState[] = { "IDLE", "LISTENING", "RECORDING", "BUSY", "HOLD" };
+    const char *st = (vs.state < (uint8_t)(sizeof(kState) / sizeof(kState[0])))
+                         ? kState[vs.state] : "?";
+
+    printf("voice err=%d started=%d muted=%d mic=%s state_muted=%d mic_fault=%d auto_muted=%d\n",
+           (int)err, (int)vs.started, (int)vs.muted, vs.mic_enabled ? "on" : "off",
+           (int)vs.state_muted, (int)vs.mic_fault, (int)vs.auto_muted);
+    printf("  sm=%s rec=%uB/%ums speech=%ums silent=%ums buf=%u(%s)\n", st,
+           (unsigned)vs.rec_bytes, (unsigned)vs.rec_ms, (unsigned)vs.speech_ms,
+           (unsigned)vs.silent_ms, (unsigned)vs.buf_cap, vs.buf_ok ? "ok" : "missing");
+
+    /* 四者同源判定。这不是"再多打一行"，而是把**这一条**契约变成可执行的自检：
+     * 意图（muted）与硬件（mic）必须相反；快照（state_muted）必须等于意图。
+     * 三者任一不等就是有写者绕过了 app_state_set_muted / voice_set_muted。 */
+    const bool consistent = (vs.muted == vs.state_muted) && (vs.mic_enabled != vs.muted);
+    printf("  consistent=%s  (muted==state_muted && mic!=muted)\n",
+           consistent ? "YES" : "NO ← 有写者绕过了 voice_set_muted");
+
+    const cand_rect_t br = ui_mic_badge_rect(CAND_PANEL_W, CAND_PANEL_H);
+    printf("  badge=(%d,%d,%dx%d) hint=横条文案见 DISP_STR_MUTE；tap %d %d 可切静音\n",
+           (int)br.x, (int)br.y, (int)br.w, (int)br.h,
+           (int)(br.x + br.w / 2), (int)(br.y + br.h / 2));
+
+    app_state_t sst;
+    if (app_state_get(&sst) == APP_OK) {
+        printf("  counters wake=%u ignored=%u asr_empty=%u asr_ms_sum=%u search_ms_sum=%u "
+               "e2e_ms_sum=%u e2e_n=%u\n",
+               (unsigned)sst.counter[STATE_COUNTER_WAKE],
+               (unsigned)sst.counter[STATE_COUNTER_WAKE_IGNORED_BUSY],
+               (unsigned)sst.counter[STATE_COUNTER_ASR_EMPTY],
+               (unsigned)sst.counter[STATE_COUNTER_ASR_MS_SUM],
+               (unsigned)sst.counter[STATE_COUNTER_SEARCH_MS_SUM],
+               (unsigned)sst.counter[STATE_COUNTER_E2E_MS_SUM],
+               (unsigned)sst.counter[STATE_COUNTER_E2E_N]);
+        printf("  scene=%u net_up=%d paired=%d online=%d\n", (unsigned)sst.scene,
+               (int)sst.net_up, (int)net_is_paired(), (int)net_is_online());
+    }
+}
+
+static int cmd_voice(int argc, char **argv)
+{
+    if (argc < 2 || strcmp(argv[1], "stat") == 0) {
+        voice_print_stat();
+        return 0;
+    }
+
+    if (strcmp(argv[1], "say") == 0) {
+        if (argc < 3) {
+            printf("用法: voice say <一句话>   （走文字入口：等价于说同一句话，不花 ASR 的钱）\n");
+            return 1;
+        }
+        char   text[256];
+        size_t o = 0;
+        text[0] = '\0';
+        for (int i = 2; i < argc; i++) {
+            const int n = snprintf(text + o, sizeof(text) - o, "%s%s", (i > 2) ? " " : "", argv[i]);
+            if (n <= 0 || (size_t)n >= sizeof(text) - o) {
+                printf("语句过长（上限 255 字节）\n");
+                return 1;
+            }
+            o += (size_t)n;
+        }
+        const app_err_t err = voice_submit_text(text);
+        printf("voice say err=%d（offline=%d paired=%d）\n", (int)err, (int)net_is_online(),
+               (int)net_is_paired());
+        return (err == APP_OK) ? 0 : 1;
+    }
+
+    printf("用法: voice [stat | say <一句话>]\n");
+    return 1;
+}
+
+static int cmd_search(int argc, char **argv)
+{
+    if (argc < 2) {
+        printf("用法: search <关键词> [更多词...]   （走设备侧检索，等价于说一句话）\n");
+        return 1;
+    }
+
+    /* 多个参数拼回一句：串口上不值得为带空格的句子教用户记引号规则 */
+    char   text[256];
+    size_t o = 0;
+    text[0] = '\0';
+    for (int i = 1; i < argc; i++) {
+        const int n = snprintf(text + o, sizeof(text) - o, "%s%s", (i > 1) ? " " : "", argv[i]);
+        if (n <= 0 || (size_t)n >= sizeof(text) - o) {
+            printf("关键词过长（上限 255 字节）\n");
+            return 1;
+        }
+        o += (size_t)n;
+    }
+
+    /* 先发 START 再发结果：候选表与场景都靠这条事件复位。
+     * 反过来做的话，「正在查找」会在结果到达之后才亮起来。 */
+    (void)app_search_publish_start();
+
+    app_search_result_t r;
+    memset(&r, 0, sizeof(r));
+    const app_err_t err = net_search(text, APP_SEARCH_MAX, "text", &r);
+
+    if (err == APP_ERR_NOT_FOUND) {
+        (void)app_search_publish_not_found();
+        printf("没有匹配：「%s」\n", text);
+        return 0;
+    }
+    if (err != APP_OK) {
+        printf("检索失败 err=%d（offline=%d paired=%d）\n", (int)err,
+               (int)net_is_online(), (int)net_is_paired());
+        return 1;
+    }
+
+    const app_err_t perr = app_search_publish_result(&r);
+    if (perr != APP_OK) {
+        /* 句柄池 4 槽：并发检索把槽占满时才会到这里。不静默 —— 屏上会停在「正在查找」 */
+        printf("事件投递失败 err=%d（句柄池满，稍后重试）\n", (int)perr);
+        return 1;
+    }
+
+    printf("count=%u degraded=%u\n", (unsigned)r.count,
+           (unsigned)((r.flags & APP_SEARCH_FLAG_DEGRADED) ? 1U : 0U));
+    for (uint8_t i = 0; i < r.count; i++) {
+        printf("  [%u] %s\n", (unsigned)i, r.asset_id[i]);
+    }
+    return 0;
+}
+
+/**
+ * 合成一次手势（tap / swipe）。
+ *
+ * 为什么控制台要管触摸：候选条与翻页的判据在 touch_policy 里，而验证它需要
+ * 「按下 → 抬起」的一对坐标。没有这入口时，任何一次回归都得靠手指点，
+ * 也就意味着夜间改完代码没法自测 —— 只能等人在设备前面。
+ *
+ * 走的是**真实入口** touch_handle_gesture()，不是绕过判据直接发事件：
+ * 这样测到的就是用户手指会走的那条路（含场景判断、几何命中、页码迁移）。
+ */
+static int cmd_tap(int argc, char **argv)
+{
+    if (argc < 3) {
+        printf("用法: tap <x> <y>   （按下点=抬起点，走真实手势入口）\n");
+        return 1;
+    }
+    const int x = atoi(argv[1]);
+    const int y = atoi(argv[2]);
+    const app_err_t err = touch_handle_gesture((int16_t)x, (int16_t)y, (int16_t)x, (int16_t)y);
+    printf("tap x=%d y=%d err=%d\n", x, y, (int)err);
+    return (err == APP_OK) ? 0 : 1;
+}
+
+static int cmd_swipe(int argc, char **argv)
+{
+    if (argc < 5) {
+        printf("用法: swipe <x0> <y0> <x1> <y1>   （翻页：横向位移 ≥48px）\n");
+        return 1;
+    }
+    const int x0 = atoi(argv[1]);
+    const int y0 = atoi(argv[2]);
+    const int x1 = atoi(argv[3]);
+    const int y1 = atoi(argv[4]);
+    const app_err_t err = touch_handle_gesture((int16_t)x0, (int16_t)y0, (int16_t)x1, (int16_t)y1);
+    printf("swipe %d,%d -> %d,%d err=%d\n", x0, y0, x1, y1, (int)err);
+    return (err == APP_OK) ? 0 : 1;
+}
+
+static int cmd_unbind(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    const app_err_t err = net_clear_credentials();
+    printf("已清除凭据 err=%d，输入 reboot 后回到配对页\n", (int)err);
+    return (err == APP_OK) ? 0 : 1;
+}
+
+static int cmd_reboot(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    printf("重启中...\n");
+    fflush(stdout);
+    esp_restart();
+    return 0;
+}
+
+static const esp_console_cmd_t s_cmds[] = {
+    { .command = "wifi",   .help = "写 Wi-Fi 凭据到 NVS（重启生效）", .func = cmd_wifi },
+    { .command = "url",    .help = "查看/设置后端基址（立即生效）",   .func = cmd_url },
+    { .command = "net",    .help = "联网与配对状态",                 .func = cmd_net },
+    { .command = "sn",     .help = "本机序列号",                     .func = cmd_sn },
+    { .command = "pair",   .help = "直接提交 6 位配对码",            .func = cmd_pair },
+    { .command = "search", .help = "设备侧检索（等价于说一句话）",    .func = cmd_search },
+    { .command = "mic",    .help = "麦克风自检：status/on/off/level", .func = cmd_mic },
+    { .command = "voice",  .help = "语音链路自检：stat / say <一句话>", .func = cmd_voice },
+    { .command = "tap",    .help = "合成一次点击（验证候选条命中）",  .func = cmd_tap },
+    { .command = "swipe",  .help = "合成一次滑动（验证翻页）",        .func = cmd_swipe },
+    { .command = "unbind", .help = "清除设备凭据（解绑）",            .func = cmd_unbind },
+    { .command = "reboot", .help = "重启",                           .func = cmd_reboot },
+};
+
+app_err_t console_init(void)
+{
+    esp_console_repl_t *repl = NULL;
+
+    esp_console_repl_config_t rc = ESP_CONSOLE_REPL_CONFIG_DEFAULT();
+    rc.prompt = "album>";
+    rc.max_cmdline_length = 160;
+    rc.task_stack_size = 5120;   /* linenoise 自身的缓冲 + printf 格式化余量 */
+    rc.task_priority = 1;        /* 低于任务表里所有业务任务（最低 ota=2） */
+    rc.task_core_id = 0;         /* 非实时域统一在核 0 */
+    rc.max_history_len = 32;     /* 只存在 RAM：linenoise 对 len<1 直接返回失败，不能填 0 */
+    rc.history_save_path = NULL; /* 不做历史持久化：不想为它挂一个文件系统 */
+
+    esp_console_dev_uart_config_t hw = ESP_CONSOLE_DEV_UART_CONFIG_DEFAULT();
+    hw.channel = 0;
+    hw.baud_rate = 115200;
+
+    esp_err_t err = esp_console_new_repl_uart(&hw, &rc, &repl);
+    if (err != ESP_OK) {
+        APP_LOGE(TAG, "repl_fail", "err=%d", (int)err);
+        return APP_ERR_INVALID_STATE;
+    }
+
+    (void)esp_console_register_help_command();
+    for (size_t i = 0; i < sizeof(s_cmds) / sizeof(s_cmds[0]); i++) {
+        err = esp_console_cmd_register(&s_cmds[i]);
+        if (err != ESP_OK) {
+            APP_LOGE(TAG, "cmd_fail", "name=%s err=%d", s_cmds[i].command, (int)err);
+            return APP_ERR_INVALID_STATE;
+        }
+    }
+
+    err = esp_console_start_repl(repl);
+    if (err != ESP_OK) {
+        APP_LOGE(TAG, "start_fail", "err=%d", (int)err);
+        return APP_ERR_INVALID_STATE;
+    }
+
+    APP_LOGI(TAG, "repl_ready", "port=uart0 cmds=%u", (unsigned)(sizeof(s_cmds) / sizeof(s_cmds[0])));
+    return APP_OK;
+}
+
+#else /* !CONFIG_APP_DEV_CONSOLE */
+
+app_err_t console_init(void)
+{
+    APP_LOGW(TAG, "disabled", "reason=config");
+    return APP_ERR_NOT_SUPPORTED;
+}
+
+#endif

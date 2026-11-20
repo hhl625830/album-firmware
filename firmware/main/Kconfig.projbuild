@@ -1,0 +1,15 @@
+menu "Album firmware"
+
+    config APP_DEV_CONSOLE
+        bool "开发用串口控制台（UART0）"
+        default y
+        help
+            在 UART0 上开一个 REPL，提供 wifi / url / net / sn / pair / unbind / reboot
+            命令。用于 HIL 阶段写入 Wi-Fi 凭据、切换后端地址、绕过屏幕键盘提交配对码。
+
+            它能在不接线、不改代码的前提下把设备联到云端，因此开发期默认开启。
+            **正式发布固件必须关掉**：任何能接触串口的人都可以改后端地址和解绑设备。
+            y → app_console 提供完整实现
+            n → app_console 只剩空实现（装配顺序不变，日志里留一条 degraded）
+
+endmenu

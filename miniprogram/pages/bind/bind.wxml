@@ -1,0 +1,90 @@
+<!--
+  bind.wxml — 连接相框（小程序出码 / 相框输码）
+
+  契约：POST /v1/devices/claim-code 生成 6 位码（TTL 600s）→ 相框 POST /v1/devices/claim 消费 → 首页 devices 出现。
+  页面不参与 claim 本身（那是设备端匿名请求），只负责「把码清楚地给人看」+ 轮询确认绑定结果。
+-->
+<view class="page">
+
+  <!-- ============ 出码中：骨架，不转圈 ============ -->
+  <block wx:if="{{scene === 'loading'}}">
+    <view class="hero">
+      <view class="sk-title skeleton"></view>
+      <view class="sk-desc skeleton"></view>
+    </view>
+    <view class="code-card">
+      <view class="code-row">
+        <view wx:for="{{[1,2,3,4,5,6]}}" wx:key="*this" class="code-cell skeleton"></view>
+      </view>
+    </view>
+  </block>
+
+  <!-- ============ 出码失败 ============ -->
+  <block wx:elif="{{scene === 'error'}}">
+    <view class="hero">
+      <text class="hero-title">配对码没有生成</text>
+      <text class="hero-desc">{{errorText}}</text>
+    </view>
+    <view class="btn-secondary full-btn" bindtap="regenerate">再试一次</view>
+  </block>
+
+  <!-- ============ 绑定成功 ============ -->
+  <block wx:elif="{{scene === 'bound'}}">
+    <view class="hero">
+      <text class="hero-title">相框已连接</text>
+      <text class="hero-desc">{{deviceName}} 已经加入这个家，可以开始传照片了</text>
+    </view>
+    <!-- 语音上云告知（PRD Q3）：配对后默认开麦，必须在配对流程里明确告知 -->
+    <view class="tip">
+      <text class="tip-text">相框支持语音找照片：唤醒后麦克风会拾音，你说的话会加密上传到云端识别；可随时在相框右上角一键静音。</text>
+    </view>
+    <view class="btn-primary full-btn" bindtap="finish">开始传照片</view>
+  </block>
+
+  <!-- ============ 出码完成：等待相框输入 ============ -->
+  <block wx:else>
+    <view class="hero">
+      <text class="hero-title">连接相框</text>
+      <text class="hero-desc">在相框屏幕上输入下面这六个数字</text>
+    </view>
+
+    <!-- 码卡：整块可点，点了复制（长辈手动输 6 位容易错位，复制是兜底） -->
+    <view class="code-card {{expired ? 'is-expired' : ''}}" bindtap="copyCode">
+      <view class="code-row">
+        <view wx:for="{{digits}}" wx:key="i" class="code-cell">
+          <text class="code-char">{{item.c}}</text>
+        </view>
+      </view>
+      <text class="code-hint">{{expired ? '这串数字已失效' : countdownText + ' 内有效'}}</text>
+    </view>
+
+    <view wx:if="{{expired}}" class="btn-secondary full-btn" bindtap="regenerate">重新生成</view>
+
+    <!-- 步骤：编号用实心圆点，不用图标，避免加载态 -->
+    <view class="steps">
+      <view class="step">
+        <view class="step-no"><text class="step-no-text">1</text></view>
+        <text class="step-text">相框开机后，屏幕上会出现「输入配对码」</text>
+      </view>
+      <view class="step">
+        <view class="step-no"><text class="step-no-text">2</text></view>
+        <text class="step-text">把这六个数字逐个输进去</text>
+      </view>
+      <view class="step">
+        <view class="step-no"><text class="step-no-text">3</text></view>
+        <text class="step-text">相框提示连接成功，这个页面会自动跳转</text>
+      </view>
+    </view>
+
+    <view class="waiting">
+      <view class="waiting-dot"></view>
+      <text class="waiting-text">{{waitingText}}</text>
+    </view>
+
+    <view class="tip">
+      <text class="tip-text">一个配对码只能用一次。输错了就在相框上重新输，不用回这里重新生成。</text>
+    </view>
+  </block>
+
+  <view class="bottom-gap"></view>
+</view>

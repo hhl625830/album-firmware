@@ -1,0 +1,1 @@
+{"turn_id":"8ac097c4-3ceb-4c30-9442-345c68a0c323","transcript":"","asr":{"status":"empty","ms":0,"provider":"mock"},"result":{"status":"not_found","engine":"stub-recent","items":[]},"latency_ms":{"asr":0,"search":0,"total":0}}

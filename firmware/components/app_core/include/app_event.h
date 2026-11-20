@@ -1,0 +1,155 @@
+/**
+ * app_event.h — 事件总线契约（开发文档 §2.2）
+ *
+ * 全工程唯一跨域通信通道：
+ *   - 队列深度 32，事件体 ≤32 字节；
+ *   - 队列满时丢事件并计数（app_event_dropped_count），绝不阻塞生产者（音频路径尤其）；
+ *   - 大数据（照片、ASR 文本）只传引用计数句柄，不传裸指针、不传栈地址；
+ *   - 事件 ID 顺序即 ABI，只允许在 EV_AUDIO_OVERFLOW 之后、EV_ID_MAX 之前追加。
+ *
+ * 订阅回调运行在 app_core 的分发任务里，禁止在回调内做阻塞 IO / 网络 / 大块分配。
+ */
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#include "app_err.h"
+#include "app_ref.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef enum {
+    EV_NET_UP = 0,
+    EV_NET_DOWN,
+    EV_NET_PROV_NEEDED,
+    EV_VOICE_WAKE,
+    EV_VOICE_LISTENING,
+    EV_VOICE_ASR_TEXT,
+    EV_VOICE_MUTED,
+    EV_SEARCH_START,
+    EV_SEARCH_RESULT,
+    EV_SEARCH_NOT_FOUND,
+    EV_SEARCH_DEGRADED,
+    EV_PHOTO_READY,
+    EV_PHOTO_FAIL,
+    EV_CACHE_EVICT,
+    EV_CACHE_LOW_SPACE,
+    /* 命令主链路（轮询 → 执行 → ack）在 app_photo 域内闭环，不经过事件总线：
+     * 对外只有结果（EV_PHOTO_READY / EV_PHOTO_FAIL）。这一条是给加速器用的
+     * 「有命令，立刻拉一次」提示 —— MQTT 只做加速，丢了也不影响正确性。 */
+    EV_CMD_NUDGE,
+    EV_OTA_AVAILABLE,
+    EV_OTA_PROGRESS,
+    EV_OTA_FAILED,
+    EV_AUDIO_OVERFLOW,
+    EV_SD_FAULT,
+    /* 配对：进度事件一条带全（状态/位数/上次结果），避免三条事件乱序拼出错误界面。
+     * p.raw[0]=pair_state_t p.raw[1]=已输入位数 p.raw[2]=pair_result_t */
+    EV_PAIR_PROGRESS,
+    EV_PAIR_BOUND,     /* 已拿到凭据：其他域（如命令轮询）据此开始工作 */
+    /* 用户在候选条上点了第 N 张：p.raw[0] = **总下标**（不是页内下标）。
+     * 事件只表达「想看这张」，取图与上屏仍归 app_photo —— 下标要由收到事件的域
+     * 用 app_cand 解析成 asset_id，因为候选表可能已被新一轮检索替换。 */
+    EV_UI_SELECT,
+    /* 屏上即将换图但还没画出来：ui_model 据此画占位，而不是留着上一张。
+     * 没有它，用户点完候选要盯着旧图等 1~3 秒下载，这与「点了没反应」无法区分。 */
+    EV_PHOTO_LOADING,
+    /* 配对键盘的一次按键：p.raw[0] = 键值（0~9 / KP_KEY_DEL）。
+     * 只送「按了什么」，不理解「现在能不能按」—— 闸门在 pair_flow 里，
+     * 否则触摸层要复制一套状态判断，两边迟早不一致。 */
+    EV_PAIR_KEY,
+    /* 上一次升级未完成，bootloader 已把设备退回旧版本。
+     * 由「当前运行的镜像状态 == ABORTED/INVALID」推出，而不是靠新镜像自己上报 ——
+     * 那个镜像已经跑不起来了，没机会说话。 */
+    EV_OTA_ROLLED_BACK,
+    /* ================= v1.1 语音链路：只追加，既有值不变（ABI 安全） ================= */
+    /* 请求切换静音。发者：app_touch（点角标）/ app_console（mic on|off）。
+     * 收者：**只有 app_voice**（静音的唯一写者），且它只在事件回调里置标志 +
+     * app_task_notify()，真正的 audio_mic_enable() 在自己任务里做（回调有 5ms 期限）。
+     * 丢了会怎样：用户点了角标没反应 —— 只能再点一次，不会产生错误状态。 */
+    EV_VOICE_MUTE_TOGGLE,
+    /* VAD 起音（已进入 RECORDING）。发者：app_voice。收者：app_ui_model。
+     * 与 EV_VOICE_WAKE 分开是因为副行文案不同（「我在听」vs「说完等一下」）。
+     * 丢了会怎样：屏上停在「我在听」，录音本身继续，出图不受影响。 */
+    EV_VOICE_RECORDING,
+    /* 本轮结束（触摸取消 / 误唤醒超时 / 失败态驻留结束）。发者：app_voice。
+     * 收者：app_ui_model —— 它据此回「本轮开始前那张照片」（cur_asset_id 非空时
+     * 切 SCENE_PHOTO，为空才回 SCENE_IDLE）。丢了会怎样：屏上停在错误/思考态，
+     * 直到下一次唤醒才恢复，所以这条是「不许丢」的那一类，但仍是值事件（无载荷）。 */
+    EV_VOICE_IDLE,
+    /* 没听清（ASR 空文本 / 超时 / 上游 5xx）—— PRD 文案 #6。
+     * 发者：app_voice（voice_uplink 分类后）。收者：app_ui_model。
+     * 丢了会怎样：用户看不到「请再说一次」，只能自己猜 → 与 ERR_NET 合并成同一条
+     * 用户体验上的失败，可接受但不理想。 */
+    EV_VOICE_ERR_ASR,
+    /* 网络不太好（上传/检索超时、5xx、429、401）—— PRD 文案 #7。
+     * 发者：app_voice。收者：app_ui_model。丢了会怎样：同 EV_VOICE_ERR_ASR。 */
+    EV_VOICE_ERR_NET,
+    /* 没有联网（唤醒命中的第一时间判出 net_is_online() 为假）—— PRD 文案 #8。
+     * 发者：app_voice（此时**不录音、不上传**）。收者：app_ui_model。
+     * 丢了会怎样：用户对着没网的设备说完整句，白等一轮才失败。 */
+    EV_VOICE_OFFLINE,
+    EV_ID_MAX
+} app_event_id_t;
+
+#define APP_EVENT_PAYLOAD_BYTES 20
+
+typedef struct {
+    app_event_id_t id;
+    uint16_t       len;   /* p.raw 有效字节数 */
+    uint16_t       seq;   /* 生产者序号，丢事件时用于定位 */
+    uint32_t       ts_ms; /* esp_timer 毫秒时基，由 post 覆写 */
+    union {
+        uint32_t u32;
+        int32_t  i32;
+        void    *ptr;     /* 仅限引用计数句柄 */
+        uint8_t  raw[APP_EVENT_PAYLOAD_BYTES];
+    } p;
+} app_event_t;
+
+/*
+ * 设备侧（32 位指针）必须 ≤32 字节：id4 + len2 + seq2 + ts4 + payload20 = 32，卡满。
+ * ⚠️ 64 位宿主上 union 含 `void *ptr` → 对齐升到 8，整个结构体变成 40 字节。
+ * 这是平台差异不是设计超标，所以断言只在设备侧生效 —— 否则引用 app_event.h 的
+ * host 单测（如 t_disp_policy）会在编译期直接失败，而设备固件其实是对的。
+ */
+_Static_assert(sizeof(void *) > 4 || sizeof(app_event_t) <= 32,
+               "事件体必须 ≤32 字节（§2.2，仅设备侧约束）");
+
+typedef void (*app_event_handler_t)(const app_event_t *ev, void *ctx);
+
+/* 内部：由 app_core_init() / app_core_start() 调用，业务组件不得直接调 */
+app_err_t app_event_platform_init(void);
+app_err_t app_event_platform_start(void);
+
+app_err_t app_event_post(const app_event_t *ev);
+app_err_t app_event_subscribe(app_event_id_t id, app_event_handler_t fn, void *ctx);
+
+/* ---------------------------------------------------------------------------
+ * 数据面：句柄事件（技术方案 §4.2.4 通道二）
+ *
+ * 只允许 EV_VOICE_ASR_TEXT / EV_SEARCH_RESULT 走这条路：这两条丢了用户看得见
+ * （「说了话，相框永远在想」），所以用独立 8 深队列，队列满时返回 BUSY 让生产者
+ * 明确失败，而不是像控制面那样静默丢弃。
+ *
+ * 所有权：post 成功后句柄归总线，分发完由总线 release()，调用方不得再用；
+ * 订阅者要跨回调持有必须自行 app_ref_acquire()。post 失败时调用方负责 release。
+ * ------------------------------------------------------------------------- */
+#define APP_EVENT_REF_QUEUE_LEN 8
+
+app_err_t app_event_post_ref(app_event_id_t id, app_ref_t *h);
+uint32_t  app_event_ref_dropped_count(void);
+
+/* 主动拉取模式（适合自带任务循环的组件）；与订阅二选一 */
+app_err_t app_event_wait(app_event_t *out, uint32_t timeout_ms);
+
+uint32_t app_event_dropped_count(void);
+uint32_t app_event_queue_depth(void);
+
+#ifdef __cplusplus
+}
+#endif

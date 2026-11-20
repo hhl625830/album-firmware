@@ -1,0 +1,349 @@
+%% 语音链路数据结构与模块关系
+%% 与 docs/architecture/语音链路-系统设计与任务分解.md §4 一一对应
+%% 约定：纯逻辑模块（只依赖 libc）单独标注 <<pure>>，可被 firmware/test/host 直接编译
+
+classDiagram
+    direction LR
+
+    %% ============ 固件 · 纯逻辑模块（host 可测） ============
+    class voice_sm_t {
+        <<pure>>
+        +vsm_state_t st
+        +uint32_t t_state
+        +uint32_t t_onset
+        +uint32_t speech_ms
+        +uint32_t silence_ms
+        +uint32_t hold_ms
+        +vsm_init(now)
+        +vsm_on_wake(now, ignored) vsm_out_t
+        +vsm_on_frame(now, vad_speech) vsm_out_t
+        +vsm_on_tick(now) vsm_out_t
+        +vsm_on_cancel(now) vsm_out_t
+        +vsm_enter_busy(now)
+        +vsm_enter_hold(now, hold_ms)
+        +vsm_should_feed_wakenet() bool
+        +vsm_mic_wanted() bool
+    }
+    class vsm_state_t {
+        <<enumeration>>
+        VSM_IDLE
+        VSM_LISTENING
+        VSM_RECORDING
+        VSM_BUSY
+        VSM_HOLD
+    }
+    class vsm_out_t {
+        <<enumeration>>
+        VSM_OUT_NONE
+        VSM_OUT_WAKE
+        VSM_OUT_ONSET
+        VSM_OUT_REC_END
+        VSM_OUT_REC_ABORT
+        VSM_OUT_HOLD_END
+    }
+
+    class voice_carry_t {
+        <<pure>>
+        +int16_t carry[2048]
+        +size_t n
+        +voice_carry_reset()
+        +voice_carry_push(mono, n, chunk) size_t
+        +voice_carry_head() int16_t*
+        +voice_carry_consume(chunk)
+    }
+    class voice_downmix_t {
+        <<enumeration>>
+        VOICE_DOWNMIX_SLOT0
+        VOICE_DOWNMIX_SLOT1
+        VOICE_DOWNMIX_AVG
+    }
+
+    class voice_rec_t {
+        <<pure>>
+        +uint8_t* buf
+        +size_t cap
+        +size_t pcm_bytes
+        +uint16_t preroll_n
+        +bool overflow
+        +voice_rec_begin(buf, cap)
+        +voice_rec_seed_preroll(preroll, samples)
+        +voice_rec_append(pcm, samples)
+        +voice_rec_finish() size_t
+        +voice_rec_duration_ms() uint32_t
+    }
+
+    class voice_query_result_t {
+        <<pure>>
+        +voice_qr_kind_t kind
+        +app_search_result_t items
+        +uint32_t asr_ms
+        +uint32_t search_ms
+        +uint32_t total_ms
+        +char transcript[96]
+    }
+    class voice_qr_kind_t {
+        <<enumeration>>
+        VQR_MATCHED
+        VQR_DEGRADED
+        VQR_NOT_FOUND
+        VQR_ASR_EMPTY
+        VQR_BAD_RESP
+    }
+
+    %% ============ 固件 · 实时域（无堆分配 / 无 portMAX_DELAY） ============
+    class app_voice {
+        <<component 实时域 核1/prio19>>
+        -bool s_muted
+        -vsm_t s_sm
+        -voice_carry_t s_carry
+        -int16_t s_preroll[4800]
+        +voice_start() app_err_t
+        +voice_set_muted(bool) app_err_t
+        +voice_is_muted() bool
+        +voice_submit_text(text) app_err_t
+        -voice_task(arg)
+        -on_event(ev, ctx)
+    }
+    class afe_port {
+        <<component 实时域>>
+        +afe_port_init() app_err_t
+        +afe_port_chunk_samples() uint32_t
+        +afe_port_feed(pcm) app_err_t
+        +afe_port_fetch(out) app_err_t
+        +afe_port_wakenet(bool)
+        +afe_port_deinit()
+    }
+    class voice_uplink {
+        <<component 实时域｜同步阻塞于 HTTP>>
+        +voice_upload_and_publish(rec, out) app_err_t
+        -build_idem_key(buf)
+        -attempt_budget()
+    }
+
+    %% ============ 固件 · 既有模块（本期被扩展） ============
+    class app_audio {
+        <<component 实时域 核1/prio22>>
+        +audio_init() app_err_t
+        +audio_read_frame(buf, cap, got, timeout) app_err_t
+        +audio_read_frame_mono(buf, cap, got, timeout) app_err_t
+        +audio_mic_enable(bool) app_err_t
+        +audio_mic_enabled() bool
+        +audio_mic_scan(ch, ms, rms) app_err_t
+    }
+    class app_net {
+        <<component 非实时域 核0/prio8>>
+        +net_search(text, top_k, modality, out) app_err_t
+        +net_voice_query(wav, len, audio_ms, idem, timeout, resp) app_err_t
+        +http_request(req, resp) app_err_t
+        +net_request_retry(req, resp, attempts) app_err_t
+        +net_is_online() bool
+        +http_resp_free(resp)
+    }
+    class app_buf {
+        <<component 非实时域｜开机一次性预分配>>
+        +APP_BUF_VOICE_REC_BYTES = 327680
+        +app_buf_init() app_err_t
+        +app_buf_voice_rec(cap) uint8_t*
+    }
+    class app_state {
+        <<component 快照（写者唯一）>>
+        +uint8_t scene
+        +bool net_up
+        +bool muted
+        +bool mic_fault
+        +uint32_t counter[STATE_COUNTER_MAX]
+        +char cur_asset_id[40]
+        +app_state_set_scene(scene)
+        +app_state_set_muted(bool)
+        +app_state_set_mic_fault(bool)
+        +app_state_set_current_asset(id)
+        +app_state_counter_inc(counter)
+    }
+    class app_search {
+        <<component 纯逻辑 + 发布>>
+        +APP_SEARCH_MAX = 9
+        +APP_SEARCH_FLAG_DEGRADED = 1
+        +app_search_parse(buf, len, out) app_err_t
+        +app_search_is_degraded(buf, len) bool
+        +app_search_publish_result(r) app_err_t
+        +app_search_publish_not_found() app_err_t
+        +app_search_publish_start() app_err_t
+    }
+    class app_search_result_t {
+        +uint8_t count
+        +uint8_t flags
+        +char asset_id[9][37]
+    }
+    class disp_policy {
+        <<component 纯逻辑>>
+        +disp_policy_resolve(snap, state, env) disp_frame_t
+        +disp_frame_equal(a, b) bool
+    }
+    class disp_frame_t {
+        +disp_main_t main
+        +disp_photo_t photo
+        +uint8_t badges
+        +disp_strip_t strip_hint
+        +bool show_strip
+        +uint8_t cand_count
+        +uint8_t strip_page
+        +bool show_title
+        +bool show_text
+        +disp_led_t led
+        +bool backlight
+    }
+    class ui_geom {
+        <<component 纯逻辑｜display 与 touch 共用>>
+        +ui_mic_badge_rect(w, h) cand_rect_t
+        +ui_hint_bar_rect(w, h) cand_rect_t
+        +ui_rect_hit(r, x, y) bool
+    }
+    class cand_layout {
+        <<component 纯逻辑（既有）>>
+        +cand_strip_layout(count, page, w, h) cand_strip_t
+        +cand_strip_hit(strip, x, y) int
+    }
+    class app_ui_model {
+        <<component 非渲染/非联网>>
+        +ui_model_snapshot(out) app_err_t
+        +ui_model_on_event(ev, ctx)
+        +ui_model_set_scene(scene) app_err_t
+    }
+    class ui_model_snapshot_t {
+        +app_scene_id_t scene
+        +bool muted
+        +bool net_up
+        +bool degraded
+        +uint8_t cand_count
+        +char title[48]
+        +char text[96]
+        +char asset_id[40]
+    }
+    class app_task {
+        <<component 任务表（唯一真相）>>
+        +app_task_create(id, fn, arg) app_err_t
+        +app_task_desc(id) app_task_desc_t*
+        +app_task_check_table() app_err_t
+        +app_task_notify(id) app_err_t
+    }
+    class app_event {
+        <<component 事件总线>>
+        +app_event_post(ev) app_err_t
+        +app_event_post_ref(id, h) app_err_t
+        +app_event_subscribe(id, fn, ctx) app_err_t
+    }
+    class app_ref {
+        <<component 4 槽 × 8KB（契约不变）>>
+        +APP_REF_SLOTS = 4
+        +APP_REF_SLOT_BYTES = 8192
+        +app_ref_alloc(cap, out) app_err_t
+        +app_ref_release(h)
+    }
+
+    %% ============ 后端 ============
+    class VoiceController {
+        <<backend NestJS>>
+        +query(req, body) VoiceQueryResponse
+    }
+    class VoiceService {
+        <<backend>>
+        +query(householdId, deviceId, wav, audioMs, mockText)
+    }
+    class VoiceAudio {
+        <<backend pure>>
+        +parseWav(buf) WavInfo
+    }
+    class AsrClient {
+        <<backend>>
+        +transcribe(wav, householdId, requestId, mockText)
+    }
+    class ConversationService {
+        <<backend 既有>>
+        +queryFromDevice(householdId, deviceId, text, topK, modality)
+        +query(householdId, userId, text, topK, modality)
+        +turn(householdId, turnId)
+    }
+    class DeviceGuard {
+        <<backend 既有>>
+        +canActivate(ctx) bool
+    }
+
+    %% ============ ai-service ============
+    class AsrRouter {
+        <<ai-service FastAPI>>
+        +POST_transcribe(req) TranscribeResponse
+    }
+    class AsrService {
+        <<ai-service>>
+        +transcribe(wav_bytes, household_id) TranscribeResponse
+    }
+    class WavCodec {
+        <<ai-service pure>>
+        +parse_wav(data) WavInfo
+    }
+    class ModelGateway {
+        <<ai-service 唯一出网口>>
+        +transcribe(wav_bytes, household_id, request_id)
+    }
+    class CircuitBreaker {
+        <<ai-service pure>>
+        +allow() bool
+        +on_success()
+        +on_failure()
+    }
+    class Metering {
+        <<ai-service>>
+        +charge(household_id, ms)
+        +budget_left(household_id) float
+    }
+    class AsrProvider {
+        <<interface>>
+        +transcribe(wav_bytes, language) ProviderResult
+    }
+    class MockProvider
+    class OpenAICompatProvider
+
+    %% ============ 关系 ============
+    app_voice --> voice_sm_t : 每帧驱动
+    voice_sm_t --> vsm_state_t
+    voice_sm_t --> vsm_out_t
+    app_voice --> voice_carry_t : 320→512 重组
+    voice_carry_t --> voice_downmix_t
+    app_voice --> voice_rec_t : 写 320KB PSRAM
+    app_voice --> afe_port : 唯一 esp-sr 封装点
+    app_voice --> voice_uplink
+    voice_uplink --> app_net : net_voice_query（同步）
+    voice_uplink --> voice_query_result_t : voice_query_parse
+    voice_query_result_t --> voice_qr_kind_t
+    app_voice --> app_audio : audio_read_frame_mono
+    app_voice --> app_buf : 取缓冲指针（仅一次）
+    app_voice --> app_state : set_muted / set_mic_fault / counter_inc
+    app_voice --> app_task : app_task_create(APP_TASK_VOICE)
+    app_voice --> app_event : subscribe / post
+    voice_uplink --> app_search : publish_result / not_found
+    app_search --> app_search_result_t
+    app_search --> app_ref : 326B 句柄事件
+    app_search --> app_event : EV_SEARCH_RESULT
+    app_ui_model --> ui_model_snapshot_t
+    app_ui_model --> app_event : 订阅 20+6 条
+    disp_policy --> disp_frame_t
+    disp_policy --> ui_model_snapshot_t
+    disp_policy --> app_state
+    disp_policy --> ui_geom
+    ui_geom ..> cand_layout : 同一面板坐标系
+    app_audio --> app_task : APP_TASK_AUDIO_IN(22)
+
+    VoiceController --> DeviceGuard
+    VoiceController --> VoiceService
+    VoiceService --> VoiceAudio
+    VoiceService --> AsrClient
+    VoiceService --> ConversationService : 复用，不新写检索
+    AsrClient ..> AsrRouter : POST /asr/transcribe
+    AsrRouter --> AsrService
+    AsrService --> WavCodec
+    AsrService --> ModelGateway
+    ModelGateway --> CircuitBreaker
+    ModelGateway --> Metering
+    ModelGateway --> AsrProvider
+    AsrProvider <|.. MockProvider
+    AsrProvider <|.. OpenAICompatProvider

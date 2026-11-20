@@ -1,0 +1,69 @@
+# 电子相册默认配置（开发文档 §1.4 / 技术方案 §4.2）
+# 板级参数不在固件里重复：显示 / 触摸 / 音频 / SD 一律由 esp_board_manager
+# 的 esp32_s31_korvo1 描述驱动，sdkconfig 只管芯片能力与运行时策略。
+
+CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
+CONFIG_PARTITION_TABLE_CUSTOM=y
+CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
+
+CONFIG_SPIRAM=y
+CONFIG_SPIRAM_MODE_OCT=y
+# S31 的 PSRAM 频率选项只有 40/100/200/250MHz（esp_psram/esp32s31/Kconfig.spiram），
+# 没有 80M。写 80M 是无效符号、会被静默忽略并落回默认 200M —— 这里显式钉死 200M。
+CONFIG_SPIRAM_SPEED_200M=y
+
+CONFIG_FREERTOS_HZ=1000
+
+# ---- 实时性与稳定性（技术方案 §4.2.7）----
+# 看门狗：实时域任务订阅，触发即 panic（配 coredump），静默卡死比重启更难排查
+CONFIG_ESP_TASK_WDT_INIT=y
+CONFIG_ESP_TASK_WDT_PANIC=y
+CONFIG_ESP_TASK_WDT_TIMEOUT_S=10
+CONFIG_ESP_INT_WDT=y
+CONFIG_ESP_COREDUMP_ENABLE_TO_FLASH=y
+CONFIG_ESP_COREDUMP_DATA_FORMAT_ELF=y
+CONFIG_ESP_COREDUMP_CHECKSUM_CRC32=y
+# 首启自检不过自动回滚到上一版，避免「升完即砖」
+CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
+CONFIG_FREERTOS_CHECK_STACKOVERFLOW_CANARY=y
+# 关掉就看不到任务栈水位与运行统计，等于放弃可观测性
+CONFIG_FREERTOS_USE_TRACE_FACILITY=y
+
+# flash 擦写会关 cache、暂停另一核（最长 ~50ms）：擦除期间让出 CPU，
+# 音频靠 16 帧 / 320ms 环缓冲吸收，不会断音
+CONFIG_SPI_FLASH_YIELD_DURING_ERASE=y
+CONFIG_SPI_FLASH_ERASE_YIELD_TICKS=1
+CONFIG_SPI_FLASH_ERASE_YIELD_DURATION_MS=20
+
+# I2S / Wi-Fi / lwIP 关键路径放 IRAM：cache 被关掉时仍然能跑
+CONFIG_I2S_ISR_IRAM_SAFE=y
+CONFIG_ESP_WIFI_IRAM_OPT=y
+CONFIG_ESP_WIFI_RX_IRAM_OPT=y
+CONFIG_LWIP_IRAM_OPTIMIZATION=y
+
+# 语音唤醒：官方 ESP-SR WakeNet9；模型编译进 flash，不落 SD（开机不依赖卡）
+CONFIG_SR_WN_WN9_HILEXIN=y
+# 命令词（MultiNet）**关掉**：唤醒只用 WakeNet，唤醒后的整段音频上云做 ASR，
+# 本地没有任何命令词识别。mn7_cn 会多打 2.6MB 进 model 分区（实测体积），
+# 而 model 分区只有 1MB —— 开着它 esp-sr 打包会撑爆分区，直接烧不进去。
+# 注意这是 Kconfig choice（CHINESE_SR_MN_MODEL_SEL），"选 None" 才是正确写法；
+# 只写 `# CONFIG_SR_MN_CN_MULTINET7_QUANT is not set` 会让 choice 落到默认值，
+# 看起来一样但语义不同 —— 两者都写，sdkconfig 与 defaults 才能逐行对齐。
+CONFIG_SR_MN_CN_NONE=y
+# CONFIG_SR_MN_CN_MULTINET7_QUANT is not set
+CONFIG_MODEL_IN_FLASH=y
+# AFE v1 接口（afe_handle->get_feed_chunksize() 这一版）。
+# 必须写进 defaults 而不只留在 sdkconfig：sdkconfig 是生成物，换机器重新生成会静默漂回默认值，
+# 而 voice_pcm 的 carry 累加器是从 get_feed_chunksize() 现取帧长的 —— 接口版本一变就取错。
+CONFIG_AFE_INTERFACE_V1=y
+# 换唤醒词只改上面 CONFIG_SR_WN_* 一行（以及配套的 CONFIG_SR_WN_WN9_MODEL 等由 Kconfig 派生项），
+# 语音链路代码零改动：app_voice 从不硬编码模型名。
+# 本期用官方词做链路验收（PRD Q1），上市前换乐鑫定制词。
+
+CONFIG_COMPILER_OPTIMIZATION_PERF=y
+CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
+
+# ---- LVGL（屏幕渲染）----
+# 面板是 RGB565，LVGL 的颜色深度必须跟着走：深度不一致时 flush 会按错误的字节数
+# 送数据，表现是画面整体错位而不是报错。
+CONFIG_LV_COLOR_DEPTH_16=y

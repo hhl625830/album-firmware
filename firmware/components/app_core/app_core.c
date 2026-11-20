@@ -1,0 +1,211 @@
+/**
+ * app_core.c — 内核装配与运行态快照（开发文档 §1.2 / §2.2 / §2.5）
+ */
+#include "app_core.h"
+
+#include <inttypes.h>
+#include <string.h>
+
+#include "esp_app_desc.h"
+#include "esp_system.h"
+#include "esp_timer.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+static const char *TAG = "app_core";
+
+/* 快照用临界区保护：只做定长值拷贝，不借出内部指针（§2.1 禁止全局可变结构体 + 大锁） */
+static app_state_t   s_state;
+static portMUX_TYPE  s_state_lock = portMUX_INITIALIZER_UNLOCKED;
+static bool          s_core_ready;
+
+static const char *reset_reason_str(esp_reset_reason_t reason)
+{
+    switch (reason) {
+    case ESP_RST_POWERON:  return "poweron";
+    case ESP_RST_EXT:      return "ext";
+    case ESP_RST_SW:       return "sw";
+    case ESP_RST_PANIC:    return "panic";
+    case ESP_RST_INT_WDT:  return "int_wdt";
+    case ESP_RST_TASK_WDT: return "task_wdt";
+    case ESP_RST_WDT:      return "wdt";
+    case ESP_RST_BROWNOUT: return "brownout";
+    case ESP_RST_DEEPSLEEP:return "deepsleep";
+    case ESP_RST_SDIO:     return "sdio";
+    default:               return "unknown";
+    }
+}
+
+app_err_t app_core_init(void)
+{
+    memset(&s_state, 0, sizeof(s_state));
+
+    const esp_app_desc_t *desc = esp_app_get_description();
+    if (desc != NULL && desc->version[0] != '\0') {
+        /* 逐字节截断到 fw_version 容量，避免 format-truncation 告警与超长版本号 */
+        const size_t cap = sizeof(s_state.fw_version) - 1;
+        size_t n = 0;
+        while (n < cap && desc->version[n] != '\0') {
+            n++;
+        }
+        memcpy(s_state.fw_version, desc->version, n);
+        s_state.fw_version[n] = '\0';
+    } else {
+        snprintf(s_state.fw_version, sizeof(s_state.fw_version), "%s", "dev");
+    }
+    snprintf(s_state.reset_reason, sizeof(s_state.reset_reason), "%s",
+             reset_reason_str(esp_reset_reason()));
+
+    s_state.scene = SCENE_BOOT;
+
+    /* 任务表先行自检：核/优先级/栈是架构约束，装歪了宁可不启动也不要带病运行 */
+    if (app_task_check_table() != APP_OK) {
+        return APP_ERR_INVALID_STATE;
+    }
+
+    /* 句柄池失败只降级（通道二不可用），不阻断启动 */
+    (void)app_ref_pool_init();
+
+    /* 320KiB 录音缓冲：开机一次取好，运行期零分配（app_buf.h）。
+     * 失败只降级为「语音入口不可用」，屏上走 mic_fault 横条 —— 不阻断启动，
+     * 因为照片 / 命令 / OTA 这条主链与麦克风无关，让它们陪葬没有道理。 */
+    if (app_buf_init() != APP_OK) {
+        APP_LOGW(TAG, "buf_degraded", "degrade=no_voice_input reason=no_mem");
+    }
+
+    const app_err_t err = app_event_platform_init();
+    if (err != APP_OK) {
+        return err;
+    }
+
+    /* 候选表跟着内核一起就位：它是 display / touch / photo 三方共读的会话态，
+     * 晚于任何消费者初始化都会让首轮检索落在空表上。失败只降级（大不了没有候选条），
+     * 不阻断启动 —— 相框还能展示命令下发的照片。 */
+    if (app_cand_init() != APP_OK) {
+        APP_LOGW(TAG, "cand_init_fail", "degrade=no_candidate_strip");
+    }
+
+    s_core_ready = true;
+
+    APP_LOGI(TAG, "core_ready", "fw=%s reset=%s", s_state.fw_version, s_state.reset_reason);
+    return APP_OK;
+}
+
+app_err_t app_core_start(void)
+{
+    if (!s_core_ready) {
+        return APP_ERR_INVALID_STATE;
+    }
+    const app_err_t err = app_event_platform_start();
+    if (err != APP_OK) {
+        return err;
+    }
+    APP_LOGI(TAG, "core_started", "queue_len=%" PRIu32, app_event_queue_depth());
+    return APP_OK;
+}
+
+uint32_t app_core_uptime_ms(void)
+{
+    return (uint32_t)(esp_timer_get_time() / 1000);
+}
+
+app_err_t app_state_get(app_state_t *out)
+{
+    if (out == NULL) {
+        return APP_ERR_INVALID_ARG;
+    }
+    taskENTER_CRITICAL(&s_state_lock);
+    *out = s_state;
+    taskEXIT_CRITICAL(&s_state_lock);
+    return APP_OK;
+}
+
+app_err_t app_state_set(const app_state_t *in)
+{
+    if (in == NULL) {
+        return APP_ERR_INVALID_ARG;
+    }
+    taskENTER_CRITICAL(&s_state_lock);
+    s_state = *in;
+    taskEXIT_CRITICAL(&s_state_lock);
+    return APP_OK;
+}
+
+app_err_t app_state_set_scene(app_scene_id_t scene)
+{
+    taskENTER_CRITICAL(&s_state_lock);
+    s_state.scene = (uint8_t)scene;
+    taskEXIT_CRITICAL(&s_state_lock);
+    return APP_OK;
+}
+
+void app_state_counter_inc(app_state_counter_t counter)
+{
+    app_state_counter_add(counter, 1U);
+}
+
+void app_state_counter_add(app_state_counter_t counter, uint32_t delta)
+{
+    if ((int)counter < 0 || counter >= STATE_COUNTER_MAX) {
+        return;
+    }
+    taskENTER_CRITICAL(&s_state_lock);
+    const uint32_t cur = s_state.counter[counter];
+    const uint32_t sum = cur + delta;
+    /* 饱和而不是回绕：回绕会让「平均 ASR 耗时」突然接近 0，
+     * 读的人会以为性能变好了 —— 那是最糟的一种错数据 */
+    s_state.counter[counter] = (sum < cur) ? 0xFFFFFFFFU : sum;
+    taskEXIT_CRITICAL(&s_state_lock);
+}
+
+app_err_t app_state_set_muted(bool muted)
+{
+    /* 与其它字段同一把锁：读者（disp_policy）每帧整块 get，
+     * 这里若绕过锁写，最多只会出现一帧角标滞后 —— 但「四者同源」的断言会随机失败，
+     * 那种偶发不应归类为「硬件问题」 */
+    taskENTER_CRITICAL(&s_state_lock);
+    s_state.muted = muted;
+    taskEXIT_CRITICAL(&s_state_lock);
+    return APP_OK;
+}
+
+app_err_t app_state_set_mic_fault(bool fault)
+{
+    taskENTER_CRITICAL(&s_state_lock);
+    s_state.mic_fault = fault;
+    taskEXIT_CRITICAL(&s_state_lock);
+    return APP_OK;
+}
+
+app_err_t app_state_set_storage(bool sd_ok, uint16_t count, uint32_t bytes, uint32_t free_bytes)
+{
+    /* 这四个字段的写者只有 app_storage（挂载与每次淘汰之后），
+     * 一次性写而不是 get-modify-set：中间态（例如 sd_ok=true 但 count 还是 0）
+     * 会被遥测和 UI 看到，看起来就像刚丢了一批缓存 */
+    taskENTER_CRITICAL(&s_state_lock);
+    s_state.sd_ok = sd_ok;
+    s_state.cache_count = count;
+    s_state.cache_bytes = bytes;
+    s_state.sd_free_bytes = free_bytes;
+    taskEXIT_CRITICAL(&s_state_lock);
+    return APP_OK;
+}
+
+app_err_t app_state_set_current_asset(const char *asset_id)
+{
+    if (asset_id == NULL) {
+        return APP_ERR_INVALID_ARG;
+    }
+    /* 逐字节截断而不是 strncpy：asset_id 是 uuid，超长说明上游坏了，
+     * 截断只影响日志可读性，不能因为一个异常字段就让展示停下来 */
+    size_t n = 0;
+    while (n < (sizeof(s_state.cur_asset_id) - 1U) && asset_id[n] != '\0') {
+        n++;
+    }
+
+    taskENTER_CRITICAL(&s_state_lock);
+    memcpy(s_state.cur_asset_id, asset_id, n);
+    s_state.cur_asset_id[n] = '\0';
+    taskEXIT_CRITICAL(&s_state_lock);
+    return APP_OK;
+}

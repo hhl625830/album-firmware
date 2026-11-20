@@ -1,0 +1,142 @@
+@import "styles/variables.wxss";
+
+/**
+ * app.wxss — 全局基础样式
+ *
+ * 单位：设计稿 750px 基准，1px 设计 = 1rpx，因此数值可直接照搬规格包。
+ */
+
+page {
+  font-family: -apple-system, "PingFang SC", "Helvetica Neue", Helvetica, sans-serif;
+  font-size: var(--font-body);
+  line-height: var(--lh-body);
+  color: var(--text-primary);
+  background-color: var(--bg-grouped);
+  -webkit-font-smoothing: antialiased;
+}
+
+view,
+text,
+image,
+input,
+scroll-view {
+  box-sizing: border-box;
+}
+
+/* ---------- 通用容器 ---------- */
+
+.page {
+  min-height: 100vh;
+  background-color: var(--bg-grouped);
+}
+
+/* ---------- 通用卡片 ---------- */
+
+.card {
+  background-color: var(--bg-card);
+  border-radius: var(--radius-m);
+}
+
+/* ---------- 通用按钮 ---------- */
+
+.btn-primary {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 96rpx;
+  border-radius: var(--radius-m);
+  background-color: var(--btn-primary-bg);
+  color: var(--btn-primary-text);
+  font-size: var(--font-body);
+  font-weight: 600;
+  line-height: 1;
+}
+
+.btn-primary.is-disabled {
+  background-color: var(--separator);
+  color: var(--text-tertiary);
+}
+
+.btn-secondary {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  height: 96rpx;
+  border-radius: var(--radius-m);
+  background-color: var(--bg-card);
+  border: 1px solid var(--separator);
+  color: var(--text-primary);
+  font-size: var(--font-body);
+  font-weight: 600;
+  line-height: 1;
+}
+
+/* 视觉尺寸小于 88rpx 的可点元素，用该类撑满热区 */
+.hit-area {
+  position: relative;
+}
+
+.hit-area::after {
+  content: "";
+  position: absolute;
+  left: 50%;
+  top: 50%;
+  transform: translate(-50%, -50%);
+  min-width: 88rpx;
+  min-height: 88rpx;
+  width: 100%;
+  height: 100%;
+}
+
+/* ---------- 安全区 ---------- */
+
+.safe-bottom {
+  padding-bottom: constant(safe-area-inset-bottom);
+  padding-bottom: env(safe-area-inset-bottom);
+}
+
+/* ---------- 文字工具类 ---------- */
+
+.t-title-2 { font-size: var(--font-title-2); font-weight: 600; line-height: var(--lh-title-2); }
+.t-title-3 { font-size: var(--font-title-3); font-weight: 500; line-height: var(--lh-title-3); }
+.t-body    { font-size: var(--font-body);    line-height: var(--lh-body); }
+.t-callout { font-size: var(--font-callout); line-height: var(--lh-callout); }
+.t-caption { font-size: var(--font-caption); line-height: var(--lh-caption); }
+.t-badge   { font-size: var(--font-badge);   line-height: var(--lh-badge); }
+
+.c-secondary { color: var(--text-secondary); }
+.c-tertiary  { color: var(--text-tertiary); }
+.c-accent    { color: var(--accent); }
+
+/* ---------- 骨架屏 ---------- */
+
+.skeleton {
+  background-color: var(--separator);
+  border-radius: var(--radius-s);
+}
+
+/* ---------- 无缩略图占位 ---------- */
+
+/*
+ * 与 .skeleton 分工严格区分，不要混用：
+ *   .skeleton = 请求还没回来，之后会变成内容
+ *   .ph       = 数据已经到了，但这一张确实没有缩略图（后端还没生成 L2）
+ * 混用会让人以为「接口没返回」或「这张图本来就坏」，两种误判都拖慢排查。
+ *
+ * 用 view.ph 而不是 .ph：页面里的 .grid-img / .result-img 各自设了背景色，
+ * 同为单类时靠引入顺序决胜负，太脆；抬一级特异性就不用赌顺序。
+ */
+view.ph {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background-color: #EFEFF2;
+}
+
+.ph::after {
+  content: "";
+  width: 48rpx;
+  height: 4rpx;
+  border-radius: 2rpx;
+  background-color: #C7C7CC;
+}

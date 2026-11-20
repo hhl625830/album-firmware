@@ -1,0 +1,184 @@
+/**
+ * device.service.ts — 设备生命周期：配对码、绑定、解绑、长期凭据换令牌
+ *
+ * 命令队列在 command 模块。这里只管「这台设备属于哪个家庭」，
+ * 因为归属一旦错了，后面所有命令都会投给错误的人。
+ *
+ * 设备令牌只有 24h，而相框要常年在线，所以配平时额外下发一次性 device_secret
+ * （设备存 NVS，永不过期），设备用它换 24h 访问令牌。服务端只存 sha256，
+ * 且解绑即清空 —— 泄露一个数据库也换不出可用令牌。
+ */
+import { Injectable } from '@nestjs/common'
+import { createHash, randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto'
+import { Db } from '../common/db'
+import { conflict, notFound, unauthorized } from '../common/http'
+import { signDevice } from '../common/tokens'
+
+const CLAIM_TTL_S = Number(process.env.CLAIM_CODE_TTL_S || 600)
+
+/** 凭据前缀只用于人眼区分（日志里一眼看出是设备凭据而非令牌），不参与校验 */
+const SECRET_PREFIX = 'dsec_'
+
+function newSecret(): string {
+  return SECRET_PREFIX + randomBytes(32).toString('base64url')
+}
+
+function hashSecret(secret: string): string {
+  return createHash('sha256').update(secret, 'utf8').digest('hex')
+}
+
+/** 定长比较：先比长度再看内容，避免按字节短路泄露前缀 */
+function secretMatches(secret: string, storedHex: string): boolean {
+  const got = Buffer.from(hashSecret(secret), 'hex')
+  const want = Buffer.from(storedHex, 'hex')
+  return got.length === want.length && got.length > 0 && timingSafeEqual(got, want)
+}
+
+@Injectable()
+export class DeviceService {
+  constructor(private readonly db: Db) {}
+
+  /** 6 位配对码：家庭侧生成，设备侧输入。TTL 10min，一次性 */
+  async createClaimCode(householdId: string) {
+    for (let attempt = 0; attempt < 5; attempt++) {
+      const code = String(randomInt(0, 1_000_000)).padStart(6, '0')
+      const row = await this.db.one<{ code: string; expires_at: Date }>(
+        `INSERT INTO claim_codes (code, household_id, expires_at)
+         VALUES ($1, $2, now() + ($3 || ' seconds')::interval)
+         ON CONFLICT (code) DO NOTHING
+         RETURNING code, expires_at`,
+        [code, householdId, String(CLAIM_TTL_S)]
+      )
+      if (row) {
+        return { code: row.code, expires_at: new Date(row.expires_at).toISOString(), expires_in: CLAIM_TTL_S }
+      }
+    }
+    throw conflict('CLAIM_CODE_EXHAUSTED', '配对码生成失败，请重试')
+  }
+
+  /**
+   * 设备凭码绑定：同 SN 已绑过则视为换户重绑，不新建第二台设备。
+   *
+   * `device_secret` 只在这一次响应里出现，服务端从此只有它的 sha256。
+   * 设备必须立刻写 NVS —— 丢了就只能重新配对（这是刻意的：凭据可重取等于没凭据）。
+   *
+   * **同 SN 重放**：响应丢失后设备会用同一个码再试一次。此时码已被消费，
+   * 但「同码 + 同 SN」证明是同一台设备，重新下发新凭据并置 `replayed: true`；
+   * 旧 secret 反正没送达，直接作废。不同 SN 一律 `CLAIM_CODE_USED`。
+   */
+  async claim(body: { code: string; sn?: string | null; fw?: string | null; name?: string | null }) {
+    const secret = newSecret()
+    const secretHash = hashSecret(secret)
+    let replayed = false
+
+    const out = await this.db.tx(async (q) => {
+      const row = (
+        await q<{ household_id: string; expires_at: Date; used_at: Date | null; claimed_sn: string | null }>(
+          'SELECT household_id, expires_at, used_at, claimed_sn FROM claim_codes WHERE code = $1 FOR UPDATE',
+          [body.code]
+        )
+      )[0]
+      if (!row) throw notFound('CLAIM_CODE_NOT_FOUND', '配对码不存在')
+
+      /*
+       * 重放判定必须在「已用」之前：设备可能已经发出 claim 但响应在路上丢了。
+       * 判据是「同一个码 + 同一个 SN」，只有设备能证明"这台就是我"，别的设备拿
+       * 一个被用过的码进来一律 409。没有 SN 的 claim 无法区分重放与冒用，不给重放。
+       */
+      const replay = row.used_at !== null && !!body.sn && row.claimed_sn === body.sn
+      if (row.used_at !== null && !replay) throw conflict('CLAIM_CODE_USED', '配对码已被使用')
+      replayed = replay
+
+      if (row.used_at === null) {
+        if (new Date(row.expires_at).getTime() < Date.now()) {
+          throw conflict('CLAIM_CODE_EXPIRED', '配对码已过期，请重新生成')
+        }
+        await q('UPDATE claim_codes SET used_at = now(), claimed_sn = $2 WHERE code = $1', [
+          body.code,
+          body.sn ?? null
+        ])
+      }
+
+      const existing = body.sn
+        ? (await q<{ id: string }>('SELECT id FROM devices WHERE sn = $1', [body.sn]))[0]
+        : undefined
+
+      /* 声称重放但库里没有这台 SN：数据不一致，按「已被使用」打发，别假装成功 */
+      if (replay && !existing) throw conflict('CLAIM_CODE_USED', '配对码已被使用，请重新生成')
+
+      let deviceId: string
+      if (existing) {
+        deviceId = existing.id
+        await q(
+          `UPDATE devices
+              SET household_id = $2, fw = $3, name = COALESCE($4, name),
+                  bound_at = now(), unbound_at = NULL,
+                  cmd_generation = 0, acked_generation = 0,
+                  secret_hash = $5
+            WHERE id = $1`,
+          [deviceId, row.household_id, body.fw, body.name, secretHash]
+        )
+      } else {
+        deviceId = randomUUID()
+        await q(
+          `INSERT INTO devices (id, household_id, sn, name, fw, secret_hash)
+           VALUES ($1, $2, $3, $4, $5, $6)`,
+          [deviceId, row.household_id, body.sn, body.name || '相框', body.fw, secretHash]
+        )
+      }
+
+      return {
+        device_id: deviceId,
+        household_id: row.household_id,
+        ...signDevice(deviceId, row.household_id)
+      }
+    })
+
+    return { ...out, device_secret: secret, replayed }
+  }
+
+  /**
+   * 用长期凭据换 24h 访问令牌。
+   *
+   * 注意：claim 不写 last_seen_at，只有 pending 与 token 轮换写 —— 一个字段一个写者，
+   * 「在线」严格等于「设备最近主动证明过自己活着」，配对动作本身不算。
+   *设备每 12h 换一次（留一半余量），
+   * 换失败才允许继续用旧令牌直到过期 —— 不能因为一次网络抖动就停止上报。
+   */
+  async rotateToken(body: { device_id: string; secret: string }) {
+    const row = await this.db.one<{
+      id: string
+      household_id: string
+      secret_hash: string | null
+      unbound_at: Date | null
+    }>('SELECT id, household_id, secret_hash, unbound_at FROM devices WHERE id = $1', [body.device_id])
+
+    if (!row) throw notFound('DEVICE_NOT_FOUND', '设备不存在')
+    if (row.unbound_at) throw unauthorized('DEVICE_UNBOUND', '设备已解绑，请重新配对')
+    if (!row.secret_hash) {
+      throw unauthorized('DEVICE_SECRET_MISSING', '该设备尚未下发长期凭据，请重新配对')
+    }
+    if (!secretMatches(body.secret, row.secret_hash)) {
+      throw unauthorized('DEVICE_SECRET_INVALID', '设备凭据不正确')
+    }
+
+    await this.db.query('UPDATE devices SET last_seen_at = now() WHERE id = $1', [row.id])
+
+    return {
+      device_id: row.id,
+      household_id: row.household_id,
+      ...signDevice(row.id, row.household_id)
+    }
+  }
+
+  /** 解除绑定：清掉长期凭据（换不出令牌），设备侧下次拉命令会拿到 404 */
+  async unbind(householdId: string, deviceId: string) {
+    const row = await this.db.one(
+      `UPDATE devices SET unbound_at = now(), secret_hash = NULL
+        WHERE id = $1 AND household_id = $2 AND unbound_at IS NULL RETURNING id`,
+      [deviceId, householdId]
+    )
+    if (!row) throw notFound('DEVICE_NOT_FOUND', '设备不存在或已解绑')
+    return { device_id: deviceId, unbound: true }
+  }
+}

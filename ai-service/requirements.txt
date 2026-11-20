@@ -1,0 +1,5 @@
+# ai-service 运行期依赖（此前 0 行代码，全部为必要新增 —— 见设计 §七）
+fastapi>=0.115
+uvicorn[standard]>=0.32
+httpx>=0.28
+pydantic>=2.9

@@ -1,0 +1,286 @@
+/**
+ * app_touch.c — GT1151 触摸面板（M0 HIL-03）
+ *
+ * 分工：
+ *   touch_policy.c  纯逻辑：一对坐标 + 条几何 → 语义动作（host 可断言）
+ *   本文件           面板 bring-up、把「按下/抬起」凑成一对、把动作变成副作用
+ *
+ * 为什么不用 esp_lvgl_port 的 lvgl_port_add_touch：它每次采样只填「当前触点」，
+ * 按下点不留 —— 而「点选」和「翻页」看的是一对坐标（起点→终点）。自己建 indev
+ * 只多二十行，换来的是判据继续留在 touch_policy 里，而不是散进回调。
+ *
+ * 为什么本文件不起任务：任务表（app_task.c）里没有 touch 一行，这是刻意的 ——
+ * 触摸不在实时域，采样跟着 LVGL 的 indev 定时器走（20ms），周期由渲染驱动。
+ * 多一个任务只会多一份栈和一次上下文切换，换不来任何确定性。
+ */
+#include "app_touch.h"
+
+#include <string.h>
+
+#include "app_core.h"
+#include "cand_layout.h"
+#include "keypad.h"
+#include "touch_policy.h"
+
+#if CONFIG_ESP_BOARD_DEV_LCD_TOUCH_SUPPORT
+#include "dev_lcd_touch.h"
+#include "esp_board_device.h"
+#include "esp_board_manager.h"
+#include "esp_board_manager_defs.h"
+#endif
+
+#include "esp_lcd_touch.h"
+#include "esp_timer.h"
+#include "esp_lvgl_port.h"
+#include "lvgl.h"
+
+static const char *TAG = "app_touch";
+
+/** indev 采样周期。这块板子的触摸 int_gpio_num=-1，没有中断可用，只能轮询。
+ *  20ms 意味着短于 20ms 的点按可能整个丢掉（控制器不缓存历史触点）；
+ *  人手点一下是 80~150ms，裕量够用。 */
+#define TOUCH_READ_MS 20
+
+static esp_lcd_touch_handle_t s_tp;
+static lv_indev_t            *s_indev;
+
+/* 一次手势只存三个量：按下点、最新点、按下时刻 */
+static bool    s_down;
+static int16_t s_press_x;
+static int16_t s_press_y;
+static int16_t s_last_x;
+static int16_t s_last_y;
+static int64_t s_press_us;
+
+/** 当前的候选条几何。与 display 用的是同一个函数、同一份 count/page —— 不可能错位 */
+static cand_strip_t current_strip(void)
+{
+    return cand_strip_layout(app_cand_count(), app_cand_page(), CAND_PANEL_W, CAND_PANEL_H);
+}
+
+static void apply_action(touch_action_t a)
+{
+    switch (a.act) {
+    case TOUCH_ACT_SELECT: {
+        app_event_t ev = {0};
+        ev.id = EV_UI_SELECT;
+        ev.len = 1;
+        ev.p.raw[0] = a.index;
+        const app_err_t err = app_event_post(&ev);
+        if (err != APP_OK) {
+            /* 总线满：点选丢了。不重试 —— 用户会再点一次，
+             * 而在这里重试等于把触摸回调拖成阻塞路径。 */
+            APP_LOGW(TAG, "select_dropped", "index=%u err=%d", (unsigned)a.index, (int)err);
+        }
+        break;
+    }
+
+    case TOUCH_ACT_PAGE_NEXT:
+        app_cand_page_next();
+        break;
+
+    case TOUCH_ACT_PAGE_PREV:
+        app_cand_page_prev();
+        break;
+
+    case TOUCH_ACT_NONE:
+    default:
+        break;
+    }
+}
+
+app_err_t touch_handle_gesture(int16_t x0, int16_t y0, int16_t x1, int16_t y1)
+{
+    app_state_t st;
+    memset(&st, 0, sizeof(st));
+    if (app_state_get(&st) != APP_OK) {
+        return APP_ERR_INVALID_STATE;
+    }
+
+    const uint32_t ms = (uint32_t)((esp_timer_get_time() - s_press_us) / 1000);
+
+    /* 麦克风角标：**常驻、与场景无关**，所以判在场景分支之前。
+     *
+     * 这条路径修掉的是用户最直接的困惑：未绑定的设备默认静音（隐私基调），
+     * 而配对页上原本没有任何地方能开麦 —— 用户喊了没反应，屏上也没有解释。
+     * 现在角标可点、横条说明原因（DISP_STRIP_MUTE）。
+     *
+     * 只发事件不直接调 audio_mic_enable()：静音的唯一写者是 app_voice，
+     * 它要在自己的任务里做（audio_mic_enable 内含 vTaskDelay(40ms)，
+     * 而本回调处在 LVGL 任务上下文）。 */
+    if (touch_policy_mic_badge(CAND_PANEL_W, CAND_PANEL_H, x0, y0)) {
+        app_event_t ev = {0};
+        ev.id  = EV_VOICE_MUTE_TOGGLE;
+        ev.len = 0;
+        const app_err_t err = app_event_post(&ev);
+        APP_LOGI(TAG, "mic_badge", "x=%d y=%d err=%d", (int)x0, (int)y0, (int)err);
+        if (err != APP_OK) {
+            /* 总线满：用户点了一下没反应，只能再点一次。不在这里重试 ——
+             * 重试等于把触摸回调拖成阻塞路径 */
+            APP_LOGW(TAG, "mute_toggle_dropped", "err=%d", (int)err);
+        }
+        return APP_OK;
+    }
+
+    /* 配对场景：屏上是数字键盘，点和候选条无关。场景判断放在这里而不是让上层
+     * 分两个入口 —— 触摸回调不该知道"现在哪一页"，只该知道"这个坐标意味着什么"。 */
+    if (st.scene == (uint8_t)SCENE_PAIR) {
+        const keypad_t kp = keypad_layout(CAND_PANEL_W, CAND_PANEL_H);
+        const uint8_t  k  = keypad_hit(&kp, x0, y0);
+        APP_LOGI(TAG, "pair_key", "x=%d y=%d key=%u ms=%u", (int)x0, (int)y0, (unsigned)k,
+                 (unsigned)ms);
+        if (k != KP_KEY_NONE) {
+            app_event_t ev = {0};
+            ev.id = EV_PAIR_KEY;
+            ev.len = 1;
+            ev.p.raw[0] = k;
+            if (app_event_post(&ev) != APP_OK) {
+                APP_LOGW(TAG, "pair_key_dropped", "key=%u", (unsigned)k);
+            }
+        }
+        return APP_OK;
+    }
+
+    const cand_strip_t s = current_strip();
+
+    /* 先判滑，不成再判点：翻页门槛（≥48px 且偏水平）比点选严得多，
+     * 两条判据不会同时成立，顺序只影响可读性不影响结果。 */
+    touch_action_t a = touch_policy_swipe(&s, x0, y0, x1, y1);
+    if (a.act == TOUCH_ACT_NONE) {
+        /* 命中用**按下点**：抬手时手指总会挪几像素，不该因此换一格 */
+        a = touch_policy_tap(&s, x0, y0);
+    }
+
+    /* 每对坐标留一行：没这条日志，现场「点了没反应」只能靠猜。
+     * 带上条几何，一眼能分辨是「没命中」还是「条根本没画」。 */
+    APP_LOGI(TAG, "gesture", "x0=%d y0=%d x1=%d y1=%d ms=%u act=%d idx=%u strip=%d page=%u/%u cell=%dx%d y=%d",
+             (int)x0, (int)y0, (int)x1, (int)y1, (unsigned)ms, (int)a.act, (unsigned)a.index,
+             (int)s.visible, (unsigned)s.page, (unsigned)s.pages,
+             (int)s.cell_w, (int)s.cell_h, (int)s.strip_y);
+
+    apply_action(a);
+    return APP_OK;
+}
+
+#if CONFIG_ESP_BOARD_DEV_LCD_TOUCH_SUPPORT
+/**
+ * LVGL indev 读取回调（LVGL 任务上下文，已持锁）。
+ *
+ * 唯一职责：把面板的「当前触点」变成 LVGL 的 press/release，并在抬起的那一次
+ * 把两个端点交给 touch_handle_gesture。不做任何判定 —— 判定在 touch_policy。
+ */
+static void indev_read(lv_indev_t *indev, lv_indev_data_t *data)
+{
+    (void)indev;
+
+    bool                       touched = false;
+    uint8_t                    cnt     = 0;
+    esp_lcd_touch_point_data_t pt;
+
+    memset(&pt, 0, sizeof(pt));
+    if (s_tp != NULL &&
+        esp_lcd_touch_read_data(s_tp) == ESP_OK &&
+        esp_lcd_touch_get_data(s_tp, &pt, &cnt, 1) == ESP_OK &&
+        cnt > 0) {
+        touched  = true;
+        s_last_x = (int16_t)pt.x;
+        s_last_y = (int16_t)pt.y;
+    }
+
+    if (touched && !s_down) {
+        s_down     = true;
+        s_press_x  = s_last_x;
+        s_press_y  = s_last_y;
+        s_press_us = esp_timer_get_time();
+    } else if (!touched && s_down) {
+        s_down = false;
+        (void)touch_handle_gesture(s_press_x, s_press_y, s_last_x, s_last_y);
+    }
+
+    data->point.x          = s_last_x;
+    data->point.y          = s_last_y;
+    data->state            = touched ? LV_INDEV_STATE_PRESSED : LV_INDEV_STATE_RELEASED;
+    data->continue_reading = false;
+}
+
+static esp_err_t indev_create(void)
+{
+    lv_display_t *disp = lv_display_get_default();
+    if (disp == NULL) {
+        return ESP_ERR_INVALID_STATE; /* display 还没接，indev 挂不上去 */
+    }
+
+    /* 建 LVGL 对象必须持锁：本函数在 app_main 上下文，不在 LVGL 任务里 */
+    if (!lvgl_port_lock(500)) {
+        return ESP_ERR_TIMEOUT;
+    }
+
+    s_indev = lv_indev_create();
+    if (s_indev == NULL) {
+        lvgl_port_unlock();
+        return ESP_ERR_NO_MEM;
+    }
+    lv_indev_set_type(s_indev, LV_INDEV_TYPE_POINTER);
+    lv_indev_set_read_cb(s_indev, indev_read);
+    lv_indev_set_display(s_indev, disp);
+
+    /* 采样周期：默认 30ms 跟着渲染走也能用，20ms 把「极短点按」的丢失窗口
+     * 压到人手感知不到的范围 */
+    lv_timer_t *rt = lv_indev_get_read_timer(s_indev);
+    if (rt != NULL) {
+        lv_timer_set_period(rt, TOUCH_READ_MS);
+    }
+
+    lvgl_port_unlock();
+    return ESP_OK;
+}
+#endif /* CONFIG_ESP_BOARD_DEV_LCD_TOUCH_SUPPORT */
+
+/**
+ * 上电顺序：必须先 display_init（LVGL + 面板），再 touch_init —— indev 要挂到
+ * lvgl_port 建出来的 display 上。app_main 里的 stage 顺序据此排。
+ */
+app_err_t touch_init(void)
+{
+    s_tp    = NULL;
+    s_down  = false;
+    s_indev = NULL;
+
+#if !CONFIG_ESP_BOARD_DEV_LCD_TOUCH_SUPPORT
+    APP_LOGW(TAG, "not_configured", "hint=idf.py gen-bmgr-config -b esp32_s31_korvo1");
+    return APP_ERR_NOT_SUPPORTED;
+#else
+    const esp_err_t derr = esp_board_device_init(ESP_BOARD_DEVICE_NAME_LCD_TOUCH);
+    if (derr != ESP_OK) {
+        /* 设备初始化里做的就是「I2C 上按 0x14 探测」，探测不到即此错。
+         * 触摸与显示是两条独立通路：这里失败屏仍能画，只是没人能点。 */
+        APP_LOGW(TAG, "panel_fail", "err=%d hint=i2c_probe_0x14", (int)derr);
+        return APP_ERR_MOUNT;
+    }
+
+    dev_lcd_touch_handles_t *h = NULL;
+    if (esp_board_manager_get_device_handle(ESP_BOARD_DEVICE_NAME_LCD_TOUCH, (void **)&h) != ESP_OK ||
+        h == NULL || h->touch_handle == NULL) {
+        APP_LOGW(TAG, "handle_fail", "stage=handle");
+        return APP_ERR_MOUNT;
+    }
+    s_tp = h->touch_handle;
+
+    const esp_err_t ierr = indev_create();
+    if (ierr != ESP_OK) {
+        APP_LOGW(TAG, "indev_fail", "err=%d hint=display_not_ready", (int)ierr);
+        s_tp = NULL;
+        return APP_ERR_MOUNT;
+    }
+
+    APP_LOGI(TAG, "ready", "x_max=%u y_max=%u max_pts=%d read_ms=%d",
+             (unsigned)s_tp->config.x_max, (unsigned)s_tp->config.y_max,
+             (int)CONFIG_ESP_LCD_TOUCH_MAX_POINTS, TOUCH_READ_MS);
+    return APP_OK;
+#endif
+}
+
+esp_lcd_touch_handle_t touch_get_handle(void)
+{
+    return s_tp;
+}

@@ -1,0 +1,8 @@
+version: "1.0"
+description: "板级补丁：只改 RGB 面板的帧缓冲数量，其余一律沿用 esp32_s31_korvo1 官方描述"
+
+# 为什么不直接改 managed_components 里的 board_devices.yaml：
+# 那是组件管理器解压出来的副本，换个版本或 fullclean 就被覆盖，改动静默丢失。
+# amend 是官方支持的叠加机制，按 name 匹配、config 递归合并，项目内的唯一真相在这里。
+apply:
+  - display_double_fb.yaml

@@ -1,0 +1,19 @@
+﻿# 电子相册 16MB Flash 分区表（开发文档 §1.3）
+# 改动纪律：**只允许在末尾追加**，不得移动任何既有 offset —— 移动 ota_0/ota_1 会让
+# 已发货设备的下一次 OTA 把镜像写到错误位置（变砖），且必须整轮重跑回滚验证。
+# 追加在末尾则 OTA 槽位与回滚验证都不受影响。
+# Name,   Type, SubType,  Offset,   Size,     Flags
+nvs,      data, nvs,      0x9000,   0x6000,
+otadata,  data, ota,      0xF000,   0x2000,
+phy_init, data, phy,      0x11000,  0x1000,
+ota_0,    app,  ota_0,    0x20000,  0x500000,
+ota_1,    app,  ota_1,    0x520000, 0x500000,
+storage,  data, fat,      0xA20000, 0x200000,
+coredump, data, coredump, 0xC20000, 0x10000,
+# 语音模型（ESP-SR 的 WakeNet）：由 esp-sr 的 CMake 把 srmodels.bin 烧到这一行。
+# 名字必须是 "model" —— esp_srmodel_init("model") 按 label 查找，esp-sr 的打包脚本
+# 也按 `--partition-name model` 取 offset/size。少了这一行不会报错（esp-sr 的 CMake
+# 把告警 set 进变量却从不打印），表现是"构建成功、运行时 esp_srmodel_init() 返回 NULL"。
+# 1MB 的依据（实测）：wn9_hilexin 292KB + fst 12KB ≈ 320KB；已关掉 MultiNet7，
+# 否则 mn7_cn 会再占 2.6MB。剩余 0x2D0000 继续留给后续扩容。
+model,    data, spiffs,   0xC30000, 0x100000,

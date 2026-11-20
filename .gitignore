@@ -1,0 +1,32 @@
+# 构建产物
+build/
+firmware/build/
+*.bin
+*.elf
+*.map
+sdkconfig
+sdkconfig.old
+firmware/sdkconfig
+firmware/sdkconfig.old
+
+# 组件管理器缓存（由 firmware/main/idf_component.yml 还原）
+managed_components/
+firmware/managed_components/
+
+# 工具链 / IDE
+.vscode/*.log
+**/.DS_Store
+
+# WorkBuddy 本地状态（工作日志 / 项目记忆，非源码）
+.workbuddy/
+
+# 后端 / AI 服务
+node_modules/
+__pycache__/
+.venv/
+dist/
+coverage/
+.env
+backend/var/
+*.sqlite
+*.sqlite3

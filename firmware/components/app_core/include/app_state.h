@@ -1,0 +1,149 @@
+/**
+ * app_state.h — 设备运行态快照（开发文档 §1.2 app_core 契约 / §2.5 遥测字段）
+ *
+ * 只做定长值拷贝：get 返回整块快照，set 整块替换，永不返回内部指针。
+ * 字段写者唯一（每个字段只有一个域负责写），跨域只能经事件总线通知。
+ */
+#pragma once
+
+#include <stdbool.h>
+#include <stdint.h>
+
+#include "app_err.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* 屏幕场景 ID：设备状态一律用屏幕元素表达，颜色不作为唯一载体 */
+typedef enum {
+    SCENE_BOOT = 0,   /* 启动自检 */
+    SCENE_IDLE,       /* 待机 */
+    SCENE_PHOTO,      /* 展示检索到的照片 */
+    SCENE_LISTENING,  /* 已唤醒，拾音中 */
+    SCENE_THINKING,   /* 检索中 */
+    SCENE_EMPTY,      /* not_found / 降级 */
+    SCENE_NET_CONFIG, /* 配网引导 */
+    SCENE_OTA,        /* 升级中 */
+    SCENE_FAULT,      /* 故障提示 */
+    SCENE_PAIR,       /* 输入配对码（与 NET_CONFIG 分开：配网完了还要配对，
+                         混成一个场景会让用户以为 Wi-Fi 又断了） */
+    /* ---- v1.1 追加：语音链路的 4 个新落点。只追加，不改既有值 ---- */
+    SCENE_VOICE_RECORDING, /* 我在听 / 说完等一下（与 LISTENING 的唯一差别是副行） */
+    SCENE_ERR_ASR,         /* 没听清 / 请再说一次 */
+    SCENE_ERR_NET,         /* 网络不太好 / 请再说一次 */
+    SCENE_OFFLINE,         /* 没有联网 / 请先连上家里的 Wi-Fi */
+} app_scene_id_t;
+
+typedef enum {
+    STATE_COUNTER_AUDIO_OVERFLOW = 0,
+    STATE_COUNTER_WAKE,
+    STATE_COUNTER_FALSE_WAKE,
+    STATE_COUNTER_SD_FAULT,
+    /* ---- v1.1 追加：P0-11 的遥测项，全部落既有快照字段（不新增任务） ---- */
+    STATE_COUNTER_WAKE_IGNORED_BUSY, /* 上传/录音/驻留期再喊唤醒词被忽略 */
+    STATE_COUNTER_ASR_EMPTY,         /* 识别为空（asr.status=empty） */
+    STATE_COUNTER_ASR_MS_SUM,        /* ASR 毫秒累加 */
+    STATE_COUNTER_SEARCH_MS_SUM,     /* 检索毫秒累加 */
+    STATE_COUNTER_E2E_MS_SUM,        /* 端到端毫秒累加（录音结束 → 照片画上屏） */
+    STATE_COUNTER_E2E_N,             /* 完成轮数：既是均值分母，也是「丢样本」的探测器 */
+    STATE_COUNTER_MAX
+} app_state_counter_t;
+
+/**
+ * 该场景是否「独占正文」—— 独占态下，低优先级的横幅文案不许覆盖标题/正文。
+ *
+ * 为什么需要：ui_model 的 set_text 原来是**无条件覆盖**。于是配对界面（正文 = 配对指令，
+ * 屏幕画 6 个格子）遇到 EV_NET_DOWN 就变成「6 个格子 + 正在重连」，用户不知道还能不能
+ * 输码；OTA 界面的「升级中」被顶掉后，进度环就成了无说明的转圈。
+ *
+ * 只把 PAIR / OTA 定为独占：
+ *   - FAULT 相反 —— 故障页正需要「网络断开」这类原因来覆盖泛化文案；
+ *   - NET_CONFIG 本来就没网，网络状态文案在那里没有信息量；
+ *   - 独占态自己要写的文案（配对进度）由调用方带 force 绕过。
+ *
+ * v1.1 新增的 4 个语音场景（RECORDING / ERR_ASR / ERR_NET / OFFLINE）**一律不独占**：
+ * 它们都是短驻提示（3s / 6s），被「网络断开 / 正在重连」这类横幅顶掉是可接受的 ——
+ * 两条都是真话。真正需要「不被顶掉」的静音/故障横条走 disp_frame_t.strip_hint，
+ * 不占正文，因此不需要进这张表。
+ *
+ * 场景态的优先级放在 app_core 而不是 app_ui_model：app_display 也要用同一套判断，
+ * 而 display 依赖 ui_model、反向依赖会成环。
+ */
+static inline bool app_scene_owns_text(app_scene_id_t scene)
+{
+    return scene == SCENE_PAIR || scene == SCENE_OTA;
+}
+
+#define APP_FW_VERSION_MAX 32   /* esp_app_desc_t::version 上限 32 字节 */
+#define APP_RESET_REASON_MAX 16
+#define APP_ASSET_ID_MAX    40  /* asset_id 为 uuid 36 + NUL */
+
+typedef struct {
+    uint8_t  scene;      /* app_scene_id_t */
+    bool     net_up;
+    bool     sd_ok;
+    bool     muted;
+    int8_t   rssi;
+    uint16_t cache_count;
+    uint32_t cache_bytes;
+    uint32_t sd_free_bytes;
+    uint32_t search_p95_ms;
+    uint32_t decode_p95_ms;
+    uint32_t counter[STATE_COUNTER_MAX];
+    char     fw_version[APP_FW_VERSION_MAX];
+    char     reset_reason[APP_RESET_REASON_MAX];
+    /* 当前展示中的 asset_id：写者唯一（app_photo），读者是 app_display / 遥测。
+     * 为什么不走事件载荷：36 字节装不进 20 字节值事件；也不值得为 37 字节烧掉
+     * 一个 8KB 句柄槽 —— 「现在屏上是哪张」本身就是运行态，属于这份快照。 */
+    char     cur_asset_id[APP_ASSET_ID_MAX];
+    /* 麦克风（语音入口）是否处于硬件级不可用：320KiB 录音缓冲拿不到，或 codec 无应答。
+     * 与 `muted` 是两件事：muted 是**用户的选择**（可点角标恢复），
+     * mic_fault 是**设备的故障**（用户只能重启）。屏上横条文案因此不同，
+     * 二者同时成立时故障优先显示（用户改不动的东西要先说）。
+     * 写者唯一：app_voice（voice_start 的失败分支 / 控制台自检），读者：disp_policy。 */
+    bool     mic_fault;
+} app_state_t;
+
+app_err_t app_state_get(app_state_t *out);
+app_err_t app_state_set(const app_state_t *in);
+
+app_err_t app_state_set_scene(app_scene_id_t scene);
+void      app_state_counter_inc(app_state_counter_t counter);
+
+/**
+ * 累加 N（不是 +1）。给 *_MS_SUM 这类毫秒求和计数器用。
+ *
+ * 为什么必须单独开一个而不是循环调 counter_inc()：`ASR_MS_SUM` 一次要加几百，
+ * 循环进临界区 620 次等于把一次网络返回变成 620 次关中断 —— 在 prio19 的 voice
+ * 任务里这是给 AFE 制造 jitter 的最短路径。饱和到 UINT32_MAX 而不是回绕：
+ * 计数器回绕会让"平均 ASR 耗时"突然变成 0，看起来像性能突飞猛进。
+ */
+void      app_state_counter_add(app_state_counter_t counter, uint32_t delta);
+
+/**
+ * 写「麦克风是否静音」。写者唯一：app_voice::voice_set_muted()（真相 = 它自己的 s_muted）。
+ *
+ * 为什么必须单独一个 setter 而不是让调用方 get-modify-set：这条字段是「静音四者同源」
+ * 的一半（图标 / 横条 / audio_mic_enabled() / AFE 运行态），中间任何一次整块 set 都会
+ * 用别的域的旧快照把它覆盖回去。**补这个写者同时修掉一个既有缺陷**：
+ * 在本次改动之前 app_state.muted 全局没有任何写者，所以 disp_policy 画的麦克风角标
+ * 从来没有亮过一次（读者一直在，写者缺了）。
+ */
+app_err_t app_state_set_muted(bool muted);
+
+/**
+ * 写「麦克风硬件是否故障」。写者唯一：app_voice（voice_start 的降级分支）。
+ * 只影响屏上的常驻横条，不影响照片、命令、OTA 等任何既有链路。
+ */
+app_err_t app_state_set_mic_fault(bool fault);
+
+/** 写「当前展示中的照片」。传空串表示屏幕上没有照片（待机 / 故障） */
+app_err_t app_state_set_current_asset(const char *asset_id);
+
+/** 写存储健康度与缓存统计。写者唯一：app_storage（挂载完成、淘汰之后） */
+app_err_t app_state_set_storage(bool sd_ok, uint16_t count, uint32_t bytes, uint32_t free_bytes);
+
+#ifdef __cplusplus
+}
+#endif

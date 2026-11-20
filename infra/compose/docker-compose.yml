@@ -1,0 +1,63 @@
+# 本地依赖服务（M1 只需要 Postgres；MinIO / EMQX / Redis 等 M2 接入设备与异步任务时再加）
+#
+# 用法：
+#   cd infra/compose && docker compose up -d postgres
+#   backend/.env 里改：DB_DRIVER=postgres DATABASE_URL=postgres://album:album@127.0.0.1:5432/album
+#
+# 默认不开容器也能跑：backend 不配 DATABASE_URL 时自动落到 pglite（进程内 WASM Postgres）。
+#
+# ai-service（v1.1）默认也**不启动**：它在 `ai` profile 里。
+#   docker compose --profile ai up -d ai-service
+#   或本机直接跑：cd ai-service && uvicorn app.main:app --port 8100
+# 无论哪种，back-end 的 ASR_MODE=mock 时都完全不需要它。
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: album-postgres
+    environment:
+      POSTGRES_USER: album
+      POSTGRES_PASSWORD: album
+      POSTGRES_DB: album
+    ports:
+      - '5432:5432'
+    volumes:
+      - album-pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U album -d album']
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # 语音识别服务（ASR）。只有后端 ASR_MODE=http 时才需要。
+  ai-service:
+    profiles: ['ai']
+    build:
+      context: ../../ai-service
+    container_name: album-ai-service
+    environment:
+      # 默认 mock：容器起来就能被后端调通（识别出固定一句），便于联调链路形状。
+      # 真供应商只改这三行 + ASR_MODEL，代码零改动。
+      ASR_PROVIDER: ${ASR_PROVIDER:-mock}
+      ASR_BASE_URL: ${ASR_BASE_URL:-}
+      ASR_API_KEY: ${ASR_API_KEY:-}
+      ASR_MODEL: ${ASR_MODEL:-whisper-1}
+      # 必须小于后端的 ASR_TIMEOUT_MS(3000)：内层先失败，外层才拿得到明确的 502
+      ASR_TIMEOUT_MS: ${ASR_TIMEOUT_MS:-2500}
+      ASR_DAILY_AUDIO_BUDGET_MS: ${ASR_DAILY_AUDIO_BUDGET_MS:-600000}
+    ports:
+      - '8100:8100'
+    healthcheck:
+      # 用 python 而不是 curl：slim 镜像里没有 curl，装一个只为探活不值得
+      test:
+        [
+          'CMD-SHELL',
+          'python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen(\"http://127.0.0.1:8100/healthz\", timeout=2).status==200 else 1)"'
+        ]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 5s
+
+volumes:
+  album-pgdata:

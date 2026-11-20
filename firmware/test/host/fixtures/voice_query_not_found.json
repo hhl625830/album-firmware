@@ -1,0 +1,1 @@
+{"turn_id":"68917755-2001-4687-967f-752a1a84c9ff","transcript":"找一下去年在海边拍的照片","asr":{"status":"ok","ms":0,"provider":"mock"},"result":{"status":"not_found","engine":"stub-recent","items":[]},"latency_ms":{"asr":0,"search":0,"total":1}}

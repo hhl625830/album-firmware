@@ -1,0 +1,107 @@
+<view class="page">
+
+  <!-- ================= 加载中：骨架屏，不转圈 ================= -->
+  <block wx:if="{{scene === 'loading'}}">
+    <view class="card sk-card">
+      <view class="sk-thumb skeleton"></view>
+      <view class="sk-lines">
+        <view class="sk-line skeleton" style="width: 240rpx;"></view>
+        <view class="sk-line skeleton" style="width: 160rpx;"></view>
+      </view>
+    </view>
+    <view class="actions">
+      <view class="act-btn skeleton"></view>
+      <view class="act-btn skeleton"></view>
+    </view>
+    <view class="grid">
+      <view wx:for="{{[1,2,3,4,5,6]}}" wx:key="*this" class="grid-item skeleton"></view>
+    </view>
+  </block>
+
+  <!-- ================= 未绑定 ================= -->
+  <block wx:elif="{{scene === 'unbound'}}">
+    <view class="card center-block">
+      <text class="block-title">还没有连接相框</text>
+      <text class="block-desc">跟着相框屏幕上的提示操作即可完成连接</text>
+      <view class="btn-primary block-btn" bindtap="goBind">去连接</view>
+    </view>
+  </block>
+
+  <!-- ================= 接口错误 ================= -->
+  <block wx:elif="{{scene === 'error'}}">
+    <view class="card center-block">
+      <text class="block-title">加载失败</text>
+      <text class="block-desc">网络或服务异常，下拉可重试</text>
+      <view class="btn-secondary block-btn" bindtap="retry">重试</view>
+    </view>
+  </block>
+
+  <!-- ================= 正常 ================= -->
+  <block wx:else>
+    <!-- 整卡可点进设置：箭头是唯一的可点暗示，不加「设置」文字以免首页变密 -->
+    <view class="card status-card" hover-class="card-hover" bindtap="goSettings">
+      <view class="status-top">
+        <view class="thumb">
+          <image wx:if="{{coverUrl}}" class="thumb-img" src="{{coverUrl}}" mode="aspectFill" />
+          <view wx:else class="thumb-img ph"></view>
+        </view>
+        <view class="status-info">
+          <text class="device-name">{{deviceName}}</text>
+          <view class="pill {{online ? 'pill-online' : 'pill-offline'}}">
+            <text class="pill-text">{{online ? '在线' : '离线'}}</text>
+          </view>
+        </view>
+        <view class="chev"></view>
+      </view>
+
+      <view class="meta-row">
+        <view class="meta-col">
+          <text class="meta-label">固件</text>
+          <text class="meta-value">{{fw}}</text>
+        </view>
+        <view class="meta-col">
+          <text class="meta-label">已缓存</text>
+          <text class="meta-value">{{cacheCount}}</text>
+        </view>
+        <view class="meta-col">
+          <text class="meta-label">缓存占用</text>
+          <text class="meta-value">{{cacheText}}</text>
+        </view>
+      </view>
+    </view>
+
+    <view class="actions">
+      <view class="btn-primary act-btn" bindtap="goUpload">传照片</view>
+      <view class="btn-secondary act-btn" bindtap="goChat">和相框说话</view>
+    </view>
+
+    <view wx:if="{{!online}}" class="notice">
+      <text class="notice-text">相框当前离线，照片会在相框联网后送达</text>
+    </view>
+
+    <view class="section-head">
+      <text class="section-title">最近照片</text>
+      <text class="section-more" bindtap="goAll">全部</text>
+    </view>
+
+    <view wx:if="{{photos.length === 0}}" class="card center-block empty-block">
+      <text class="block-title">还没有照片</text>
+      <text class="block-desc">传第一张照片，相框就能看到了</text>
+      <view class="btn-primary block-btn" bindtap="goUpload">传照片</view>
+    </view>
+
+    <view wx:else class="grid">
+      <view wx:for="{{photos}}" wx:key="asset_id" class="grid-item">
+        <image wx:if="{{item.thumb_url}}" class="grid-img" src="{{item.thumb_url}}" mode="aspectFill" lazy-load />
+        <view wx:else class="grid-img ph"></view>
+        <view class="badge badge-{{item.badgeKey}}">{{item.badgeText}}</view>
+      </view>
+    </view>
+
+    <view class="bottom-gap"></view>
+  </block>
+
+</view>
+
+<!-- 隐私授权弹窗：由 utils/privacy.js 在需要时拉起，页面不控制显隐 -->
+<privacy-sheet />

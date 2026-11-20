@@ -1,0 +1,258 @@
+/**
+ * disp_policy.c — 快照到渲染计划的仲裁实现
+ *
+ * 全部是纯函数：不读时钟、不写全局、不分配、不碰 LVGL。
+ * 屏幕在没有面板的机器上也能被"预演"，这是这个文件存在的唯一理由。
+ */
+#include "disp_policy.h"
+
+#include <string.h>
+
+#include "app_pair_text.h"
+#include "cand_layout.h"
+
+/* 灯色表：亮度刻意压到 255 的 1/4~1/3。
+ * WS2812 单灯满亮约 60mA，拍照面框上贴着屏，全亮会在屏边缘反光。
+ * 颜色只做辅助：任何一条都必须在 led.on == false 时不影响主区域语义。 */
+static const disp_led_t LED_OFF = { false, 0, 0, 0, 0 };
+
+static disp_led_t led_of(app_scene_id_t scene, disp_main_t main)
+{
+    if (main == DISP_MAIN_OTA) {
+        const disp_led_t l = { true, 48, 48, 48, 1200 }; /* 白，慢呼吸 */
+        return l;
+    }
+    if (main == DISP_MAIN_PAIR) {
+        const disp_led_t l = { true, 40, 40, 40, 0 }; /* 白，常亮：请用户动手 */
+        return l;
+    }
+    if (main != DISP_MAIN_NOTICE) {
+        return LED_OFF; /* BOOT / IDLE / PHOTO：屏自己会说话，灯是干扰 */
+    }
+
+    switch (scene) {
+    case SCENE_LISTENING:
+    case SCENE_VOICE_RECORDING: {
+        /* 录音中与「已唤醒待起音」共用同一档绿灯呼吸：对用户来说这两步是同一件事
+         * （它在听），差别只在副行文案。灯不该替屏幕表达更细的语义 */
+        const disp_led_t l = { true, 0, 64, 48, 900 };
+        return l;
+    }
+    case SCENE_THINKING: {
+        const disp_led_t l = { true, 0, 24, 72, 1400 };
+        return l;
+    }
+    case SCENE_NET_CONFIG: {
+        const disp_led_t l = { true, 72, 48, 0, 0 };
+        return l;
+    }
+    case SCENE_FAULT: {
+        const disp_led_t l = { true, 80, 0, 0, 0 };
+        return l;
+    }
+    default:
+        /* EMPTY：屏上已经是大字「没有找到」，再闪灯只是烦人 */
+        return LED_OFF;
+    }
+}
+
+static disp_main_t main_of(app_scene_id_t scene)
+{
+    switch (scene) {
+    case SCENE_BOOT:       return DISP_MAIN_BOOT;
+    case SCENE_IDLE:       return DISP_MAIN_IDLE;
+    case SCENE_PHOTO:      return DISP_MAIN_PHOTO;
+    case SCENE_OTA:        return DISP_MAIN_OTA;
+    case SCENE_PAIR:       return DISP_MAIN_PAIR;
+    /* 下面这些共用「大字提示」布局：只有文案不同，布局一致 */
+    case SCENE_LISTENING:
+    case SCENE_THINKING:
+    case SCENE_EMPTY:
+    case SCENE_NET_CONFIG:
+    case SCENE_FAULT:
+    /* v1.1 追加的 4 个语音落点。**必须逐个列出来**：漏一个就落到 default 的
+     * DISP_MAIN_BOOT —— 用户说完话之后屏上会重画启动页，看起来像设备重启了。 */
+    case SCENE_VOICE_RECORDING:
+    case SCENE_ERR_ASR:
+    case SCENE_ERR_NET:
+    case SCENE_OFFLINE:    return DISP_MAIN_NOTICE;
+    default:               return DISP_MAIN_BOOT;
+    }
+}
+
+/**
+ * 顶部常驻横条推导。**优先级：故障 > 静音 > 无**。
+ *
+ * 为什么故障优先：静音是用户自己能点的（角标就在横条右边），故障不能 ——
+ * 「用户改不动的那件事」要先说。两个同时成立时只显示一条：横条只有 32px 高、
+ * 一行字，叠两条等于两条都读不完。
+ *
+ * 为什么在策略层而不是 ui_model：这两个输入（muted / mic_fault）是运行态字段，
+ * 而 ui_model 的职责是「事件 → 语义」，不是「语义 → 像素布局」。更要紧的是
+ * app_ui_model 在分层表里只能依赖 app_core，它读得到 app_state，但横条属于
+ * 渲染计划（disp_frame_t），归本层。
+ */
+static disp_strip_t strip_of(const app_state_t *state, disp_main_t main)
+{
+    /* BOOT 期不推导：此时 muted / mic_fault 还是初值，照实画就会在开机瞬间
+     * 闪一条「麦克风已关闭」。误报比不报更伤信任 —— 与 NET 角标同一条理由 */
+    if (main == DISP_MAIN_BOOT) {
+        return DISP_STRIP_NONE;
+    }
+    if (state->mic_fault) {
+        return DISP_STRIP_MIC_FAULT;
+    }
+    if (state->muted) {
+        return DISP_STRIP_MUTE;
+    }
+    return DISP_STRIP_NONE;
+}
+
+disp_frame_t disp_policy_resolve(const ui_model_snapshot_t *snap,
+                                 const app_state_t         *state,
+                                 const disp_env_t          *env)
+{
+    disp_frame_t f;
+    memset(&f, 0, sizeof(f));
+    f.main = DISP_MAIN_BOOT;
+    f.photo = DISP_PHOTO_NONE;
+    f.led = LED_OFF;
+
+    /* 缺输入按最保守处理：还没准备好的设备不该点亮背光、也不该声称有照片 */
+    if (snap == NULL || state == NULL) {
+        return f;
+    }
+
+    const app_scene_id_t scene = snap->scene;
+    f.main = main_of(scene);
+
+    /* ---------------- 照片区域 ---------------- */
+    if (f.main == DISP_MAIN_PHOTO) {
+        /*
+         * 以运行态 cur_asset_id 为准，不看 snap->asset_id —— 后者是遥测副本，
+         * 出问题时必须以「真正在屏上的那张」判断。
+         *
+         * 空串 = 场景已切到 PHOTO 但照片还没落位（命令 ack 了、commit 还没到）。
+         * 这时画 LOADING 占位而不是黑屏：全黑会被当成死机。
+         */
+        f.photo = (state->cur_asset_id[0] != '\0') ? DISP_PHOTO_READY : DISP_PHOTO_LOADING;
+    }
+    /*
+     * 非 PHOTO 场景一律 photo=NONE，哪怕 cur_asset_id 还留着上一张。
+     * 唤醒/检索时如果沿用「有 asset 就画」，用户会以为检索结果就是旧图。
+     */
+    /* ---------------- 角标 ---------------- */
+    /*
+     * BOOT 期不画角标：此时 app_state 里 net_up 还是初值 false，
+     * 照实画就是开机一瞬间闪一个"断网"图标 —— 误报比不报更伤信任。
+     */
+    if (f.main != DISP_MAIN_BOOT) {
+        if (!state->net_up) {
+            f.badges |= DISP_BADGE_NET;
+        }
+        if (state->muted) {
+            f.badges |= DISP_BADGE_MUTE;
+        }
+        /* 降级角标：只在**真有照片**时才点亮。
+         * 检索降级但照片还没画出来时点亮，会在 THINKING 页上挂一个"结果可能不准"，
+         * 而此刻屏幕上根本没有结果 —— 那是没有指代对象的标签 */
+        if (snap->degraded && f.main == DISP_MAIN_PHOTO) {
+            f.badges |= DISP_BADGE_DEGRADED;
+        }
+    }
+
+    /* ---------------- 文字 ---------------- */
+    f.show_title = (snap->title[0] != '\0');
+    f.show_text = (snap->text[0] != '\0');
+    /*
+     * PHOTO 场景下文字照样透传：EV_CACHE_LOW_SPACE 只改 text 不改 scene，
+     * 结果就是照片上要叠一条提示。这里不替它挑位置（渲染层按 main==PHOTO 画成横条），
+     * 但也不许丢 —— 丢了用户就永远不知道空间不足。
+     */
+
+    /* ---------------- 进度与配对 ---------------- */
+    if (f.main == DISP_MAIN_OTA) {
+        f.show_progress = true;
+        f.progress = (uint8_t)((snap->progress > 100U) ? 100U : snap->progress);
+    }
+
+    if (f.main == DISP_MAIN_PAIR) {
+        /* 超过 6 位一律截断：屏幕只有 6 个格子，多出来的位画不出来也不该影响布局 */
+        f.entry_len = (uint8_t)((snap->entry_len > 6U) ? 6U : snap->entry_len);
+        /* 什么时候该把键盘置灰：状态机此刻本来就会拒绝按键（在途/冷却/已绑定）。
+         * 界面不表达这一点，用户只会以为触屏坏了 —— 而真实原因要等 15s 或 60s 才结束。 */
+        f.keypad_enabled = (snap->pair_state != (uint8_t)APP_PAIR_ST_CLAIMING) &&
+                           (snap->pair_state != (uint8_t)APP_PAIR_ST_LOCKED) &&
+                           (snap->pair_state != (uint8_t)APP_PAIR_ST_BOUND);
+    }
+
+    /* ---------------- 候选条 ---------------- */
+    /*
+     * 条子只属于照片画面：THINKING / EMPTY 阶段虽然已经有候选数，但还没有可点的画面，
+     * 提前把条子画出来等于让用户点一张还没到的图。
+     * 单张不画条（cand_count <= 1）—— 直接铺满，见 cand_layout.h。
+     */
+    if (f.main == DISP_MAIN_PHOTO && snap->cand_count > 1U) {
+        f.show_strip = true;
+        f.cand_count = snap->cand_count;
+        /* 页码 clamp 到这里而不是信任调用方：翻页发生在触摸回调里，
+         * 而候选可能刚被新一轮结果截短（第 2 页变没了），此时旧页码越界。 */
+        const uint8_t pages = cand_page_count(snap->cand_count);
+        uint8_t       page = (env != NULL) ? env->cand_page : 0U;
+        if (pages > 0U && page >= pages) {
+            page = (uint8_t)(pages - 1U);
+        }
+        f.strip_page = page;
+    }
+
+    /* ---------------- 顶部常驻横条 ---------------- */
+    /* 放在最后算：它要读 f.main（BOOT 不画），而 f.main 可能被上面的分支改过 */
+    f.strip_hint = strip_of(state, f.main);
+
+    /* ---------------- 灯与背光 ---------------- */
+    f.led = led_of(scene, f.main);
+    if (env != NULL && !env->led_enabled) {
+        /* 灯全关：只清灯，其余字段不动 —— 语义必须完整落在屏幕上 */
+        f.led = LED_OFF;
+    }
+    if (f.led.on && (f.led.r | f.led.g | f.led.b) == 0) {
+        f.led.on = false; /* 颜色全 0 却声称亮着，驱动侧会当成"亮了但看不见" */
+    }
+
+    f.backlight = (env != NULL) && env->panel_ready && env->first_frame;
+
+    return f;
+}
+
+bool disp_frame_equal(const disp_frame_t *a, const disp_frame_t *b)
+{
+    if (a == b) {
+        return true;
+    }
+    if (a == NULL || b == NULL) {
+        return false;
+    }
+    return a->main == b->main &&
+           a->photo == b->photo &&
+           a->badges == b->badges &&
+           a->show_title == b->show_title &&
+           a->show_text == b->show_text &&
+           a->show_progress == b->show_progress &&
+           a->progress == b->progress &&
+           a->entry_len == b->entry_len &&
+           a->show_strip == b->show_strip &&
+           a->cand_count == b->cand_count &&
+           a->strip_page == b->strip_page &&
+           a->keypad_enabled == b->keypad_enabled &&
+           /* ⚠️ strip_hint 必须进比较：它不进帧，用户点角标切换静音后
+            * scene / cand_count 都没变，帧比较判定"无变化"，横条就永远不出现 /
+            * 永远不消失 —— 而屏上唯一能解释「为什么喊它没反应」的就是这条横条。
+            * （这正是 disp_policy.h 里那句 T03 备注要求在这里补上的东西。） */
+           a->strip_hint == b->strip_hint &&
+           a->led.on == b->led.on &&
+           a->led.r == b->led.r &&
+           a->led.g == b->led.g &&
+           a->led.b == b->led.b &&
+           a->led.period_ms == b->led.period_ms &&
+           a->backlight == b->backlight;
+}

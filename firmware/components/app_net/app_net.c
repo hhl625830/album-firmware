@@ -1,0 +1,1418 @@
+/**
+ * app_net.c — Wi-Fi / HTTPS / 设备令牌 / 时间同步（开发文档 §4.1）
+ *
+ * 三件容易做错的事，这里都写死了：
+ *   1. **令牌续期**：设备令牌 24h，靠配对时的 device_secret 换新的。没有这条路，
+ *      相框第二天就黑屏。换令牌走裸 http_request（不重试），避免与重试策略递归。
+ *   2. **时间不可信时不能信 exp**：SNTP 没同步前系统时间是 1970，算出来的剩余寿命
+ *      恒为"还很久"，所以时间不可信时一律以 401 为准，不去猜。
+ *   3. **响应缓冲进 PSRAM**：内部 SRAM 只留给 DMA。缓冲按需翻倍，硬上限 64KB，
+ *      超了返回 NO_MEM 而不是把堆吃光。
+ *
+ * 线程约束：只允许 net 任务与照片任务调用；共享凭据用互斥锁保护。
+ */
+#include "app_net.h"
+
+#include <stdio.h>
+#include <string.h>
+#include <time.h>
+
+#include "esp_crt_bundle.h"
+#include "esp_app_desc.h"
+#include "esp_event.h"
+#include "esp_http_client.h"
+#include "esp_mac.h"
+#include "esp_netif.h"
+#include "esp_netif_sntp.h"
+#include "esp_random.h"
+#include "esp_timer.h"
+#include "esp_wifi.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "esp_heap_caps.h"
+#include "nvs.h"
+
+#include "app_core.h"
+#include "app_json.h"
+#include "prov_http.h"
+#include "provision.h"
+#include "net_retry.h"
+
+static const char *TAG = "app_net";
+
+#ifndef APP_NET_BASE_URL_DEFAULT
+#define APP_NET_BASE_URL_DEFAULT "http://127.0.0.1:8000"
+#endif
+#ifndef APP_NET_WIFI_SSID_DEFAULT
+#define APP_NET_WIFI_SSID_DEFAULT "" /* 生产由配网写入 NVS，编译期不硬编码 */
+#endif
+
+#define NVS_NS            "app_net"
+#define NVS_KEY_SSID      "wifi_ssid"
+#define NVS_KEY_PASS      "wifi_pass"
+#define NVS_KEY_BASE_URL  "base_url"
+#define NVS_KEY_DEV_ID    "dev_id"
+#define NVS_KEY_DEV_SEC   "dev_sec"
+#define NVS_KEY_DEV_TOKEN "dev_tok"
+#define NVS_KEY_TOKEN_EXP "tok_exp"
+
+#define URL_MAX 320U
+
+typedef struct {
+    char    device_id[APP_NET_ID_MAX];
+    char    device_secret[APP_NET_SECRET_MAX];
+    char    token[APP_NET_TOKEN_MAX];
+    int64_t token_exp_s; /* unix 秒；0 = 未知 */
+} net_cred_t;
+
+static net_cred_t        s_cred;
+static char              s_base_url[160] = APP_NET_BASE_URL_DEFAULT;
+static SemaphoreHandle_t s_lock;
+static volatile bool     s_online;
+static net_backoff_t     s_reconnect;
+
+/* SoftAP 配网：httpd 回调只写这两个字段 + notify，真正的 AP→STA 切换在 net 任务里做。
+ * 不能在 httpd 回调里停 httpd（会自己把自己停掉），这是这条边界的唯一理由。 */
+static prov_creds_t      s_prov_creds;
+static volatile bool     s_prov_done;
+static char              s_ap_ssid[32]; /* 配网热点名，给 net_status 自检用（与 wifi_ap ssid 同宽） */
+static volatile bool     s_prov_mode;   /* 配网进行中：抑制 STA 自动重连 */
+static esp_netif_t      *s_netif;
+static uint32_t          s_rotate_fail;
+
+/* ------------------------------------------------------------------ NVS */
+
+static void creds_load(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READONLY, &h) != ESP_OK) {
+        return;
+    }
+
+    size_t len = sizeof(s_cred.device_id);
+    (void)nvs_get_str(h, NVS_KEY_DEV_ID, s_cred.device_id, &len);
+    len = sizeof(s_cred.device_secret);
+    (void)nvs_get_str(h, NVS_KEY_DEV_SEC, s_cred.device_secret, &len);
+    len = sizeof(s_cred.token);
+    (void)nvs_get_str(h, NVS_KEY_DEV_TOKEN, s_cred.token, &len);
+
+    int64_t exp = 0;
+    if (nvs_get_i64(h, NVS_KEY_TOKEN_EXP, &exp) == ESP_OK) {
+        s_cred.token_exp_s = exp;
+    }
+
+    char url[sizeof(s_base_url)];
+    len = sizeof(url);
+    if (nvs_get_str(h, NVS_KEY_BASE_URL, url, &len) == ESP_OK && url[0] != '\0') {
+        memcpy(s_base_url, url, sizeof(s_base_url));
+    }
+
+    nvs_close(h);
+}
+
+static void creds_store(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) {
+        APP_LOGW(TAG, "nvs_open_fail", "stage=creds_store");
+        return;
+    }
+    (void)nvs_set_str(h, NVS_KEY_DEV_ID, s_cred.device_id);
+    (void)nvs_set_str(h, NVS_KEY_DEV_SEC, s_cred.device_secret);
+    (void)nvs_set_str(h, NVS_KEY_DEV_TOKEN, s_cred.token);
+    (void)nvs_set_i64(h, NVS_KEY_TOKEN_EXP, s_cred.token_exp_s);
+    (void)nvs_commit(h);
+    nvs_close(h);
+}
+
+/* ------------------------------------------------------------ Wi-Fi 事件 */
+
+static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
+{
+    (void)arg;
+
+    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
+        (void)esp_wifi_connect();
+        return;
+    }
+
+    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        /**
+         * reason 必须打出来：连不上时用户看到的只是「一直转圈」，而这里的数字能直接
+         * 分成三类处置 —— 201(找不到 AP)/205(连上又断)=信号或 SSID 错；
+         * 15(4-way 超时)/204=密码错；2/4=认证模式不匹配(开放 vs WPA2)。
+         * 没有这个数字，Wi-Fi 问题只能靠猜。
+         */
+        const wifi_event_sta_disconnected_t *d = (const wifi_event_sta_disconnected_t *)data;
+        const bool was = s_online;
+        s_online = false;
+        if (was) {
+            app_event_t ev = { .id = EV_NET_DOWN };
+            (void)app_event_post(&ev);
+            APP_LOGW(TAG, "net_down", "attempt=%u", (unsigned)net_backoff_attempts(&s_reconnect));
+        } else {
+            APP_LOGW(TAG, "sta_disconnected", "reason=%u rssi=%d",
+                     (unsigned)(d != NULL ? d->reason : 0U), (int)(d != NULL ? d->rssi : 0));
+        }
+        /* 配网模式下不自动重连：STA 配置刚被清空，重连只会制造无谓的失败日志 */
+        if (s_prov_mode) {
+            APP_LOGI(TAG, "sta_reconnect_skip", "reason=provisioning");
+            return;
+        }
+        /* 重连退避：几十台相框同时掉线不会同时重连（抖动在 net_backoff 里） */
+        const uint32_t wait_ms = net_backoff_next_ms(&s_reconnect);
+        APP_LOGI(TAG, "net_reconnect_in", "ms=%u", (unsigned)wait_ms);
+        vTaskDelay(pdMS_TO_TICKS(wait_ms));
+        (void)esp_wifi_connect();
+        return;
+    }
+
+    if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+        const ip_event_got_ip_t *ip = (const ip_event_got_ip_t *)data;
+        s_online = true;
+        net_backoff_on_success(&s_reconnect);
+
+        wifi_ap_record_t ap;
+        int8_t rssi = 0;
+        if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+            rssi = ap.rssi;
+        }
+
+        app_state_t st;
+        if (app_state_get(&st) == APP_OK) {
+            st.net_up = true;
+            st.rssi = rssi;
+            (void)app_state_set(&st);
+        }
+
+        app_event_t ev = { .id = EV_NET_UP };
+        (void)app_event_post(&ev);
+
+        char ipbuf[16];
+        esp_ip4addr_ntoa(&ip->ip_info.ip, ipbuf, sizeof(ipbuf));
+        APP_LOGI(TAG, "net_up", "ip=%s rssi=%d", ipbuf, (int)rssi);
+
+        /* 时间同步交给 net_http 任务：sntp 的 sync_wait 会阻塞最多 8s，
+         * 在事件循环里等它等于把关联/断开事件全按住 */
+        (void)app_task_notify(APP_TASK_NET);
+    }
+}
+
+/**
+ * net_http 任务（表里 core0 / prio8 / 12KB）：只做「不能占着事件循环做的事」。
+ *
+ * 目前只有 SNTP。为什么必须有这一步：TLS 校验证书要看系统时间，
+ * 而设备上电时是 1970 —— 时间不可信时 `exp` 一类的判断全是错的（净效果是
+ * 「永不续令牌」）。30s 周期兜底同样重要：通知可能因为重连重复到达，
+ * 也可能一次都没来（开机即在线、事件早于任务创建）。
+ */
+/**
+ * 把配网收到的凭据切进 STA：停 httpd → 从 APSTA 退回纯 STA → set_config → connect。
+ * 运行在 net 任务，不在 httpd 回调里 —— 回调停掉自己所在的服务器是未定义行为。
+ */
+static void prov_apply_and_switch(void)
+{
+    APP_LOGI(TAG, "prov_apply", "ssid_len=%u psk_len=%u",
+             (unsigned)strlen(s_prov_creds.ssid), (unsigned)strlen(s_prov_creds.psk));
+
+    s_prov_mode = false; /* 退出配网：放行 STA 重连（新凭据下面会 set） */
+    prov_http_stop();
+
+    /* 凭据先落 NVS，再切网：中途掉电下次开机仍能用新密码连 */
+    if (net_set_wifi(s_prov_creds.ssid, s_prov_creds.psk) != APP_OK) {
+        APP_LOGE(TAG, "prov_store_fail", "stage=switch");
+        return;
+    }
+
+    (void)esp_wifi_set_mode(WIFI_MODE_STA);
+    wifi_config_t sta = {0};
+    memcpy(sta.sta.ssid, s_prov_creds.ssid, sizeof(sta.sta.ssid) - 1);
+    memcpy(sta.sta.password, s_prov_creds.psk, sizeof(sta.sta.password) - 1);
+    sta.sta.threshold.authmode =
+        (s_prov_creds.psk[0] == '\0') ? WIFI_AUTH_OPEN : WIFI_AUTH_WPA2_PSK;
+    (void)esp_wifi_set_config(WIFI_IF_STA, &sta);
+    (void)esp_wifi_connect();
+    APP_LOGI(TAG, "prov_switched", "stage=sta_connect");
+}
+
+static void net_worker(void *arg)
+{
+    (void)arg;
+    for (;;) {
+        (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(30000));
+
+        /* 配网提交：httpd 回调置标志，这里做真正的切换 */
+        if (s_prov_done) {
+            s_prov_done = false;
+            prov_apply_and_switch();
+            continue; /* 切网后这一轮不做时间同步，等 GOT_IP 通知 */
+        }
+
+        if (s_online && !net_time_valid()) {
+            (void)net_time_sync();
+        }
+    }
+}
+
+app_err_t net_init(void)
+{
+    if (s_lock == NULL) {
+        s_lock = xSemaphoreCreateMutex();
+        if (s_lock == NULL) {
+            return APP_ERR_NO_MEM;
+        }
+    }
+
+    creds_load();
+    net_backoff_init(&s_reconnect, 1000, 60000, esp_random());
+
+    if (s_cred.device_id[0] != '\0') {
+        APP_LOGI(TAG, "cred_loaded", "has_id=%d has_secret=%d",
+                 (int)(s_cred.device_id[0] != '\0'), (int)(s_cred.device_secret[0] != '\0'));
+    }
+
+    ESP_ERROR_CHECK(esp_netif_init());
+    ESP_ERROR_CHECK(esp_event_loop_create_default());
+
+    if (s_netif == NULL) {
+        s_netif = esp_netif_create_default_wifi_sta();
+        if (s_netif == NULL) {
+            APP_LOGE(TAG, "netif_fail", "stage=sta_create");
+            return APP_ERR_WIFI;
+        }
+    }
+
+    wifi_init_config_t wcfg = WIFI_INIT_CONFIG_DEFAULT();
+    const esp_err_t err = esp_wifi_init(&wcfg);
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) {
+        APP_LOGE(TAG, "wifi_init_fail", "err=%d", (int)err);
+        return APP_ERR_WIFI;
+    }
+
+    (void)esp_event_handler_instance_register(WIFI_EVENT, ESP_EVENT_ANY_ID, on_wifi_event, NULL, NULL);
+    (void)esp_event_handler_instance_register(IP_EVENT, IP_EVENT_STA_GOT_IP, on_wifi_event, NULL, NULL);
+
+    char ssid[33] = APP_NET_WIFI_SSID_DEFAULT;
+    char pass[65] = {0};
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READONLY, &h) == ESP_OK) {
+        size_t len = sizeof(ssid);
+        (void)nvs_get_str(h, NVS_KEY_SSID, ssid, &len);
+        len = sizeof(pass);
+        (void)nvs_get_str(h, NVS_KEY_PASS, pass, &len);
+        nvs_close(h);
+    }
+
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+
+    /* net 任务无论有无凭据都要建：有凭据时它做时间同步；
+     * 无凭据时它承载配网提交后的 AP→STA 切换（回调不能在 httpd 线程停自己）。 */
+    const app_err_t terr = app_task_create(APP_TASK_NET, net_worker, NULL);
+    if (terr != APP_OK) {
+        APP_LOGW(TAG, "net_task_create", "err=%d hint=time_sync_off", (int)terr);
+    }
+
+    if (ssid[0] == '\0') {
+        /* 没有配网信息：发事件让 UI 引导，SoftAP 由 app_main 调 net_provision_start() 起 */
+        APP_LOGW(TAG, "no_wifi_config", "stage=init");
+        app_event_t ev = { .id = EV_NET_PROV_NEEDED };
+        (void)app_event_post(&ev);
+        return APP_ERR_INVALID_STATE;
+    }
+
+    wifi_config_t sta = {0};
+    memcpy(sta.sta.ssid, ssid, sizeof(sta.sta.ssid) - 1);
+    memcpy(sta.sta.password, pass, sizeof(sta.sta.password) - 1);
+    sta.sta.threshold.authmode = (pass[0] == '\0') ? WIFI_AUTH_OPEN : WIFI_AUTH_WPA2_PSK;
+
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sta));
+    ESP_ERROR_CHECK(esp_wifi_start());
+
+    APP_LOGI(TAG, "wifi_started", "ssid_len=%u", (unsigned)strlen(ssid));
+
+    /* 这里**不**起配对任务：配对属于 app_main 的 stage 顺序，见 app_main.c。
+     * 放在这里意味着「Wi-Fi 没配好就永远进不了配对页」—— 而「未绑定」才是设备的
+     * 第一状态，输 6 位码根本不需要网络，需要网络的只是提交那一步。 */
+    return APP_OK;
+}
+
+/** httpd 收到合法凭据：只搬字节 + 置标志，不碰 Wi-Fi（切网在 net 任务） */
+static bool on_prov_creds(const prov_creds_t *creds, void *user)
+{
+    (void)user;
+    s_prov_creds = *creds;
+    s_prov_done = true;
+    (void)app_task_notify(APP_TASK_NET);
+    return true;
+}
+
+app_err_t net_provision_start(void)
+{
+    /* 已有配网凭据就不进配网模式，避免用户清了 NVS 之外的方式误触发 */
+    net_status_t st;
+    if (net_status(&st) == APP_OK && st.has_wifi) {
+        APP_LOGI(TAG, "prov_skip", "reason=has_wifi");
+        return APP_OK;
+    }
+
+    s_prov_mode = true;
+
+    static esp_netif_t *s_ap_netif;
+    if (s_ap_netif == NULL) {
+        s_ap_netif = esp_netif_create_default_wifi_ap();
+        if (s_ap_netif == NULL) {
+            APP_LOGE(TAG, "prov_ap_netif_fail", "stage=init");
+            return APP_ERR_WIFI;
+        }
+    }
+
+    /* 清掉驱动层的旧 STA 配置：Wi-Fi 驱动把凭据存在自己的 NVS（config NVS flash:
+     * enabled），net_clear_wifi 只清了 app_net 的 key。不清这里，设备一边显示
+     * "请配网"、一边用旧密码自动连着网，用户会以为配网没生效。 */
+    (void)esp_wifi_disconnect();
+    wifi_config_t empty_sta = {0};
+    (void)esp_wifi_set_config(WIFI_IF_STA, &empty_sta);
+
+    /* APSTA：STA 侧保持未连接，AP 侧给手机连。配网成功后 prov_apply_and_switch
+     * 会退回纯 STA。不直接 WIFI_MODE_AP 是为了让 on_wifi_event 的 STA 处理器
+     * 保持注册、配置切换后能立刻 connect。 */
+    if (esp_wifi_set_mode(WIFI_MODE_APSTA) != ESP_OK) {
+        APP_LOGE(TAG, "prov_mode_fail", "stage=apsta");
+        return APP_ERR_WIFI;
+    }
+
+    wifi_config_t ap = {0};
+    char ap_ssid[16];
+    prov_ap_ssid(net_sn(), ap_ssid, sizeof(ap_ssid));
+    snprintf((char *)ap.ap.ssid, sizeof(ap.ap.ssid), "相册-%s", ap_ssid);
+    snprintf(s_ap_ssid, sizeof(s_ap_ssid), "%s", (char *)ap.ap.ssid);
+    ap.ap.channel = 1;
+    ap.ap.ssid_len = (uint8_t)strlen((char *)ap.ap.ssid);
+    ap.ap.max_connection = 2;
+    ap.ap.beacon_interval = 100;
+    if (esp_wifi_set_config(WIFI_IF_AP, &ap) != ESP_OK || esp_wifi_start() != ESP_OK) {
+        APP_LOGE(TAG, "prov_ap_start_fail", "stage=ap");
+        return APP_ERR_WIFI;
+    }
+
+    const app_err_t err = prov_http_start(on_prov_creds, NULL);
+    if (err != APP_OK) {
+        APP_LOGE(TAG, "prov_http_fail", "err=%d", (int)err);
+        return err;
+    }
+
+    /* 屏幕文案切到配网引导：把 AP 名塞进 20B 值事件载荷（"相册-XXXX" UTF-8 = 11B），
+     * ui_model 禁止依赖 app_net，只能靠事件拿到热点名 —— 这是分层红线下的唯一通道。 */
+    app_event_t ev = { .id = EV_NET_PROV_NEEDED };
+    const char *apname = (const char *)ap.ap.ssid;
+    const size_t apname_len = strlen(apname) + 1; /* 含 NUL */
+    ev.len = (uint16_t)((apname_len <= APP_EVENT_PAYLOAD_BYTES) ? apname_len : APP_EVENT_PAYLOAD_BYTES);
+    memcpy(ev.p.raw, apname, ev.len);
+    ev.p.raw[APP_EVENT_PAYLOAD_BYTES - 1] = '\0'; /* 极端情况也保证是合法 C 串 */
+    (void)app_event_post(&ev);
+
+    APP_LOGI(TAG, "prov_ready", "ssid=%s http=80", apname);
+    return APP_OK;
+}
+
+bool net_is_online(void)
+{
+    return s_online;
+}
+
+bool net_time_valid(void)
+{
+    const time_t now = time(NULL);
+    struct tm t;
+    if (localtime_r(&now, &t) == NULL) {
+        return false;
+    }
+    /* 早于 2024 年就认为没同步过；比这更早的时间只可能是 RTC 默认值 */
+    return (t.tm_year + 1900) >= 2024;
+}
+
+const char *net_base_url(void)
+{
+    return s_base_url;
+}
+
+app_err_t net_set_base_url(const char *url)
+{
+    if (url == NULL || url[0] == '\0' || strlen(url) >= sizeof(s_base_url)) {
+        return APP_ERR_INVALID_ARG;
+    }
+    memcpy(s_base_url, url, strlen(url) + 1);
+
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
+        (void)nvs_set_str(h, NVS_KEY_BASE_URL, s_base_url);
+        (void)nvs_commit(h);
+        nvs_close(h);
+    }
+    return APP_OK;
+}
+
+app_err_t net_set_wifi(const char *ssid, const char *psk)
+{
+    if (ssid == NULL) {
+        return APP_ERR_INVALID_ARG;
+    }
+    const size_t ssid_len = strlen(ssid);
+    const size_t psk_len = (psk == NULL) ? 0U : strlen(psk);
+    if (ssid_len == 0U || ssid_len > 32U) {
+        return APP_ERR_INVALID_ARG;
+    }
+    /* WPA2-PSK 的合法长度；空密码表示开放网络（家里给老人用的热点确实可能不加密） */
+    if (psk_len != 0U && (psk_len < 8U || psk_len > 63U)) {
+        return APP_ERR_INVALID_ARG;
+    }
+
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) {
+        return APP_ERR_IO;
+    }
+    esp_err_t err = nvs_set_str(h, NVS_KEY_SSID, ssid);
+    if (err == ESP_OK) {
+        err = nvs_set_str(h, NVS_KEY_PASS, (psk == NULL) ? "" : psk);
+    }
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+
+    if (err != ESP_OK) {
+        APP_LOGE(TAG, "wifi_store_fail", "err=%d", (int)err);
+        return APP_ERR_IO;
+    }
+    APP_LOGI(TAG, "wifi_stored", "ssid_len=%u psk_len=%u",
+             (unsigned)ssid_len, (unsigned)psk_len);
+    return APP_OK;
+}
+
+app_err_t net_clear_wifi(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) != ESP_OK) {
+        return APP_ERR_IO;
+    }
+    esp_err_t err = nvs_erase_key(h, NVS_KEY_SSID);
+    if (err == ESP_OK) {
+        err = nvs_erase_key(h, NVS_KEY_PASS);
+    }
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    APP_LOGI(TAG, "wifi_cleared", "err=%d", (int)err);
+    return (err == ESP_OK || err == ESP_ERR_NVS_NOT_FOUND) ? APP_OK : APP_ERR_IO;
+}
+
+app_err_t net_clear_credentials(void)
+{
+    if (s_lock != NULL) {
+        (void)xSemaphoreTake(s_lock, portMAX_DELAY);
+    }
+    memset(&s_cred, 0, sizeof(s_cred));
+
+    app_err_t out = APP_OK;
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READWRITE, &h) == ESP_OK) {
+        (void)nvs_erase_key(h, NVS_KEY_DEV_ID);
+        (void)nvs_erase_key(h, NVS_KEY_DEV_SEC);
+        (void)nvs_erase_key(h, NVS_KEY_DEV_TOKEN);
+        (void)nvs_erase_key(h, NVS_KEY_TOKEN_EXP);
+        if (nvs_commit(h) != ESP_OK) {
+            out = APP_ERR_IO;
+        }
+        nvs_close(h);
+    } else {
+        out = APP_ERR_IO;
+    }
+    if (s_lock != NULL) {
+        (void)xSemaphoreGive(s_lock);
+    }
+
+    APP_LOGW(TAG, "creds_cleared", "err=%d", (int)out);
+    return out;
+}
+
+app_err_t net_status(net_status_t *out)
+{
+    if (out == NULL) {
+        return APP_ERR_INVALID_ARG;
+    }
+    memset(out, 0, sizeof(*out));
+
+    out->online    = s_online;
+    out->time_valid = net_time_valid();
+    out->prov_active = prov_http_running();
+    snprintf(out->ap_ssid, sizeof(out->ap_ssid), "%s", s_ap_ssid);
+    memcpy(out->base_url, s_base_url, sizeof(out->base_url));
+    snprintf(out->device_id, sizeof(out->device_id), "%s", s_cred.device_id);
+    out->paired = (s_cred.device_id[0] != '\0');
+
+    if (s_lock != NULL) {
+        (void)xSemaphoreTake(s_lock, portMAX_DELAY);
+        memcpy(out->device_id, s_cred.device_id, sizeof(out->device_id));
+        out->paired = (s_cred.device_id[0] != '\0' && s_cred.device_secret[0] != '\0');
+        (void)xSemaphoreGive(s_lock);
+    }
+
+    snprintf(out->sn, sizeof(out->sn), "%s", net_sn());
+
+    /* Wi-Fi 侧：NVS 里的 SSID 与实时 RSSI/IP 分开取，未 init 时也不崩 */
+    nvs_handle_t h;
+    if (nvs_open(NVS_NS, NVS_READONLY, &h) == ESP_OK) {
+        char ssid[33] = {0};
+        size_t len = sizeof(ssid);
+        if (nvs_get_str(h, NVS_KEY_SSID, ssid, &len) == ESP_OK && ssid[0] != '\0') {
+            out->has_wifi = true;
+        }
+        nvs_close(h);
+    }
+
+    if (s_online) {
+        wifi_ap_record_t ap;
+        if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+            out->rssi = ap.rssi;
+        }
+        if (s_netif != NULL) {
+            esp_netif_ip_info_t ip;
+            if (esp_netif_get_ip_info(s_netif, &ip) == ESP_OK) {
+                esp_ip4addr_ntoa(&ip.ip, out->ip, sizeof(out->ip));
+            }
+        }
+    }
+    return APP_OK;
+}
+
+const char *net_device_id(void)
+{
+    return s_cred.device_id;
+}
+
+static char s_sn[20];
+
+const char *net_sn(void)
+{
+    if (s_sn[0] != '\0') {
+        return s_sn;
+    }
+    uint8_t mac[6] = {0};
+    if (esp_read_mac(mac, ESP_MAC_WIFI_STA) != ESP_OK) {
+        /* 取不到就返回空串：绝不编一个，SN 漂移会在服务端堆出一排孤儿设备 */
+        APP_LOGE(TAG, "sn_mac_fail", "stage=efuse");
+        return "";
+    }
+    snprintf(s_sn, sizeof(s_sn), "SN-%02X%02X%02X%02X%02X%02X",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5]);
+    return s_sn;
+}
+
+bool net_is_paired(void)
+{
+    return s_cred.device_id[0] != '\0' && s_cred.device_secret[0] != '\0';
+}
+
+app_err_t net_set_credentials(const char *device_id, const char *device_secret)
+{
+    if (device_id == NULL || device_secret == NULL) {
+        return APP_ERR_INVALID_ARG;
+    }
+    if (strlen(device_id) >= sizeof(s_cred.device_id) ||
+        strlen(device_secret) >= sizeof(s_cred.device_secret)) {
+        return APP_ERR_INVALID_ARG;
+    }
+
+    memcpy(s_cred.device_id, device_id, strlen(device_id) + 1);
+    memcpy(s_cred.device_secret, device_secret, strlen(device_secret) + 1);
+    s_cred.token[0] = '\0';
+    s_cred.token_exp_s = 0;
+    creds_store();
+
+    APP_LOGI(TAG, "cred_saved", "id_len=%u", (unsigned)strlen(device_id));
+    return APP_OK;
+}
+
+void net_invalidate_token(void)
+{
+    if (s_lock == NULL) {
+        s_cred.token[0] = '\0';
+        return;
+    }
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(1000)) != pdTRUE) {
+        s_cred.token[0] = '\0'; /* 拿不到锁也要失效：用坏令牌比竞争更严重 */
+        return;
+    }
+    s_cred.token[0] = '\0';
+    s_cred.token_exp_s = 0;
+    creds_store();
+    (void)xSemaphoreGive(s_lock);
+}
+
+static bool token_fresh(void)
+{
+    if (s_cred.token[0] == '\0') {
+        return false;
+    }
+    if (s_cred.token_exp_s == 0) {
+        return true; /* 没记录过期：先用手上的，靠 401 兜底 */
+    }
+    if (!net_time_valid()) {
+        return true; /* 时间不可信时算不出剩余寿命，不做乐观假设也不做悲观失效 */
+    }
+    return (s_cred.token_exp_s - (int64_t)time(NULL)) > APP_NET_TOKEN_REFRESH_AHEAD_S;
+}
+
+static app_err_t http_request_once(const app_http_req_t *req, app_http_resp_t *resp);
+
+/** 用长期凭据换令牌。刻意不走 net_request_retry：避免与 AUTH 重试递归 */
+static app_err_t rotate_token(void)
+{
+    if (s_cred.device_id[0] == '\0' || s_cred.device_secret[0] == '\0') {
+        APP_LOGW(TAG, "rotate_no_cred", "stage=token");
+        return APP_ERR_AUTH;
+    }
+
+    char body[APP_NET_ID_MAX + APP_NET_SECRET_MAX + 64];
+    const int n = snprintf(body, sizeof(body), "{\"device_id\":\"%s\",\"secret\":\"%s\"}",
+                           s_cred.device_id, s_cred.device_secret);
+    if (n <= 0 || (size_t)n >= sizeof(body)) {
+        return APP_ERR_INVALID_ARG;
+    }
+
+    char url[URL_MAX];
+    snprintf(url, sizeof(url), "%s/v1/devices/token", s_base_url);
+
+    app_http_req_t rq = {
+        .method = "POST",
+        .url = url,
+        .content_type = "application/json",
+        .body = (const uint8_t *)body,
+        .body_len = (size_t)n,
+    };
+
+    app_http_resp_t rs = {0};
+    const app_err_t err = http_request_once(&rq, &rs);
+    if (err != APP_OK) {
+        s_rotate_fail++;
+        APP_LOGW(TAG, "rotate_transport_fail", "err=%d fails=%u", (int)err, (unsigned)s_rotate_fail);
+        http_resp_free(&rs);
+        return err;
+    }
+
+    app_err_t out = APP_ERR_HTTP;
+    if (rs.status == 200) {
+        char tok[APP_NET_TOKEN_MAX];
+        uint64_t ttl = 0;
+        if (app_json_get_str((const char *)rs.buf, rs.len, "token", tok, sizeof(tok), NULL) == APP_OK &&
+            app_json_get_u64((const char *)rs.buf, rs.len, "expires_in", &ttl) == APP_OK) {
+            if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(2000)) == pdTRUE) {
+                memcpy(s_cred.token, tok, sizeof(s_cred.token));
+                s_cred.token[sizeof(s_cred.token) - 1] = '\0';
+                s_cred.token_exp_s = net_time_valid() ? (int64_t)time(NULL) + (int64_t)ttl : 0;
+                creds_store();
+                (void)xSemaphoreGive(s_lock);
+            }
+            s_rotate_fail = 0;
+            APP_LOGI(TAG, "token_rotated", "ttl=%u", (unsigned)ttl);
+            out = APP_OK;
+        } else {
+            APP_LOGE(TAG, "rotate_parse_fail", "len=%u", (unsigned)rs.len);
+            out = APP_ERR_PARSE;
+        }
+    } else if (rs.status == 401 || rs.status == 403) {
+        /* 凭据被作废（解绑）：报 AUTH，让上层进入"需重新配对"，而不是每 5 分钟重试一次 */
+        s_rotate_fail++;
+        APP_LOGE(TAG, "cred_revoked", "status=%d", rs.status);
+        out = APP_ERR_AUTH;
+    } else {
+        s_rotate_fail++;
+        APP_LOGW(TAG, "rotate_status", "status=%d", rs.status);
+        out = APP_ERR_HTTP;
+    }
+
+    http_resp_free(&rs);
+    return out;
+}
+
+app_err_t net_ensure_token(void)
+{
+    if (s_lock == NULL) {
+        return APP_ERR_INVALID_STATE;
+    }
+
+    if (token_fresh()) {
+        return APP_OK;
+    }
+
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(2000)) != pdTRUE) {
+        return APP_ERR_BUSY;
+    }
+    /* 双检：等锁期间别人可能已经换好了 */
+    const bool now_fresh = token_fresh();
+    (void)xSemaphoreGive(s_lock);
+
+    return now_fresh ? APP_OK : rotate_token();
+}
+
+/* --------------------------------------------------------------- 配对 */
+
+app_err_t net_claim(const char *code, const char *name, pair_result_t *out_result)
+{
+    if (out_result != NULL) {
+        *out_result = PAIR_RESULT_NET; /* 保守默认：任何提前返回都不该被当成成功 */
+    }
+    if (code == NULL || strlen(code) != PAIR_CODE_LEN) {
+        return APP_ERR_INVALID_ARG;
+    }
+    for (size_t i = 0; i < PAIR_CODE_LEN; i++) {
+        if (code[i] < '0' || code[i] > '9') {
+            return APP_ERR_INVALID_ARG; /* 服务端码就是 6 位数字，别的字符一定是状态机有 bug */
+        }
+    }
+
+    const char *sn = net_sn();
+    if (sn[0] == '\0') {
+        return APP_ERR_INVALID_STATE;
+    }
+
+    /* name 直接拼进 JSON：去掉引号、反斜杠与控制字符，避免拼出非法报文 */
+    char nm[33];
+    size_t nlen = 0;
+    const char *src = (name != NULL && name[0] != '\0') ? name : "相框";
+    for (const char *p = src; *p != '\0' && nlen + 1U < sizeof(nm); p++) {
+        const unsigned char c = (unsigned char)*p;
+        if (c == '"' || c == '\\' || c < 0x20) {
+            continue;
+        }
+        nm[nlen++] = (char)c;
+    }
+    nm[nlen] = '\0';
+
+    char body[192];
+    const int bn = snprintf(body, sizeof(body),
+                            "{\"code\":\"%s\",\"sn\":\"%s\",\"fw\":\"%s\",\"name\":\"%s\"}",
+                            code, sn, esp_app_get_description()->version, nm);
+    if (bn <= 0 || (size_t)bn >= sizeof(body)) {
+        return APP_ERR_INVALID_ARG;
+    }
+
+    char url[URL_MAX];
+    snprintf(url, sizeof(url), "%s/v1/devices/claim", s_base_url);
+
+    /* 匿名接口：不带 Authorization。带上了反而会被当作设备令牌校验而拒 */
+    app_http_req_t rq = {
+        .method = "POST",
+        .url = url,
+        .content_type = "application/json",
+        .body = (const uint8_t *)body,
+        .body_len = (size_t)bn,
+        .timeout_ms = APP_NET_DEFAULT_TIMEOUT_MS,
+    };
+
+    app_http_resp_t rs = {0};
+    const app_err_t err = http_request_once(&rq, &rs);
+    if (err != APP_OK) {
+        APP_LOGW(TAG, "claim_transport_fail", "err=%d", (int)err);
+        http_resp_free(&rs);
+        return err; /* *out_result 保持 NET */
+    }
+
+    char did[APP_NET_ID_MAX] = {0};
+    char secret[APP_NET_SECRET_MAX] = {0};
+    /* 分类规则抽在 pair_flow 里，host 上直接拿真实后端字节验证（t_pair_claim） */
+    pair_result_t res = pair_parse_claim(rs.status, (const char *)rs.buf, rs.len,
+                                         did, sizeof(did), secret, sizeof(secret));
+
+    app_err_t out;
+    switch (res) {
+    case PAIR_RESULT_OK:
+        /* 响应里的 token 刻意不存：凭据是长期事实，令牌是短期缓存。
+         * 让 net_ensure_token() 用同一套逻辑换一次，比为"省一个往返"多养一条
+         * 令牌生命周期分支划算得多（配对一辈子只做几次）。 */
+        if (net_set_credentials(did, secret) != APP_OK) {
+            APP_LOGE(TAG, "claim_store_fail", "id_len=%u", (unsigned)strlen(did));
+            res = PAIR_RESULT_MALFORMED;
+            out = APP_ERR_INVALID_ARG;
+        } else {
+            APP_LOGI(TAG, "paired", "sn=%s", sn);
+            out = APP_OK;
+        }
+        break;
+
+    case PAIR_RESULT_CODE_NOT_FOUND:
+        out = APP_ERR_NOT_FOUND;
+        break;
+
+    case PAIR_RESULT_CODE_USED:
+    case PAIR_RESULT_CODE_EXPIRED:
+        out = APP_ERR_INVALID_STATE;
+        break;
+
+    case PAIR_RESULT_RATE_LIMITED:
+    case PAIR_RESULT_NET:
+        out = APP_ERR_HTTP;
+        break;
+
+    case PAIR_RESULT_MALFORMED:
+    default:
+        out = APP_ERR_PARSE;
+        break;
+    }
+
+    if (res != PAIR_RESULT_OK) {
+        char ecode[40] = {0};
+        if (rs.buf != NULL) {
+            (void)app_json_get_str((const char *)rs.buf, rs.len, "code", ecode, sizeof(ecode), NULL);
+        }
+        APP_LOGW(TAG, "claim_rejected", "status=%d code=%s res=%d", rs.status, ecode, (int)res);
+    }
+
+    if (out_result != NULL) {
+        *out_result = res;
+    }
+    http_resp_free(&rs);
+    return out;
+}
+
+/* --------------------------------------------------------------- HTTP */
+
+static esp_http_client_method_t to_method(const char *m)
+{
+    if (m != NULL && strcmp(m, "POST") == 0) {
+        return HTTP_METHOD_POST;
+    }
+    if (m != NULL && strcmp(m, "PUT") == 0) {
+        return HTTP_METHOD_PUT;
+    }
+    return HTTP_METHOD_GET;
+}
+
+void http_resp_free(app_http_resp_t *resp)
+{
+    if (resp == NULL) {
+        return;
+    }
+    if (resp->buf != NULL) {
+        heap_caps_free(resp->buf);
+    }
+    resp->buf = NULL;
+    resp->len = 0;
+    resp->status = -1;
+}
+
+/** 单次请求；只要拿到了 HTTP 响应就返回 APP_OK（4xx/5xx 由调用方判） */
+static app_err_t http_request_once(const app_http_req_t *req, app_http_resp_t *resp)
+{
+    if (req == NULL || req->url == NULL || resp == NULL) {
+        return APP_ERR_INVALID_ARG;
+    }
+    if (!s_online) {
+        return APP_ERR_OFFLINE;
+    }
+
+    memset(resp, 0, sizeof(*resp));
+    resp->status = -1;
+
+    char auth[APP_NET_TOKEN_MAX + 8];
+    const bool need_auth = (req->auth_scheme != NULL) && (strcmp(req->auth_scheme, "Device") == 0);
+    if (need_auth) {
+        const app_err_t err = net_ensure_token();
+        if (err != APP_OK) {
+            return err;
+        }
+        snprintf(auth, sizeof(auth), "Device %s", s_cred.token);
+    }
+
+    esp_http_client_config_t cfg = {
+        .url = req->url,
+        .method = to_method(req->method),
+        .timeout_ms = req->timeout_ms ? (int)req->timeout_ms : (int)APP_NET_DEFAULT_TIMEOUT_MS,
+        .buffer_size = 2048,
+        .buffer_size_tx = 1024,
+        .crt_bundle_attach = esp_crt_bundle_attach,
+        .keep_alive_enable = true,
+    };
+
+    esp_http_client_handle_t cli = esp_http_client_init(&cfg);
+    if (cli == NULL) {
+        return APP_ERR_NO_MEM;
+    }
+
+    (void)esp_http_client_set_header(cli, "Accept", "application/json");
+    (void)esp_http_client_set_header(cli, "User-Agent", "papillon-fw/0.1");
+    if (need_auth) {
+        (void)esp_http_client_set_header(cli, "Authorization", auth);
+    }
+    if (req->idem_key != NULL) {
+        (void)esp_http_client_set_header(cli, "Idempotency-Key", req->idem_key);
+    }
+    if (req->content_type != NULL) {
+        (void)esp_http_client_set_header(cli, "Content-Type", req->content_type);
+    }
+    if (req->range != NULL) {
+        (void)esp_http_client_set_header(cli, "Range", req->range);
+    }
+    if (req->header_name != NULL && req->header_value != NULL) {
+        (void)esp_http_client_set_header(cli, req->header_name, req->header_value);
+    }
+
+    app_err_t out = APP_ERR_HTTP;
+    uint8_t *buf = NULL;
+
+    if (esp_http_client_open(cli, (int)req->body_len) != ESP_OK) {
+        APP_LOGW(TAG, "open_fail", "len=%u", (unsigned)req->body_len);
+        goto done;
+    }
+
+    if (req->body_len > 0 && req->body != NULL) {
+        size_t off = 0;
+        while (off < req->body_len) {
+            const int w = esp_http_client_write(cli, (const char *)req->body + off, (int)(req->body_len - off));
+            if (w <= 0) {
+                APP_LOGW(TAG, "write_fail", "off=%u", (unsigned)off);
+                goto done;
+            }
+            off += (size_t)w;
+        }
+    }
+
+    /* content_length 在 chunked 响应下是 -1，不能当成失败：按未知长度读到底即可。
+     * 真正的失败由下面的读循环和 is_complete 判据暴露。 */
+    const int64_t content_len = esp_http_client_fetch_headers(cli);
+
+    /* 状态码在读完 body 之前就记下来：body 太大（对方忽略了 Range，回了整份镜像）
+     * 会在下面以 NO_MEM 失败，但调用方仍需要知道"它回的是 200 而不是 206" ——
+     * 这正是 OTA 判断「Range 被忽略、已写内容作废」的唯一依据。 */
+    resp->status = esp_http_client_get_status_code(cli);
+
+    size_t cap = 4096;
+    if (content_len > 0 && (uint64_t)content_len + 1U > cap && (uint64_t)content_len + 1U <= APP_NET_RESP_MAX) {
+        cap = (size_t)content_len + 1U;
+    }
+    buf = heap_caps_malloc(cap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (buf == NULL) {
+        out = APP_ERR_NO_MEM;
+        goto done;
+    }
+
+    for (;;) {
+        if (resp->len == cap) {
+            if (cap >= APP_NET_RESP_MAX) {
+                APP_LOGE(TAG, "resp_too_large", "cap=%u", (unsigned)cap);
+                out = APP_ERR_NO_MEM;
+                goto done;
+            }
+            size_t next = cap * 2U;
+            if (next > APP_NET_RESP_MAX) {
+                next = APP_NET_RESP_MAX;
+            }
+            uint8_t *grown = heap_caps_realloc(buf, next, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (grown == NULL) {
+                out = APP_ERR_NO_MEM;
+                goto done;
+            }
+            buf = grown;
+            cap = next;
+        }
+
+        const int r = esp_http_client_read(cli, (char *)buf + resp->len, (int)(cap - resp->len));
+        if (r < 0) {
+            APP_LOGW(TAG, "read_fail", "got=%u", (unsigned)resp->len);
+            goto done;
+        }
+        if (r == 0) {
+            break;
+        }
+        resp->len += (size_t)r;
+    }
+
+    /* 半包当失败处理：把残缺 JSON 交给解析器只会得到"命令非法"这种假结论 */
+    if (!esp_http_client_is_complete_data_received(cli)) {
+        APP_LOGW(TAG, "resp_incomplete", "len=%u", (unsigned)resp->len);
+        out = APP_ERR_HTTP;
+        goto done;
+    }
+
+    resp->buf = buf;
+    buf = NULL;
+    resp->status = esp_http_client_get_status_code(cli);
+    out = APP_OK;
+
+done:
+    if (buf != NULL) {
+        heap_caps_free(buf);
+    }
+    esp_http_client_close(cli);
+    esp_http_client_cleanup(cli);
+    return out;
+}
+
+app_err_t http_request(const app_http_req_t *req, app_http_resp_t *resp)
+{
+    /* 失败路径（离线 / 参数错 / 连接失败）不会写 resp，而调用方**无条件** http_resp_free()。
+     * 不在这里清零，resp->buf 就是栈上垃圾，free 下去直接 assert（真机首启实测崩溃）。 */
+    if (resp != NULL) {
+        memset(resp, 0, sizeof(*resp));
+        resp->status = -1;
+    }
+    return http_request_once(req, resp);
+}
+
+app_err_t net_request_retry(const app_http_req_t *req, app_http_resp_t *resp, uint8_t max_attempts)
+{
+    if (req == NULL || resp == NULL || max_attempts == 0) {
+        return APP_ERR_INVALID_ARG;
+    }
+
+    net_backoff_t bo;
+    net_backoff_init(&bo, 500, 30000, esp_random());
+    bool auth_retried = false;
+
+    for (uint8_t attempt = 1; attempt <= max_attempts; attempt++) {
+        const app_err_t err = http_request_once(req, resp);
+        if (err != APP_OK) {
+            /* 传输层失败（含离线）：按退避重试，最后一轮直接返回 */
+            if (attempt == max_attempts) {
+                return err;
+            }
+            const uint32_t wait_ms = net_backoff_next_ms(&bo);
+            APP_LOGW(TAG, "retry_transport", "attempt=%u wait=%u err=%d",
+                     (unsigned)attempt, (unsigned)wait_ms, (int)err);
+            vTaskDelay(pdMS_TO_TICKS(wait_ms));
+            continue;
+        }
+
+        switch (net_classify_status(resp->status)) {
+        case NET_ACT_OK:
+            net_backoff_on_success(&bo);
+            return APP_OK;
+
+        case NET_ACT_AUTH:
+            if (auth_retried || attempt == max_attempts) {
+                return APP_ERR_AUTH;
+            }
+            auth_retried = true;
+            net_invalidate_token();
+            APP_LOGW(TAG, "auth_retry", "status=%d", resp->status);
+            http_resp_free(resp);
+            continue; /* 立刻重来一次换令牌后的请求，不退避 */
+
+        case NET_ACT_RETRY: {
+            if (attempt == max_attempts) {
+                return APP_ERR_HTTP;
+            }
+            const uint32_t wait_ms = net_backoff_next_ms(&bo);
+            APP_LOGW(TAG, "retry_status", "status=%d attempt=%u wait=%u",
+                     resp->status, (unsigned)attempt, (unsigned)wait_ms);
+            http_resp_free(resp);
+            vTaskDelay(pdMS_TO_TICKS(wait_ms));
+            continue;
+        }
+
+        case NET_ACT_FAIL:
+        default:
+            return APP_ERR_HTTP;
+        }
+    }
+
+    return APP_ERR_HTTP;
+}
+
+app_err_t net_ticket_get(const char *asset_id, const char *layer,
+                         char *out_url, size_t cap, uint32_t *ttl_s)
+{
+    if (asset_id == NULL || layer == NULL || out_url == NULL || cap == 0) {
+        return APP_ERR_INVALID_ARG;
+    }
+
+    char url[URL_MAX];
+    snprintf(url, sizeof(url), "%s/v1/assets/%s/download-url?layer=%s", s_base_url, asset_id, layer);
+
+    app_http_req_t rq = { .method = "GET", .url = url, .auth_scheme = "Device" };
+    app_http_resp_t rs = {0};
+
+    const app_err_t err = net_request_retry(&rq, &rs, 3);
+    if (err != APP_OK) {
+        const int status = rs.status;
+        http_resp_free(&rs);
+        /* 404 要单独区分出来：照片已被删除，拿到「可重试」的 HTTP 错误码会让上层
+         * 永远重试一条不可能成功的命令，堵住整条队列（先清掉队头才有后面的事） */
+        if (status == 404) {
+            return APP_ERR_NOT_FOUND;
+        }
+        return err;
+    }
+
+    uint64_t ttl = 0;
+    const app_err_t parse = app_json_get_str((const char *)rs.buf, rs.len, "url", out_url, cap, NULL);
+    const app_err_t parse_ttl = app_json_get_u64((const char *)rs.buf, rs.len, "expires_in", &ttl);
+    http_resp_free(&rs);
+
+    if (parse != APP_OK) {
+        return (parse == APP_ERR_NO_MEM) ? APP_ERR_NO_MEM : APP_ERR_PARSE;
+    }
+    if (parse_ttl == APP_OK && ttl_s != NULL) {
+        *ttl_s = (ttl > APP_NET_TICKET_TTL_MAX_S) ? APP_NET_TICKET_TTL_MAX_S : (uint32_t)ttl;
+    }
+    return APP_OK;
+}
+
+/* --------------------------------------------------------------- search */
+
+/** 最小 JSON 字符串转义：只处理会破坏 JSON 的两个字符，控制字符直接丢 */
+static size_t json_escape(const char *in, char *out, size_t cap)
+{
+    size_t o = 0;
+    for (const unsigned char *p = (const unsigned char *)in; *p != '\0'; p++) {
+        if (*p < 0x20) {
+            continue; /* ASR / 控制台都不该带控制字符；丢掉比转义成 \u00XX 更省事 */
+        }
+        if (*p == '"' || *p == '\\') {
+            if (o + 2U >= cap) {
+                break;
+            }
+            out[o++] = '\\';
+            out[o++] = (char)*p;
+            continue;
+        }
+        if (o + 1U >= cap) {
+            break;
+        }
+        out[o++] = (char)*p;
+    }
+    out[o] = '\0';
+    return o;
+}
+
+app_err_t net_search(const char *text, uint8_t top_k, const char *modality,
+                     app_search_result_t *out)
+{
+    if (text == NULL || text[0] == '\0' || out == NULL) {
+        return APP_ERR_INVALID_ARG;
+    }
+    if (top_k == 0U) {
+        top_k = 1U;
+    }
+    if (top_k > APP_SEARCH_MAX) {
+        top_k = APP_SEARCH_MAX;
+    }
+
+    char esc[264];
+    (void)json_escape(text, esc, sizeof(esc));
+
+    char body[352];
+    const char *mod = (modality != NULL && modality[0] != '\0') ? modality : "text";
+    const int n = snprintf(body, sizeof(body),
+                           "{\"text\":\"%s\",\"top_k\":%u,\"input_modality\":\"%s\"}",
+                           esc, (unsigned)top_k, mod);
+    if (n <= 0 || (size_t)n >= sizeof(body)) {
+        return APP_ERR_INVALID_ARG;
+    }
+
+    char url[URL_MAX];
+    snprintf(url, sizeof(url), "%s/v1/devices/dialog/query", s_base_url);
+
+    /* 检索是只读的：不带 Idempotency-Key（那是写接口的语义），失败重试一次即可 —
+     * 桩引擎按 created_at 稳定排序，重试不会给出不同列表 */
+    app_http_req_t rq = {
+        .method = "POST",
+        .url = url,
+        .auth_scheme = "Device",
+        .content_type = "application/json",
+        .body = (const uint8_t *)body,
+        .body_len = (size_t)n,
+    };
+
+    app_http_resp_t rs = {0};
+    const app_err_t err = net_request_retry(&rq, &rs, 2);
+    if (err != APP_OK) {
+        const int status = rs.status;
+        http_resp_free(&rs);
+        if (status == 401 || status == 403) {
+            return APP_ERR_AUTH;
+        }
+        return err;
+    }
+
+    char status[16];
+    const app_err_t st_err =
+        app_json_get_str((const char *)rs.buf, rs.len, "result.status", status, sizeof(status), NULL);
+    if (st_err != APP_OK) {
+        http_resp_free(&rs);
+        return APP_ERR_PARSE;
+    }
+    /* `degraded` 必须与 matched 同路解析：引擎降级但**仍有候选**，PRD §5 L4 的裁定是
+     * 「正常出图 + 角标」。旧实现把 degraded 当 NOT_FOUND 整份丢掉候选，
+     * 屏上于是变成一张空页面 —— 用「结果可能不准」的旗号什么结果都不给。
+     * 只有真正的 not_found 才没有可用列表。 */
+    const bool matched  = strcmp(status, "matched") == 0;
+    const bool degraded = strcmp(status, "degraded") == 0;
+    if (!matched && !degraded) {
+        http_resp_free(&rs);
+        return APP_ERR_NOT_FOUND;
+    }
+
+    size_t items = 0;
+    if (app_json_array_len((const char *)rs.buf, rs.len, "result.items", &items) != APP_OK) {
+        http_resp_free(&rs);
+        return APP_ERR_PARSE;
+    }
+    if (items == 0U) {
+        /* 降级但零候选：屏上只能出「没有找到」 */
+        http_resp_free(&rs);
+        return APP_ERR_NOT_FOUND;
+    }
+    if (items > APP_SEARCH_MAX) {
+        items = APP_SEARCH_MAX; /* 产品上限 9；多出来的不是错误，只是本机一页放不下 */
+    }
+
+    uint8_t payload[APP_SEARCH_FLAGS_OFF(APP_SEARCH_MAX) + 1U];
+    payload[0] = (uint8_t)items;
+
+    for (size_t i = 0; i < items; i++) {
+        char path[48];
+        snprintf(path, sizeof(path), "result.items[%u].asset_id", (unsigned)i);
+
+        char id[APP_SEARCH_ID_MAX];
+        if (app_json_get_str((const char *)rs.buf, rs.len, path, id, sizeof(id), NULL) != APP_OK) {
+            http_resp_free(&rs);
+            return APP_ERR_PARSE;
+        }
+        /* 定长 36 是本项目 uuid 的唯一形态；长度不对说明契约变了，别硬塞进定长槽 */
+        if (strlen(id) != APP_SEARCH_ID_LEN) {
+            http_resp_free(&rs);
+            return APP_ERR_PARSE;
+        }
+        memcpy(payload + 1U + i * APP_SEARCH_ID_LEN, id, APP_SEARCH_ID_LEN);
+    }
+
+    payload[APP_SEARCH_FLAGS_OFF(items)] = degraded ? (uint8_t)APP_SEARCH_FLAG_DEGRADED : (uint8_t)0U;
+
+    http_resp_free(&rs);
+    return app_search_parse(payload, APP_SEARCH_FLAGS_OFF(items) + 1U, out);
+}
+
+/* --------------------------------------------------------- 语音上行（传输层） */
+
+app_err_t net_voice_query(const uint8_t *wav, size_t wav_len, uint32_t audio_ms,
+                          const char *idem_key, uint32_t timeout_ms,
+                          app_http_resp_t *resp)
+{
+    if (resp == NULL) {
+        return APP_ERR_INVALID_ARG;
+    }
+    /* 失败路径不会写 resp，而调用方**无条件** http_resp_free() —— 先清零 */
+    memset(resp, 0, sizeof(*resp));
+    resp->status = -1;
+
+    if (wav == NULL || wav_len < 44U || wav_len > APP_NET_VOICE_WAV_MAX) {
+        APP_LOGE(TAG, "voice_wav_bad", "len=%u max=%u", (unsigned)wav_len,
+                 (unsigned)APP_NET_VOICE_WAV_MAX);
+        return APP_ERR_INVALID_ARG;
+    }
+    if (idem_key == NULL || idem_key[0] == '\0') {
+        return APP_ERR_INVALID_ARG;
+    }
+    if (!s_online) {
+        return APP_ERR_OFFLINE;
+    }
+
+    char url[URL_MAX];
+    const int un = snprintf(url, sizeof(url), "%s/v1/devices/voice/query", s_base_url);
+    if (un <= 0 || (size_t)un >= sizeof(url)) {
+        return APP_ERR_INVALID_ARG;
+    }
+
+    char audio_hdr[12];
+    const int an = snprintf(audio_hdr, sizeof(audio_hdr), "%u", (unsigned)audio_ms);
+    if (an <= 0 || (size_t)an >= sizeof(audio_hdr)) {
+        return APP_ERR_INVALID_ARG;
+    }
+
+    const uint32_t per_try = (timeout_ms != 0U) ? timeout_ms : APP_NET_VOICE_SOCKET_MS;
+    const uint64_t t0_us   = (uint64_t)esp_timer_get_time();
+
+    for (uint8_t attempt = 1U; attempt <= 2U; attempt++) {
+        const uint32_t used = (uint32_t)(((uint64_t)esp_timer_get_time() - t0_us) / 1000ULL);
+        if (used >= APP_NET_VOICE_DEADLINE_MS) {
+            return APP_ERR_TIMEOUT; /* 预算耗尽：连一次连接握手都放不下了 */
+        }
+        const uint32_t left = APP_NET_VOICE_DEADLINE_MS - used;
+        /* 每次尝试的超时必须**收紧到剩余预算**，否则第二次尝试会让总时长破 6.5s */
+        const uint32_t sock = (per_try < left) ? per_try : left;
+
+        app_http_req_t rq = {
+            .method       = "POST",
+            .url          = url,
+            .auth_scheme  = "Device",
+            .idem_key     = idem_key,
+            .content_type = "audio/wav",
+            .header_name  = "X-Audio-Ms",
+            .header_value = audio_hdr,
+            .body         = wav,
+            .body_len     = wav_len,
+            .timeout_ms   = sock,
+        };
+
+        const app_err_t err = http_request(&rq, resp);
+        if (err == APP_OK) {
+            /* 拿到 HTTP 响应就算传输成功：4xx/5xx 是**业务结论**，
+             * 由调用方按 resp->status 走 voice_query_classify_status() */
+            APP_LOGI(TAG, "voice_query_sent", "bytes=%u attempt=%u status=%d used=%ums",
+                     (unsigned)wav_len, (unsigned)attempt, resp->status,
+                     (unsigned)(((uint64_t)esp_timer_get_time() - t0_us) / 1000ULL));
+            return APP_OK;
+        }
+
+        const uint32_t used2 = (uint32_t)(((uint64_t)esp_timer_get_time() - t0_us) / 1000ULL);
+        APP_LOGW(TAG, "voice_query_fail", "attempt=%u err=%d used=%ums", (unsigned)attempt,
+                 (int)err, (unsigned)used2);
+
+        if (attempt == 2U) {
+            return err;
+        }
+        /* 第一次就把 socket 超时用满 = 服务端静默或链路极慢。再试一次必然破 6.5s，
+         * 而用户正站在屏前等 —— 这里放弃比"再等 2.5s 然后同样失败"好 */
+        if (used2 >= per_try) {
+            return err;
+        }
+        /* 剩余预算不够一次 TCP/TLS 握手（实测 200~400ms）就别开新连接 */
+        if ((APP_NET_VOICE_DEADLINE_MS - used2) < 400U) {
+            return err;
+        }
+        /* 不退避，立刻重来：见头文件里「为什么不走 net_request_retry」 */
+    }
+
+    return APP_ERR_HTTP;
+}
+
+app_err_t net_time_sync(void)
+{
+    if (!s_online) {
+        return APP_ERR_OFFLINE;
+    }
+    if (net_time_valid()) {
+        return APP_OK;
+    }
+
+    esp_sntp_config_t cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG("ntp.aliyun.com");
+    esp_err_t err = esp_netif_sntp_init(&cfg);
+    if (err != ESP_OK) {
+        APP_LOGW(TAG, "sntp_init_fail", "err=%d", (int)err);
+        return APP_ERR_HTTP;
+    }
+
+    err = esp_netif_sntp_sync_wait(pdMS_TO_TICKS(8000));
+    esp_netif_sntp_deinit();
+
+    if (err != ESP_OK) {
+        APP_LOGW(TAG, "sntp_sync_fail", "err=%d", (int)err);
+        return APP_ERR_TIMEOUT;
+    }
+
+    APP_LOGI(TAG, "time_synced", "epoch=%lld", (long long)time(NULL));
+    return APP_OK;
+}

@@ -1,0 +1,4 @@
+# 测试依赖。默认供应商是 mock，所以**不需要任何供应商 SDK** 就能跑全绿。
+-r requirements.txt
+pytest>=8.3
+pytest-asyncio>=0.24

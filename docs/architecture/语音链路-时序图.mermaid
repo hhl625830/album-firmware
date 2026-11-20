@@ -1,0 +1,136 @@
+%% 语音链路全路径时序：喊一句 → 出图
+%% 参与者与调用顺序严格对应 docs/architecture/语音链路-系统设计与任务分解.md §5
+%% 出处：技术方案 §4.7 / PRD §3.2 / 实测代码 app_voice.c app_net.c app_photo.c
+
+sequenceDiagram
+    autonumber
+    actor U as 用户
+    participant AI as audio_in 任务<br/>核1/prio22
+    participant V as app_voice 任务<br/>核1/prio19（新）
+    participant SM as voice_sm<br/>纯逻辑（新）
+    participant AFE as afe_port / esp-sr<br/>AFE+WakeNet9（新）
+    participant NET as app_net<br/>net_voice_query（新）
+    participant BE as backend<br/>POST /v1/devices/voice/query（新）
+    participant AI2 as ai-service<br/>POST /asr/transcribe（新）
+    participant BUS as app_core 事件总线
+    participant CAND as app_cand
+    participant PH as app_photo 任务<br/>核0/prio5
+    participant UI as app_ui_model
+    participant DP as disp_policy<br/>纯逻辑
+    participant DISP as app_display<br/>核1/prio18
+
+    Note over AI,V: ① 常驻监听（IDLE / 未静音 / 非 OTA）
+    loop 每 20ms
+        AI->>AI: esp_codec_dev_read 1280B（2ch×320）
+        AI->>AI: audio_read_frame_mono() → 320 样本
+        AI->>V: s_frame_sem give
+        V->>V: voice_carry_push(320)（凑满 chunk=512 才继续）
+        V->>AFE: afe_port_feed(512) + fetch
+        AFE-->>V: {speech, wake=DETECTED}
+        V->>SM: vsm_on_frame(now, speech)
+    end
+
+    Note over U,V: ② 唤醒命中
+    U->>AFE: “Hi 乐鑫”
+    AFE-->>V: wake = true
+    V->>SM: vsm_on_wake(now)
+    SM-->>V: VSM_OUT_WAKE
+    V->>AFE: afe_port_wakenet(false)  %% P0-2：非 IDLE 一律不喂 WakeNet
+    alt net_is_online() == false
+        V->>BUS: post EV_VOICE_OFFLINE
+        BUS->>UI: SCENE_OFFLINE「没有联网 / 请先连上家里的 Wi-Fi」
+        V->>SM: vsm_enter_hold(3000ms)  %% 不录音、不上传（P0-9）
+    else 在线
+        V->>BUS: post EV_VOICE_WAKE
+        BUS->>UI: SCENE_LISTENING「我在听」
+        V->>V: preroll 环形缓冲持续写入（300ms）
+
+        Note over U,V: ③ 等起音（APP_VOICE_ONSET_WINDOW_MS = 5000）
+        alt 5s 内无 VAD
+            SM-->>V: VSM_OUT_NONE（超时）
+            V->>V: STATE_COUNTER_FALSE_WAKE++
+            V->>AFE: afe_port_wakenet(true)  %% 静默回 IDLE，无任何文案（PRD 3.3）
+        else VAD 起音
+            U->>AFE: “找一下去年在海边拍的照片”
+            AFE-->>V: speech = true
+            SM-->>V: VSM_OUT_ONSET
+            V->>V: voice_rec_begin() + voice_rec_seed_preroll(300ms)
+            V->>BUS: post EV_VOICE_RECORDING
+            BUS->>UI: SCENE_VOICE_RECORDING「我在听 / 说完等一下」
+
+            Note over V: ④ 录音（1.2s 判停 / 10s 上限 / 触摸取消）
+            loop 每 AFE 帧
+                AFE-->>V: 降噪后 PCM
+                V->>V: voice_rec_append(pcm)
+                V->>SM: vsm_on_frame(now, speech)
+            end
+            SM-->>V: VSM_OUT_REC_END
+
+            Note over V,NET: ⑤ 上行（voice 任务内同步；麦已硬关，环缓冲停）
+            V->>V: audio_mic_enable(false)
+            V->>BUS: post EV_SEARCH_START
+            BUS->>CAND: 清候选表
+            BUS->>PH: 停上一轮预取
+            BUS->>UI: SCENE_THINKING「正在查找」
+            V->>V: voice_rec_finish() → 就地写 44B WAV 头（320KB 原地）
+            V->>NET: net_voice_query(wav, len, audio_ms, idem_key=uuid, 2500ms)
+            NET->>BE: POST audio/wav（Idempotency-Key 每轮复用）
+            BE->>BE: DeviceGuard → parseWav → 校验 X-Audio-Ms
+            BE->>AI2: POST /asr/transcribe {audio_b64, household_id}
+            AI2->>AI2: model_gateway（超时 2.5s / 重试 / 熔断 / 计量）
+            AI2-->>BE: {text, confidence, provider, ms}
+            BE->>BE: ConversationService.queryFromDevice(household, device, text, 9, 'voice')
+            BE->>BE: 同一事务 UPDATE turns.asr_ms / asr_provider / audio_ms
+            BE-->>NET: 200 {turn_id, transcript, asr, result, latency_ms}
+            NET-->>V: app_http_resp_t（≤8KB JSON，PSRAM）
+            V->>V: voice_query_parse() → VQR_MATCHED / DEGRADED / NOT_FOUND / ASR_EMPTY
+
+            alt VQR_MATCHED / VQR_DEGRADED
+                Note over V,BUS: ⑥ 只发结果（≤326B，走 8KB 句柄槽）
+                V->>BUS: app_search_publish_result()（flags 含 degraded 位）
+                BUS->>CAND: app_search_parse → cand_table_set
+                BUS->>PH: 解析候选 → 第一张先上屏
+                BUS->>UI: SCENE_THINKING「找到照片 / 正在准备画面」 + snapshot.degraded
+                PH->>PH: 已缓存则直接 port_show()，否则 ticket→download→commit
+                PH->>BUS: post EV_PHOTO_READY（cur_asset_id 已写好）
+                BUS->>UI: SCENE_PHOTO + 清文案
+                BUS->>V: EV_PHOTO_READY（voice 结算 e2e 遥测）
+                UI->>DP: ui_model_snapshot()
+                DP-->>DISP: disp_frame{main=PHOTO, photo=READY, badges=DEGRADED?}
+                DISP->>U: 照片真的画上屏（端到端终点）
+            else VQR_NOT_FOUND
+                V->>BUS: app_search_publish_not_found()
+                BUS->>CAND: 清候选表
+                BUS->>UI: SCENE_EMPTY「没有找到 / 换个说法再试一次」
+                V->>SM: vsm_enter_hold(6000ms)
+            else VQR_ASR_EMPTY
+                V->>V: STATE_COUNTER_ASR_EMPTY++
+                V->>BUS: post EV_VOICE_ERR_ASR
+                BUS->>UI: SCENE_ERR_ASR「没听清 / 请再说一次」
+                V->>SM: vsm_enter_hold(3000ms)
+            else 传输失败 / 5xx / 429 / 504
+                V->>BUS: post EV_VOICE_ERR_NET
+                BUS->>UI: SCENE_ERR_NET「网络不太好 / 请再说一次」
+                V->>SM: vsm_enter_hold(3000ms)
+            end
+        end
+    end
+
+    Note over V,DISP: ⑦ 失败态驻留结束 → 回到本轮前那张照片（不出现空屏）
+    SM-->>V: VSM_OUT_HOLD_END
+    V->>BUS: post EV_VOICE_IDLE
+    BUS->>UI: cur_asset_id 非空 → SCENE_PHOTO（空则 SCENE_IDLE）
+    UI->>DP: ui_model_snapshot()
+    DP-->>DISP: disp_frame{main=PHOTO, photo=READY（同一张 asset）}
+    V->>AFE: afe_port_wakenet(true)
+    V->>V: audio_mic_enable(!muted)
+    Note over V: SM 回 VSM_IDLE，voice task 继续 20ms 循环
+
+    Note over U,V: ⑧ 静音开关（四者同源）
+    U->>V: 点右上角麦克风角标（touch → EV_VOICE_MUTE_TOGGLE）
+    V->>V: voice_set_muted(!muted)
+    V->>V: ① audio_mic_enable(false)（先动硬件）
+    V->>V: ② s_muted = true ③ app_state_set_muted(true) ④ NVS 持久化
+    V->>BUS: post EV_VOICE_MUTED（只记数，不再写文案）
+    DP->>DP: strip_hint = DISP_STRIP_MUTE（读 state->muted）
+    DISP->>U: 顶部横条「麦克风已关闭 · 点右上角开启」+ 角标高亮

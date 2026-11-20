@@ -1,0 +1,38 @@
+import { Module } from '@nestjs/common'
+import { APP_GUARD, APP_INTERCEPTOR } from '@nestjs/core'
+import { AssetModule } from './asset/asset.module'
+import { AuthModule } from './auth/auth.module'
+import { CommandModule } from './command/command.module'
+import { CommonModule } from './common/common.module'
+import { ConversationModule } from './conversation/conversation.module'
+import { DeviceModule } from './device/device.module'
+import { HouseholdModule } from './household/household.module'
+import { OtaModule } from './ota/ota.module'
+import { UploadModule } from './upload/upload.module'
+import { VoiceModule } from './voice/voice.module'
+import { NoHouseholdIdGuard } from './common/body-guard'
+import { IdempotencyInterceptor } from './common/idempotency'
+import { DevStorageController } from './dev/storage.controller'
+import { HealthController } from './dev/health.controller'
+
+@Module({
+  imports: [
+    CommonModule,
+    AuthModule,
+    HouseholdModule,
+    DeviceModule,
+    CommandModule,
+    UploadModule,
+    AssetModule,
+    ConversationModule,
+    OtaModule,
+    VoiceModule
+  ],
+  controllers: [HealthController, DevStorageController],
+  providers: [
+    // 归属字段的拦截放在最外层，任何写接口都绕不过去
+    { provide: APP_GUARD, useClass: NoHouseholdIdGuard },
+    { provide: APP_INTERCEPTOR, useClass: IdempotencyInterceptor }
+  ]
+})
+export class AppModule {}

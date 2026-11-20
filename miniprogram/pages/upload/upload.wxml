@@ -1,0 +1,72 @@
+<view class="page">
+
+  <!-- 添加照片 -->
+  <view class="add-card" bindtap="chooseImages">
+    <view class="add-icon"></view>
+    <text class="add-text">从相册选择</text>
+  </view>
+
+  <!-- 续传提示条：重进页面且有未完成 upload_id 时出现（设计稿 §6 变体） -->
+  <view wx:if="{{resumeBanner.visible}}" class="resume-banner">
+    <text class="resume-text">{{resumeBanner.text}}</text>
+    <view class="resume-close" catchtap="dismissBanner"></view>
+  </view>
+
+  <!-- 列表 -->
+  <block wx:if="{{items.length > 0}}">
+    <view class="section-head">
+      <text class="section-title">待上传</text>
+      <text class="section-count">{{items.length}} 张</text>
+    </view>
+
+    <view class="list">
+      <view wx:for="{{items}}" wx:key="id" class="item">
+        <image wx:if="{{item.path}}" class="item-thumb" src="{{item.path}}" mode="aspectFill" />
+        <view wx:else class="item-thumb item-thumb-empty"></view>
+
+        <view class="item-main">
+          <text class="item-name">{{item.name}}</text>
+          <text wx:if="{{item.status === 'failed'}}" class="item-sub item-error">{{item.errorText}}</text>
+          <text wx:elif="{{item.status === 'transcoding'}}" class="item-sub">正在处理…</text>
+          <text wx:else class="item-sub">{{item.sizeText}}{{item.derivedText ? ' · ' + item.derivedText : ''}}</text>
+        </view>
+
+        <view class="item-status">
+          <text wx:if="{{item.status === 'transcoding'}}" class="st-text">转码中</text>
+          <text wx:elif="{{item.status === 'pending'}}" class="st-text">待上传</text>
+          <text wx:elif="{{item.status === 'queued'}}" class="st-text">排队中</text>
+
+          <block wx:elif="{{item.status === 'uploading'}}">
+            <text class="st-text">{{item.progress}}%</text>
+            <view class="bar">
+              <view class="bar-fill" style="width: {{item.progress}}%;"></view>
+            </view>
+          </block>
+
+          <text wx:elif="{{item.status === 'done'}}" class="st-done">已完成</text>
+
+          <block wx:else>
+            <text wx:if="{{item.retryable}}" class="st-action" bindtap="retryItem" data-id="{{item.id}}">重试</text>
+            <text wx:else class="st-action" bindtap="removeItem" data-id="{{item.id}}">移除</text>
+          </block>
+        </view>
+      </view>
+    </view>
+  </block>
+
+  <view class="bar-gap"></view>
+</view>
+
+<!-- 底部操作栏 -->
+<view class="footer">
+  <view
+    class="btn-primary footer-btn {{btnDisabled ? 'is-disabled' : ''}}"
+    bindtap="onMainTap"
+  >{{btnText}}</view>
+</view>
+
+<!-- 离屏 canvas：三层转码绘制用。不能用 display:none，必须真实布局并移到屏幕外 -->
+<canvas type="2d" id="tc-canvas" class="tc-canvas"></canvas>
+
+<!-- 隐私授权弹窗：由 utils/privacy.js 在需要时拉起，页面不控制显隐 -->
+<privacy-sheet />

@@ -1,0 +1,41 @@
+<!--
+  privacy-sheet — 隐私授权弹窗
+  只能通过 utils/privacy.js 拉起（onNeedPrivacyAuthorization 触发），页面不要直接控制。
+  同意按钮必须带 open-type="agreePrivacyAuthorization"，id 与 privacy.AGREE_BTN_ID 一致。
+-->
+<view
+  class="ps-mask {{visible ? 'is-visible' : ''}}"
+  catchtap="onDeny"
+  catchtouchmove="noop"
+></view>
+
+<view class="ps-sheet {{visible ? 'is-visible' : ''}}">
+  <view class="ps-grabber"></view>
+
+  <view class="ps-title">隐私保护提示</view>
+  <view class="ps-desc">为了向你和家人提供相册与找图服务，我们需要在你主动使用相关功能时使用以下信息：</view>
+
+  <view class="ps-list">
+    <view class="ps-row" wx:for="{{items}}" wx:key="key">
+      <text class="ps-row-k">{{item.key}}</text>
+      <text class="ps-row-v">{{item.value}}</text>
+    </view>
+  </view>
+
+  <view class="ps-contract">
+    完整说明见
+    <text class="ps-link" catchtap="onOpenContract">{{contractName}}</text>
+    。未同意前我们不会调用相册等能力；同意后可随时在微信「设置 — 隐私」中撤回。
+  </view>
+
+  <button
+    id="privacy-agree-btn"
+    class="ps-agree"
+    open-type="agreePrivacyAuthorization"
+    bindagreeprivacyauthorization="onAgree"
+  >同意并继续</button>
+
+  <view class="ps-deny" catchtap="onDeny">暂不同意</view>
+
+  <view class="ps-safe"></view>
+</view>

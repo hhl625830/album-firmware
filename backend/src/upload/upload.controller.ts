@@ -1,0 +1,41 @@
+import { Body, Controller, Post, Req, UseGuards } from '@nestjs/common'
+import { CtxRequest, SessionGuard, ctxOf } from '../common/auth'
+import { asObject, badRequest, optString, reqString } from '../common/http'
+import { Layer, isLayer } from '../common/storage'
+import { UploadService } from './upload.service'
+
+function parseLayers(raw: unknown): { layer: Layer; width: number; height: number }[] {
+  if (!Array.isArray(raw) || raw.length === 0) throw badRequest('INVALID_ARGUMENT', 'layers 必填')
+  return raw.map((item) => {
+    const l = asObject(item, 'layers[]')
+    if (!isLayer(l.layer)) throw badRequest('INVALID_ARGUMENT', 'layers[].layer 非法')
+    const width = Number(l.width)
+    const height = Number(l.height)
+    if (!Number.isInteger(width) || !Number.isInteger(height) || width <= 0 || height <= 0) {
+      throw badRequest('INVALID_ARGUMENT', 'layers[].width/height 必须是正整数')
+    }
+    return { layer: l.layer as Layer, width, height }
+  })
+}
+
+@Controller('v1/uploads')
+@UseGuards(SessionGuard)
+export class UploadController {
+  constructor(private readonly uploads: UploadService) {}
+
+  @Post('tickets')
+  tickets(@Req() req: CtxRequest, @Body() body: unknown) {
+    const b = asObject(body)
+    const bytes = Number(b.bytes)
+    if (!Number.isFinite(bytes) || bytes <= 0 || bytes > 64 * 1024 * 1024) {
+      throw badRequest('INVALID_ARGUMENT', 'bytes 不合法')
+    }
+    return this.uploads.createTickets(ctxOf(req).householdId, {
+      filename: optString(b, 'filename', 255),
+      content_sha256: reqString(b, 'content_sha256', 64),
+      bytes,
+      captured_at: optString(b, 'captured_at', 40),
+      layers: parseLayers(b.layers)
+    })
+  }
+}
