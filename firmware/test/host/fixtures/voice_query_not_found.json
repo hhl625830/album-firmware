@@ -1,1 +1,1 @@
-{"turn_id":"f31d1a64-b199-4e06-85eb-5cd8ee8d3d64","transcript":"找一下去年在海边拍的照片","asr":{"status":"ok","ms":0,"provider":"mock"},"result":{"status":"not_found","engine":"stub-recent","items":[]},"latency_ms":{"asr":0,"search":0,"total":0}}
+{"turn_id":"869c1333-86b6-415d-8603-3148bbf9b1d7","transcript":"找一下去年在海边拍的照片","asr":{"status":"ok","ms":0,"provider":"mock"},"result":{"status":"not_found","engine":"mock-lexical","items":[]},"latency_ms":{"asr":0,"search":1,"total":1}}

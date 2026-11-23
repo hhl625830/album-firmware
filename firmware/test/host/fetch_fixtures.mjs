@@ -215,7 +215,18 @@ try {
   await raw(`/v1/assets/${assetId}/confirm`, {
     method: 'POST',
     token,
-    body: { upload_id: ticket.json.upload_id, etags }
+    body: {
+      upload_id: ticket.json.upload_id,
+      etags,
+      /*
+       * 带真实标签，而不是依赖 demoTextFor(sha) 的哈希桶：
+       * 样本文件叫 voice_query_matched.json，就必须**稳定**是 matched。
+       * 哈希桶随 sha 变，一旦落不到「海边」桶，t_voice_query.c 的
+       * 「真实 matched → VQR_MATCHED」断言会红，而红的原因与固件解析无关。
+       */
+      caption: '去年 海边 沙滩 度假 落日',
+      tags: ['海边', '度假']
+    }
   })
 
   /* ---------------- 语音上行（4 个真实样本） ----------------
