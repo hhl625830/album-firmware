@@ -565,6 +565,14 @@ async function run() {
   const delAgain = await api(`/v1/assets/${delAssetId}`, { method: 'DELETE', token })
   eq(delAgain.status, 404, '13b.11 重复删除 → 404（小程序据此当「已删」收尾）')
 
+  /* 物理删除：软删只是「看不见」，用户点删除要的是「文件没了」。
+   * 三层对象都得消失，否则家庭照片会永远留在盘上，且盘只涨不降。 */
+  const hhId = login.body.household_id
+  const objPath = (layer) => path.join(STORAGE_DIR, 'h', hhId, delAssetId, `${layer}.jpg`)
+  const survivors = ['L0', 'L1', 'L2'].filter((l) => fs.existsSync(objPath(l)))
+  eq(survivors, [], '13b.13 删除后三层对象文件都已从磁盘移除')
+  eq(delRes.body.purged, 3, '13b.14 删除接口回报实际删掉 3 个对象')
+
   const qAfterDel = await api('/v1/dialog/query', {
     method: 'POST',
     token,

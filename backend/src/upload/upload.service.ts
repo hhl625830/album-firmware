@@ -9,7 +9,7 @@
 import { Injectable } from '@nestjs/common'
 import { randomUUID } from 'node:crypto'
 import { Db } from '../common/db'
-import { badRequest } from '../common/http'
+import { badRequest, forbidden } from '../common/http'
 import { LAYERS, Layer, StorageService, isLayer } from '../common/storage'
 
 const PUT_TTL_S = Number(process.env.PUT_TTL_S || 900)
@@ -58,6 +58,9 @@ export class UploadService {
       return { upload_id: null, asset_id: verified.id, deduped: true, puts: [] }
     }
 
+    // 去重之后再判配额：同一张照片重传不该被配额挡下（它不占新空间）
+    await this.assertQuota(householdId)
+
     const pending = await this.db.one<{ id: string }>(
       `SELECT id FROM assets
         WHERE household_id = $1 AND content_sha256 = $2 AND upload_status = 'pending' AND deleted_at IS NULL`,
@@ -92,5 +95,37 @@ export class UploadService {
     })
 
     return { upload_id: uploadId, asset_id: assetId, deduped: false, puts }
+  }
+
+  /**
+   * 上传前的配额闸门。**在发票之前**判，而不是 confirm 之后 ——
+   * 票一旦发出去，小程序会真把三层字节推到对象存储，那时再拒绝等于先把盘占了再报错。
+   *
+   * 已用量按 `assets.bytes` 现算，不维护计数器：多一个计数器就多一处可能与真值背离的地方，
+   * 而写入路径只有「confirm 时改 bytes」这一处、行数也就每户几千，SUM 走
+   * `assets_household_created_idx` 是可接受的。真到十万张再改成增量维护。
+   *
+   * `pending` 的资产也算已用（它的 bytes 是客户端申报值）：不这么算，同时传 10 张
+   * 就能在 confirm 之前全部绕过配额。
+   */
+  private async assertQuota(householdId: string): Promise<void> {
+    const envQuota = Number(process.env.STORAGE_QUOTA_BYTES || 0)
+    const row = await this.db.one<{ used: string | null; quota: string | null }>(
+      `SELECT (SELECT COALESCE(SUM(bytes), 0) FROM assets
+                WHERE household_id = $1 AND deleted_at IS NULL) AS used,
+              (SELECT storage_quota_bytes FROM households WHERE id = $1) AS quota`,
+      [householdId]
+    )
+    const quota = envQuota > 0 ? envQuota : Number(row?.quota || 0)
+    if (!(quota > 0)) return // 0 = 不限（仅自建/内测）
+
+    const used = Number(row?.used || 0)
+    if (used >= quota) {
+      const mb = (n: number) => (n / 1024 / 1024).toFixed(1)
+      throw forbidden(
+        'STORAGE_QUOTA_EXCEEDED',
+        `家庭相册已用 ${mb(used)}MB，达到上限 ${mb(quota)}MB，请先删除一些照片`
+      )
+    }
   }
 }

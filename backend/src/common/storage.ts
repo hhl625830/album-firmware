@@ -139,6 +139,45 @@ export class StorageService {
     return { exists: true, bytes: buf.length, sha256: createHash('sha256').update(buf).digest('hex') }
   }
 
+  /**
+   * 物理删除对象。**幂等**：对象本来就不在也算成功。
+   *
+   * 为什么返回 boolean 而不是抛异常：调用方是「用户点删除」这条**已经成功**的路径 ——
+   * 记录已经打上 deleted_at、队列也作废了，这时候因为一次 unlink 失败回 500，
+   * 用户会看到「删除失败」却再也删不掉（第二次进来是 404）。删不掉就留给 GC 重试。
+   */
+  remove(key: string): boolean {
+    const file = this.localPath(key)
+    try {
+      fs.unlinkSync(file)
+      return true
+    } catch (e: any) {
+      if (e?.code === 'ENOENT') return false
+      throw e
+    }
+  }
+
+  /**
+   * 删掉一个资产的整组对象（三层），返回删掉的数量与失败的 key。
+   *
+   * 认 `layers[layer].key`，缺失时按 `keyOf()` 推：上传到一半（未 confirm）就被删的资产
+   * `layers` 是 `{}`，但对象可能已经 PUT 上去了 —— 只按记录删会留下永远没人认领的孤儿。
+   * 单个失败不中断（少删一层也比一层不删强），把失败 key 交回调用方记日志、留待重试。
+   */
+  removeAsset(householdId: string, assetId: string, layers: any): { removed: number; failed: string[] } {
+    let removed = 0
+    const failed: string[] = []
+    for (const layer of LAYERS) {
+      const key = layers?.[layer]?.key || this.keyOf(householdId, assetId, layer)
+      try {
+        if (this.remove(key)) removed++
+      } catch {
+        failed.push(key)
+      }
+    }
+    return { removed, failed }
+  }
+
   /** 只允许写到 storage root 内，防 `../` 穿越 */
   private localPath(key: string): string {
     const root = path.resolve(this.root)

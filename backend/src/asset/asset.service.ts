@@ -5,7 +5,7 @@
  * 服务端按对象存储里的实际 ETag 校验，对不上就是没传对（多半被 JSON 序列化了）。
  * 这同时接受「部分层由更早一次请求上传」——续传才不会被误判。
  */
-import { Injectable } from '@nestjs/common'
+import { Injectable, Logger } from '@nestjs/common'
 import { CommandService } from '../command/command.service'
 import { Db } from '../common/db'
 import { badRequest, notFound } from '../common/http'
@@ -24,6 +24,8 @@ function normalizeEtag(v: string): string {
 
 @Injectable()
 export class AssetService {
+  private readonly logger = new Logger('asset')
+
   constructor(
     private readonly db: Db,
     private readonly storage: StorageService,
@@ -54,6 +56,12 @@ export class AssetService {
       items: page.map((r) => ({
         asset_id: r.id,
         thumb_url: this.thumbOf(r.layers),
+        /**
+         * L1（800×480）预览地址。列表只用 L2 缩略图，点开看大图必须给 L1 ——
+         * 320×192 放大到整屏会糊，而且 L1 正是相框实际显示的那一档，
+         * 「预览所见 = 上屏所得」，比给原图（动辄十几 MB）也更省流。
+         */
+        preview_url: this.previewOf(r.layers),
         upload_status: r.upload_status,
         index_status: r.index_status,
         created_at: new Date(r.created_at).toISOString()
@@ -141,26 +149,45 @@ export class AssetService {
   }
 
   /**
-   * 软删。
+   * 删除照片：软删记录 + **物理删除三层对象**。
    *
    * 顺序是「先删资产、再作废队列」，不能反过来：作废成功而删除失败时，
    * 用户以为删掉了、其实没有，而且刚推下去的那条命令还被吞了。
    * 两句没有包在同一个事务里 —— 中途宕机的最坏结果只是回到「命令还在」的旧状态
    * （设备取图 404 → 按致命错误 ack），不会产生错误归属，也比跨模块共享事务简单。
+   *
+   * 对象删除放在最后且**吞掉异常**：此时用户视角已经删成功，任何 IO 错误都不该
+   * 翻成 500（那会让一条已生效的删除显示为失败）。删不掉的就留给 GC 兜底重试，
+   * 见 maintenance/storage-gc.service.ts。
+   *
+   * 为什么用 `layers[layer].key` 之余还要回退到 `keyOf()`：上传到一半（未 confirm）
+   * 的资产 `layers` 是 `{}`，但对象可能已经 PUT 上去了。只按记录删会留下永远没人认领的
+   * 孤儿文件；key 是确定性拼出来的，推一次就能顺手清干净。
    */
   async remove(householdId: string, assetId: string) {
-    const row = await this.db.one(
+    const row = await this.db.one<{ id: string; layers: any }>(
       `UPDATE assets SET deleted_at = now()
-        WHERE id = $1 AND household_id = $2 AND deleted_at IS NULL RETURNING id`,
+        WHERE id = $1 AND household_id = $2 AND deleted_at IS NULL
+        RETURNING id, layers`,
       [assetId, householdId]
     )
     if (!row) throw notFound('ASSET_NOT_FOUND', '资产不存在')
     await this.commands.voidPendingForAsset(householdId, assetId)
-    return { asset_id: assetId, deleted: true }
+    const { removed, failed } = this.storage.removeAsset(householdId, assetId, row.layers)
+    for (const key of failed) {
+      this.logger.warn(`对象删除失败，留待 GC：${key}`)
+    }
+    return { asset_id: assetId, deleted: true, purged: removed }
   }
 
   private thumbOf(layers: any): string {
     const key = layers?.L2?.key
+    return key ? this.storage.presignGet(key, GET_TTL_S) : ''
+  }
+
+  /** L1（800×480）：大图预览与相框上屏是同一档，所见即所得 */
+  private previewOf(layers: any): string {
+    const key = layers?.L1?.key
     return key ? this.storage.presignGet(key, GET_TTL_S) : ''
   }
 
