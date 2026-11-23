@@ -60,7 +60,7 @@
 | ID | 需求 | 说明 |
 |---|---|---|
 | P1-1 | rerank 真融合（向量 + BM25 → RRF） | 需先有评测集冻结阈值；本期 mock 用词匹配、真模式用单路 embedding 召回即可 |
-| P1-2 | 小程序侧显式文字标签输入 | 让 mock/真的标签来源都可人工校正；不改上传契约，作为可选 metadata |
+| P1-2 | 显式文字标签输入（后端能力已落地） | `confirm` 可选 `caption`/`tags` → `asset_index.search_text`、`source='pipeline'`；存量走 `label_assets.mjs`。小程序侧接入属 PapillonLumi 仓库，另行排期；不改三层存储契约 |
 | P1-3 | `low_confidence` 的候选角标展示 | 固件侧需新 UI，属跨端改动，另行排期 |
 | P1-4 | 多轮改写与槽位解析（时间/地点） | 依赖 LLM 意图节点；本期 query 原样进匹配 |
 | P1-5 | 换模型走 `index_version` 双写灰度 | 架构需预留字段，本期不实现灰度切换 |
