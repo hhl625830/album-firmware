@@ -193,6 +193,164 @@
   border-radius: var(--radius-s);
 }
 
+/* ================= 扫描空态 ================= */
+
+/*
+ * 空态刻意**不放转圈**：搜索是无限期的（相框没通电就永远搜不到），
+ * 转圈会让人以为"马上就好"，而这里真正需要的是一句可执行的建议。
+ */
+.empty {
+  margin-top: 40rpx;
+  padding: 40rpx 32rpx;
+  border-radius: var(--radius-m);
+  background-color: var(--bg-grouped);
+}
+
+.empty .waiting {
+  margin-top: 0;
+  justify-content: center;
+}
+
+.empty-hint {
+  display: block;
+  margin-top: 24rpx;
+  font-size: 26rpx;
+  line-height: 38rpx;
+  color: var(--text-secondary);
+  text-align: center;
+}
+
+/* ================= 设备列表 ================= */
+
+.dev-list {
+  margin-top: 32rpx;
+}
+
+.dev-item {
+  display: flex;
+  align-items: center;
+  padding: 28rpx 32rpx;
+  margin-bottom: 16rpx;
+  border-radius: var(--radius-m);
+  background-color: var(--bg-card);
+}
+
+/* 按下反馈：列表项没有按钮外观，不给反馈会让人以为没点上 */
+.dev-item:active {
+  background-color: var(--bg-grouped);
+}
+
+.dev-main {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.dev-name {
+  font-size: var(--font-body);
+  line-height: var(--lh-body);
+  font-weight: 500;
+  color: var(--text-primary);
+  /* SN 末四位是这台设备的唯一人眼可辨信息，绝不能被省略号吃掉 */
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: clip;
+}
+
+.dev-sub {
+  margin-top: 4rpx;
+  font-size: var(--font-caption);
+  line-height: 32rpx;
+  color: var(--text-secondary);
+}
+
+.dev-arrow {
+  margin-left: 16rpx;
+  font-size: 40rpx;
+  line-height: 40rpx;
+  color: var(--text-tertiary);
+}
+
+/* ================= 表单（Wi-Fi） ================= */
+
+.form-card {
+  margin-top: 40rpx;
+  padding: 0 32rpx;
+  border-radius: var(--radius-m);
+  background-color: var(--bg-card);
+}
+
+.field {
+  padding: 24rpx 0;
+}
+
+.field-label {
+  display: block;
+  font-size: var(--font-footnote);
+  line-height: 34rpx;
+  color: var(--text-secondary);
+}
+
+.field-row {
+  display: flex;
+  align-items: center;
+}
+
+.field-input {
+  flex: 1;
+  margin-top: 8rpx;
+  height: 64rpx;
+  font-size: var(--font-body);
+  line-height: 64rpx;
+  color: var(--text-primary);
+}
+
+.field-ph {
+  color: var(--text-tertiary);
+}
+
+/* 显示/隐藏密码：文字按钮，不用图标 —— 一个"眼睛"在中文语境里不如两个字直白 */
+.field-eye {
+  flex-shrink: 0;
+  padding: 16rpx 0 16rpx 24rpx;
+  font-size: var(--font-footnote);
+  line-height: 34rpx;
+  color: var(--accent);
+}
+
+.field-divider {
+  height: 1rpx;
+  background-color: var(--separator);
+}
+
+/* ================= 三步进度 ================= */
+
+.progress {
+  margin-top: 48rpx;
+  display: flex;
+  align-items: center;
+}
+
+.progress-step {
+  flex: 1;
+  height: 6rpx;
+  margin-right: 12rpx;
+  border-radius: 3rpx;
+  background-color: var(--separator);
+  /* 只改颜色不改尺寸：三段的先后关系靠"亮/暗"表达，出现的长短变化会让人
+     以为进度在倒退 */
+  transition: background-color 240ms ease;
+}
+
+.progress-step:last-child {
+  margin-right: 0;
+}
+
+.progress-step.is-done {
+  background-color: var(--accent);
+}
+
 .sk-desc {
   margin-top: 16rpx;
   width: 420rpx;

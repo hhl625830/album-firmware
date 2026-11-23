@@ -6,7 +6,9 @@
 
 const API_BASE = {
   /** 本地后端；开发者工具需勾选「不校验合法域名」，真机调试见 getApiBase 的覆盖机制 */
-  dev: 'http://127.0.0.1:8000',
+  // dev: 'http://127.0.0.1:8000',
+  // dev: 'http://127.0.0.1:8000',
+  dev: 'http://192.168.1.17:8000',
   /** TODO 替换为真实域名（必须已备案 + 配进公众平台 request 合法域名） */
   prod: 'https://api.example.com'
 }

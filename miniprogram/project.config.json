@@ -1,6 +1,6 @@
 {
   "description": "电子相册小程序 · 项目配置（AppID 为个人主体备案号；本地联调也可临时换成测试号）",
-  "appid": "wx1c2445ba5d1c1835",
+  "appid": "wxa9e73e3802d80ca7",
   "projectname": "album-miniprogram",
   "compileType": "miniprogram",
   "libVersion": "3.0.0",
