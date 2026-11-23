@@ -133,7 +133,28 @@ async function main() {
   }
 }
 
-main().catch((err) => {
-  console.error('[seed] 失败：', err)
-  process.exit(1)
-})
+/**
+ * ESM 入口守卫：只有「直接 node 本文件」时才跑 main()。
+ *
+ * 为什么需要它：EVAL_SEARCH_TEXT 是评测口径的**唯一来源**（scripts/eval_voice.mjs
+ * 要复用同一份 20 条词表）。而 ESM 模块只要被 import 就会执行顶层代码，没有这个
+ * 守卫，任何 `import('./seed_search_text.mjs')` 都会顺手跑一遍写库脚本并以 exit 2
+ * 收场 —— 于是「复用词表」被迫退化成「复制粘贴第二份」，两份词表迟早会漂移。
+ * 守卫不改变脚本自身行为：`node scripts/seed_search_text.mjs --household ...` 仍然照旧执行。
+ */
+function isDirectRun() {
+  const argv1 = process.argv[1]
+  if (!argv1) return false
+  try {
+    return path.resolve(argv1) === fileURLToPath(import.meta.url)
+  } catch {
+    return false
+  }
+}
+
+if (isDirectRun()) {
+  main().catch((err) => {
+    console.error('[seed] 失败：', err)
+    process.exit(1)
+  })
+}

@@ -4,18 +4,30 @@
  * confirm 的口径：**以对象实况为准**。客户端回填的 etag 只是线索，
  * 服务端按对象存储里的实际 ETag 校验，对不上就是没传对（多半被 JSON 序列化了）。
  * 这同时接受「部分层由更早一次请求上传」——续传才不会被误判。
+ *
+ * 语义标签（caption/tags）是 confirm 的**可选附加物**：只写 asset_index.search_text
+ * 并标 source='pipeline'，不改存储层、不改 index_status、不改返回体。
+ * 不带标签时行为与加标签之前完全一致（检索仍走 seed / demo-vocab 兜底）。
  */
 import { Injectable, Logger } from '@nestjs/common'
 import { CommandService } from '../command/command.service'
 import { Db } from '../common/db'
 import { badRequest, notFound } from '../common/http'
 import { LAYERS, Layer, StorageService, isLayer } from '../common/storage'
+import { buildSearchText } from '../search/label-text'
 
 const GET_TTL_S = Number(process.env.GET_TTL_S || 900)
 
 export interface ConfirmInput {
   upload_id: string
   etags: Record<string, string>
+  /**
+   * 可选语义标签（caption / tags）。都不给 → 与历史行为**逐字节一致**：
+   * 不写 asset_index，检索走 seed / demo-vocab 兜底。
+   * 校验与装配统一在 search/label-text.ts，这里只做透传，不重复判长度。
+   */
+  caption?: string | null
+  tags?: unknown
 }
 
 function normalizeEtag(v: string): string {
@@ -100,6 +112,27 @@ export class AssetService {
       totalBytes += head.bytes
     }
 
+    /*
+     * 标签与 confirm 在**同一个事务**里落库，顺序是：uploads → assets → asset_index。
+     * 放在 assets 之后是有原因的：UPDATE assets 的 WHERE 带 household_id，
+     * 它先成功才证明「这张资产确实属于本户且未删除」，再拿 householdId 去写 asset_index
+     * 才是安全的 —— FK 只保证 asset 存在，不保证同户（跨户写索引入口就是这么来的）。
+     *
+     * 只写 search_text / source / index_version，**不动** embedding 与 index_status：
+     *   - embedding 归 indexer 管（real 模式会按新 search_text 重算），
+     *     reindex 清向量也只在 /reindex 里做，confirm 顺手清等于把别人的状态机搅乱；
+     *   - index_status 由上面那句 UPDATE 决定（mock=ready / real=queued），一字不改。
+     *
+     * buildSearchText 抛 400 时整个事务回滚（上传记录也不会被确认）：
+     * 客户端去掉非法 tags 重试即可，不会留下「一半确认一半没标签」的中间态。
+     *
+     * 已知边界：deduped 分支（upload.service 命中同 sha 已 verified）根本不发 upload_id、
+     * 也不走 confirm，所以**补传标签不会作用于已存在的资产**——存量补标签走
+     * scripts/label_assets.mjs，那里复用同一个 buildSearchText。
+     */
+    let labelChars = 0
+    let labelTagCount = 0
+
     const verified = await this.db.tx(async (q) => {
       await q('UPDATE uploads SET confirmed_at = now() WHERE id = $1', [upload.id])
       const rows = await q<any>(
@@ -117,8 +150,31 @@ export class AssetService {
         ]
       )
       if (!rows.length) throw notFound('ASSET_NOT_FOUND', '资产不存在')
+
+      const label = buildSearchText(input.caption, input.tags)
+      if (label) {
+        await q(
+          `INSERT INTO asset_index
+             (asset_id, household_id, search_text, source, index_version, updated_at)
+           VALUES ($1, $2, $3, 'pipeline', 'v1', now())
+           ON CONFLICT (asset_id) DO UPDATE SET
+             household_id  = EXCLUDED.household_id,
+             search_text   = EXCLUDED.search_text,
+             source        = 'pipeline',
+             index_version = 'v1',
+             updated_at    = now()`,
+          [assetId, householdId, label.text]
+        )
+        labelChars = label.text.length
+        labelTagCount = label.tags.length
+      }
       return rows[0]
     })
+
+    // 只记长度与条数，不记标签内容：caption 可能是家庭照片里的私事
+    if (labelChars > 0) {
+      this.logger.log(`label_upsert asset=${assetId} chars=${labelChars} tags=${labelTagCount}`)
+    }
 
     return {
       asset_id: assetId,

@@ -14,6 +14,15 @@ import { asObject, badRequest, notFound, optString, reqString } from '../common/
 import { Layer, isLayer } from '../common/storage'
 import { AssetService } from './asset.service'
 
+/**
+ * caption 在 Controller 侧只做「防超大 body」的粗闸门，不是语义上限：
+ * 语义上限（200 码点）唯一实现在 search/label-text.ts。
+ * 这里给 400 而不是 200，是因为 optString 按 UTF-16 code unit 计长，
+ * 而 label-text 按码点计 —— 200 个 emoji 是 400 个 unit，用 200 会把合法 caption 误杀，
+ * 等于把「两处口径」重新引进门。判长度只留在那一处。
+ */
+const CAPTION_RAW_MAX = 400
+
 @Controller('v1/assets')
 export class AssetController {
   constructor(private readonly assets: AssetService) {}
@@ -33,7 +42,7 @@ export class AssetController {
     return this.assets.remove(ctxOf(req).householdId, assetId)
   }
 
-  /** 三层 PUT 完成后回填 etags；服务端按对象实况校验 */
+  /** 三层 PUT 完成后回填 etags；服务端按对象实况校验。可选 caption/tags 一并落 search_text */
   @Post(':assetId/confirm')
   @UseGuards(SessionGuard)
   confirm(@Req() req: CtxRequest, @Param('assetId') assetId: string, @Body() body: unknown) {
@@ -45,7 +54,10 @@ export class AssetController {
         L0: optString(etags, 'L0', 80) || '',
         L1: optString(etags, 'L1', 80) || '',
         L2: optString(etags, 'L2', 80) || ''
-      }
+      },
+      // tags 原样透传（unknown）：类型校验只有 label-text.ts 一处，这里再判一次就会分叉
+      caption: optString(b, 'caption', CAPTION_RAW_MAX),
+      tags: b.tags
     })
   }
 
