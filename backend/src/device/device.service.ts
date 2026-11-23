@@ -181,4 +181,21 @@ export class DeviceService {
     if (!row) throw notFound('DEVICE_NOT_FOUND', '设备不存在或已解绑')
     return { device_id: deviceId, unbound: true }
   }
+
+  /**
+   * 设备自我解绑（长按屏幕 → 确认后由相框发起）。
+   *
+   * 不需要 householdId：调用方已经用设备令牌证明了「我是这台设备」，
+   * 拿到的 deviceId 来自令牌 claim，不是请求体 —— 所以不存在「解绑别人」的可能。
+   * 幂等（COALESCE 保留首次解绑时间）：弱网重试、重复触发都不会报错，
+   * 而设备侧的解绑流程不接受「服务端说失败」这个结果 —— 它清完本地凭据就重启了。
+   */
+  async selfUnbind(deviceId: string) {
+    await this.db.query(
+      `UPDATE devices SET unbound_at = COALESCE(unbound_at, now()), secret_hash = NULL
+        WHERE id = $1`,
+      [deviceId]
+    )
+    return { device_id: deviceId, unbound: true }
+  }
 }

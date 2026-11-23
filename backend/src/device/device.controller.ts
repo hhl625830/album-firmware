@@ -1,5 +1,5 @@
 import { Body, Controller, HttpCode, Param, Post, Req, UseGuards } from '@nestjs/common'
-import { CtxRequest, SessionGuard, ctxOf } from '../common/auth'
+import { CtxRequest, DeviceGuard, SessionGuard, ctxOf } from '../common/auth'
 import { asObject, optString, reqString, reqUuid } from '../common/http'
 import { DeviceService } from './device.service'
 
@@ -39,6 +39,22 @@ export class DeviceController {
       device_id: reqUuid(b, 'device_id'),
       secret: reqString(b, 'secret', 128)
     })
+  }
+
+  /**
+   * 设备端自助解绑（长按屏幕 → 确认后由相框自己发起）。
+   *
+   * 为什么必须有这条：设备绑定到某个微信号之后，只有那个账号能在小程序里「移除相框」。
+   * 一旦那个账号不在（家人代绑、二手转让），设备就永远回不到配对页 —— 这是产品死结。
+   * 设备令牌本身就是「我是这台机器」的证明，所以它有权解除自己的绑定。
+   *
+   * 幂等：设备在弱网下会重试，已解绑再调一次仍返回 200。
+   */
+  @Post('self-unbind')
+  @HttpCode(200)
+  @UseGuards(DeviceGuard)
+  selfUnbind(@Req() req: CtxRequest) {
+    return this.devices.selfUnbind(ctxOf(req).deviceId as string)
   }
 
   /** 解除绑定（小程序侧） */
