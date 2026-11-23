@@ -47,8 +47,13 @@ typedef enum {
     EV_OTA_FAILED,
     EV_AUDIO_OVERFLOW,
     EV_SD_FAULT,
-    /* 配对：进度事件一条带全（状态/位数/上次结果），避免三条事件乱序拼出错误界面。
-     * p.raw[0]=pair_state_t p.raw[1]=已输入位数 p.raw[2]=pair_result_t */
+    /* 配对：进度事件一条带全（状态/位数/上次结果/已输入字符），避免多条事件乱序拼出错误界面。
+     * p.raw[0]=pair_state_t p.raw[1]=已输入位数 p.raw[2]=pair_result_t
+     * p.raw[3..3+len) = 已输入的 ASCII 数字（0~6 字节，未输入的位不占长度）
+     *
+     * 为什么把码字符也塞进来：屏幕画的是 6 个格子，只给「位数」时只能涂实心块，
+     * 用户看不到自己输的数字，输错也没法核对 —— 配对失败率最高就来自这里。
+     * 渲染层不许反查 pair_flow（分层红线），所以只能随事件带过来。 */
     EV_PAIR_PROGRESS,
     EV_PAIR_BOUND,     /* 已拿到凭据：其他域（如命令轮询）据此开始工作 */
     /* 用户在候选条上点了第 N 张：p.raw[0] = **总下标**（不是页内下标）。
@@ -93,6 +98,35 @@ typedef enum {
      * 发者：app_voice（此时**不录音、不上传**）。收者：app_ui_model。
      * 丢了会怎样：用户对着没网的设备说完整句，白等一轮才失败。 */
     EV_VOICE_OFFLINE,
+    /* ================= v1.2 设备端解绑（长按 → 确认） ================= */
+    /* 按住进度。p.raw[0] = 1：已按满 HINT_MS，屏上显示「继续按住解除绑定」；
+     * 0：松手/移开，收起提示。发者：app_touch。收者：app_ui_model。
+     * 丢了会怎样：用户松手后提示挂在屏上不消失 —— 所以松手那条是「必须发」的，
+     * 而它在触摸回调里，发送失败也只能下次触摸再纠正（不重试，避免阻塞回调）。 */
+    EV_UI_UNBIND_HOLD,
+    /* 已按满 FIRE_MS：请求弹出确认框。发者：app_touch。收者：app_ui_model。
+     * 只是「请求」—— 真正不可撤销的动作要等用户在弹窗上确认（EV_UI_UNBIND_CHOICE） */
+    EV_UI_UNBIND_ASK,
+    /* 弹窗选择：p.raw[0] = 0 取消 / 1 确认解除。
+     * 发者：app_touch。收者：ui_model（切回/切到「正在解除」）+ app_net（执行）。
+     * 两个订阅者是刻意的：屏幕反馈与网络副作用属于不同域，让 ui_model 去调网络
+     * 会把「事件 → 语义」变成「事件 → 动作」。 */
+    EV_UI_UNBIND_CHOICE,
+    /* 整串 6 位配对码（BLE 配网通道写入）。p.raw = 6 个 ASCII 数字 + '\0'，len=7。
+     * 发者：app_ble。收者：app_pair（走 pair_flow_set_code，与触屏键盘同一个状态机）。
+     * 为什么不拆成 6 条 EV_PAIR_KEY：按键通道是单槽的，连发必丢位 ——
+     * 用户会看到"手机上显示已发送，相框上只有 2 个格子亮着"。 */
+    EV_PAIR_CODE,
+    /* 开发期预览：把屏幕切到指定场景，**不产生任何业务副作用**。
+     * p.raw[0] = app_scene_id_t。发者：app_console（自检命令）。收者：只有 app_ui_model。
+     *
+     * 为什么要一条独立事件而不是复用 EV_PHOTO_READY / EV_PAIR_BOUND：
+     * 那两条的订阅者除了 ui_model 还有 app_photo（kick 轮询）、app_voice（状态机）、
+     * main（配对后延迟重启）。用它们「退回照片页」会顺带踢一次命令轮询、动一次语音
+     * 状态机 —— 一个「只是想看看排版」的动作不该有这些后果。
+     *
+     * 丢了会怎样：预览命令没反应，按第二次即可。 */
+    EV_UI_DEBUG_SCENE,
     EV_ID_MAX
 } app_event_id_t;
 

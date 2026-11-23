@@ -147,5 +147,56 @@ int main(void)
         t_eq_int(b3.w, 0, "差 1px 就作废（边界严格）");
     }
 
+    /* ================= 确认弹窗（解除绑定） ================= */
+    {
+        const cand_rect_t p = ui_confirm_panel_rect(W, H);
+        t_eq_int(p.w, UI_CONFIRM_W, "弹窗宽 = 520");
+        t_eq_int(p.h, UI_CONFIRM_H, "弹窗高 = 240");
+        t_eq_int(p.x, (W - UI_CONFIRM_W) / 2, "弹窗水平居中");
+        t_eq_int(p.y, (H - UI_CONFIRM_H) / 2, "弹窗垂直居中");
+        t_true(p.x >= UI_EDGE_MARGIN && p.y >= UI_EDGE_MARGIN, "弹窗不贴边");
+        t_true(p.x + p.w <= W - UI_EDGE_MARGIN, "弹窗右边不出屏");
+        t_true(p.y + p.h <= H - UI_EDGE_MARGIN, "弹窗下边不出屏");
+
+        const cand_rect_t bc = ui_confirm_btn_rect(W, H, UI_CONFIRM_HIT_CANCEL);
+        const cand_rect_t bo = ui_confirm_btn_rect(W, H, UI_CONFIRM_HIT_OK);
+
+        /* 按钮必须在面板里：出面板就意味着「看得见的一部分没有命中区」 */
+        t_true(bc.x >= p.x && bc.x + bc.w <= p.x + p.w, "取消键水平在面板内");
+        t_true(bo.x >= p.x && bo.x + bo.w <= p.x + p.w, "解除键水平在面板内");
+        t_true(bc.y >= p.y && bc.y + bc.h <= p.y + p.h, "按钮垂直在面板内");
+        t_true(!overlap(bc, bo), "两个按钮不重叠");
+        t_eq_int(bo.x - (bc.x + bc.w), UI_CONFIRM_BTN_GAP, "两键间距 = 40");
+        t_true(bc.x < bo.x, "取消在左、解除在右（与系统弹窗一致）");
+
+        /* 一键一排、水平居中：左右留白相等 */
+        const int16_t left  = (int16_t)(bc.x - p.x);
+        const int16_t right = (int16_t)(p.x + p.w - (bo.x + bo.w));
+        t_eq_int(left, right, "按钮组在面板内水平居中");
+
+        /* 命中：中心点各归各的，键与键之间落空 */
+        const int16_t ccx = (int16_t)(bc.x + bc.w / 2);
+        const int16_t ccy = (int16_t)(bc.y + bc.h / 2);
+        const int16_t ocx = (int16_t)(bo.x + bo.w / 2);
+        t_eq_int(ui_confirm_hit(W, H, ccx, ccy), UI_CONFIRM_HIT_CANCEL, "取消键中心命中取消");
+        t_eq_int(ui_confirm_hit(W, H, ocx, ccy), UI_CONFIRM_HIT_OK, "解除键中心命中解除");
+        t_eq_int(ui_confirm_hit(W, H, W / 2, p.y + 10), UI_CONFIRM_HIT_NONE, "面板标题区不命中任何键");
+        /* 边界：左闭右开，键的最右一列像素不属于它 */
+        t_eq_int(ui_confirm_hit(W, H, (int16_t)(bc.x + bc.w), ccy), UI_CONFIRM_HIT_NONE,
+                 "取消键右边界不算命中（半开区间）");
+        t_eq_int(ui_confirm_hit(W, H, (int16_t)(bc.x + bc.w - 1), ccy), UI_CONFIRM_HIT_CANCEL,
+                 "取消键最右一列仍命中");
+
+        /* 麦克风角标在弹窗之外：遮罩盖住了它，但几何上不该和按钮抢同一次触摸 */
+        t_true(!overlap(badge, bc) && !overlap(badge, bo), "角标与两个按钮都不相交");
+
+        /* 装不下：整块作废，且不返回负坐标 */
+        const cand_rect_t small = ui_confirm_panel_rect(500, 200);
+        t_eq_int(small.w, 0, "屏装不下时面板宽 = 0");
+        t_eq_int(ui_confirm_hit(500, 200, 250, 100), UI_CONFIRM_HIT_NONE, "小屏上点中间不命中");
+        const cand_rect_t nb = ui_confirm_btn_rect(W, H, (ui_confirm_hit_t)99);
+        t_eq_int(nb.w, 0, "非法 which 返回零尺寸");
+    }
+
     return t_summary();
 }

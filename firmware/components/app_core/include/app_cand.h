@@ -83,6 +83,39 @@ app_err_t app_cand_set_page(uint8_t page);
 void app_cand_page_next(void);
 void app_cand_page_prev(void);
 
+/* ------------------------------------------------- 选择态（观看 / 选择 两态） */
+
+/**
+ * 选择态闲置多久自动退出，单位 ms。
+ *
+ * 20s 的取法：老人从看懂三张缩略图到伸手去点，实测要 5~10s（还得先找眼镜）；
+ * 20s 留一倍余量，又不至于用户走开一趟回来发现条子还挂着遮住照片。
+ */
+#define APP_CAND_SELECT_IDLE_MS 20000U
+
+/**
+ * 此刻屏幕上该不该出现候选条。
+ *
+ * 与 `app_cand_count() > 1` 不是一回事：那条判据的后果是「搜过一次之后
+ * 这台相框就再也不是相框」—— 点选不退、无人再搜就永远遮着底部 1/5。
+ */
+bool app_cand_selecting(void);
+
+/** 进入选择态（轻触照片召回时用）。候选 ≤1 张时无效，返回 false。 */
+bool app_cand_select_begin(void);
+
+/** 退出选择态（点选之后用）。候选表保留，可再次召回。 */
+void app_cand_select_end(void);
+
+/** 挑动刷新：翻页时调用，延长超时 */
+void app_cand_select_touch(void);
+
+/**
+ * 超时检查，需要被周期性调用（display_tick 是唯一的节拍）。
+ * 返回 true 表示这一次刚刚因超时退出，调用方可据此打一行日志。
+ */
+bool app_cand_select_poll(void);
+
 #ifdef __cplusplus
 }
 #endif

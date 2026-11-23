@@ -175,3 +175,52 @@ void app_cand_page_prev(void)
     cand_table_prev(&s_tab);
     taskEXIT_CRITICAL(&s_lock);
 }
+
+/* ------------------------------------------------------------ 选择态 */
+
+bool app_cand_selecting(void)
+{
+    taskENTER_CRITICAL(&s_lock);
+    const bool on = cand_table_selecting(&s_tab);
+    taskEXIT_CRITICAL(&s_lock);
+    return on;
+}
+
+bool app_cand_select_begin(void)
+{
+    const uint32_t now = app_core_uptime_ms();
+    taskENTER_CRITICAL(&s_lock);
+    const bool ok = cand_table_select_begin(&s_tab, now);
+    taskEXIT_CRITICAL(&s_lock);
+    return ok;
+}
+
+void app_cand_select_end(void)
+{
+    taskENTER_CRITICAL(&s_lock);
+    cand_table_select_end(&s_tab);
+    taskEXIT_CRITICAL(&s_lock);
+}
+
+void app_cand_select_touch(void)
+{
+    const uint32_t now = app_core_uptime_ms();
+    taskENTER_CRITICAL(&s_lock);
+    cand_table_select_touch(&s_tab, now);
+    taskEXIT_CRITICAL(&s_lock);
+}
+
+bool app_cand_select_poll(void)
+{
+    const uint32_t now = app_core_uptime_ms();
+    taskENTER_CRITICAL(&s_lock);
+    const bool expired = cand_table_select_expire(&s_tab, now, APP_CAND_SELECT_IDLE_MS);
+    const uint8_t n = cand_table_count(&s_tab);
+    taskEXIT_CRITICAL(&s_lock);
+    if (expired) {
+        /* 这条要打：否则现场只会看到「条子自己没了」，无法分辨是超时还是被清表 */
+        APP_LOGI(TAG, "select_idle_off", "count=%u idle_ms=%u", (unsigned)n,
+                 (unsigned)APP_CAND_SELECT_IDLE_MS);
+    }
+    return expired;
+}

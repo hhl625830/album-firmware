@@ -10,7 +10,11 @@
 /* 边距与间距按 800 宽设计：22 + 248 + 6 + 248 + 6 + 248 + 22 = 800
  * 换分辨率时按比例缩，但 800 下是整除的（不留 0.5px 的缝） */
 #define KP_MARGIN_X 22
-#define KP_MARGIN_BOTTOM 6
+
+/* 底部边距 16：原来只留 6px，第四行键的下边缘几乎贴着屏框 —— 左右各有 22px
+ * 边距、下方只有 6px，肉眼读成「键盘滑出了屏幕」。真机照片上就是这样。
+ * 代价是键高 79 → 76，仍然远大于 KP_MIN_KEY_PX。 */
+#define KP_MARGIN_BOTTOM 16
 
 /* 键位表：行优先。KP_KEY_NONE 是空位（宁可空着也不放后果不明的键） */
 static const uint8_t s_keymap[KP_KEY_COUNT] = {
@@ -100,13 +104,24 @@ void keypad_code_cell(const keypad_t *kp, uint8_t i, kp_key_t *out)
         return;
     }
 
-    /* 6 格等宽居中，格宽取屏宽的 1/12（800 → 66），间距 1/8 格宽 */
-    const int16_t w = (int16_t)(kp->screen_w / 12);
+    /* 6 格等宽居中，格宽取屏宽的 1/10（800 → 80），间距 1/8 格宽（10）。
+     *
+     * 原来取 1/12（66），6 格总宽只有 436，而下方键盘占 756 —— 真机上看是
+     * 「6 个格子缩在中间、键盘铺满整行」，重心对不上，格子也显小。
+     * 现在总宽 530（135..665），既有存在感又不至于宽成扁条（80×70 近乎正方）。 */
+    const int16_t w = (int16_t)(kp->screen_w / 10);
     const int16_t gap = (int16_t)(w / 8);
     const int16_t total = (int16_t)(KP_CODE_LEN * w + (KP_CODE_LEN - 1) * gap);
     const int16_t x0 = (int16_t)((kp->screen_w - total) / 2);
-    const int16_t h = (int16_t)((kp->top > 0) ? (kp->top - 32) : 0);
-    const int16_t y = (int16_t)((kp->top > 0) ? ((kp->top - h) / 2) : 0);
+
+    /* 格子位置与高度按屏高等比给（480 → y=38, h=70）。
+     *
+     * 原来算的是 h = top-32 = 108、y = (top-h)/2 = 16，格子是 66×108 的竖长条，
+     * 而且 y=16..124 与标题（28 号字，y=20..51）**重叠 35px** —— 真机上表现为
+     * 格子里浮着一道竖线（其实是标题笔画）。同时 108 高对 48 号数字太空。
+     * 现在：标题 2..33、码格 38..108、提示文案 112..134、键盘 140 起，四段不重叠。 */
+    const int16_t y = (int16_t)((int32_t)kp->screen_h * KP_CODE_Y_NUM / KP_CODE_Y_DEN);
+    const int16_t h = (int16_t)((int32_t)kp->screen_h * KP_CODE_H_NUM / KP_CODE_H_DEN);
 
     out->x = (int16_t)(x0 + i * (w + gap));
     out->y = y;

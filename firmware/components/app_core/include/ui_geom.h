@@ -74,6 +74,45 @@ cand_rect_t ui_hint_bar_rect(int16_t screen_w, int16_t screen_h);
  */
 bool ui_rect_hit(const cand_rect_t *r, int16_t x, int16_t y);
 
+/* -------------------------------------------------------------------------
+ * 确认弹窗（「解除绑定？」）
+ *
+ * 为什么需要一组共享几何：这是本工程第一个**带按钮**的界面。按钮的「画在哪儿」
+ * 与「点得到哪儿」一旦各写一遍，就会出现「看着按了取消，实际解绑了」——
+ * 对一个不可撤销的操作来说，这类错位不是体验问题，是数据问题。
+ * 所以 display 用 ui_confirm_btn_rect() 摆控件，touch 用 ui_confirm_hit() 判命中，
+ * 两者调的是同一个函数、同一对屏幕尺寸。
+ * ---------------------------------------------------------------------- */
+
+/** 弹窗面板尺寸（800×480 上居中）。520×240 够放两行说明 + 一排按钮 */
+#define UI_CONFIRM_W        520
+#define UI_CONFIRM_H        240
+/** 按钮尺寸与间距：200×64 是食指可点下限（与麦克风角标 64 同档） */
+#define UI_CONFIRM_BTN_W    200
+#define UI_CONFIRM_BTN_H     64
+#define UI_CONFIRM_BTN_GAP   40
+/** 按钮距面板底边的留白 */
+#define UI_CONFIRM_BTN_PAD   32
+
+typedef enum {
+    UI_CONFIRM_HIT_NONE = 0,
+    UI_CONFIRM_HIT_CANCEL,
+    UI_CONFIRM_HIT_OK
+} ui_confirm_hit_t;
+
+/** 面板矩形。屏幕装不下时返回 0 尺寸（不可点），不返回负坐标 */
+cand_rect_t ui_confirm_panel_rect(int16_t screen_w, int16_t screen_h);
+
+/**
+ * 按钮矩形。which 只接受 UI_CONFIRM_HIT_CANCEL / UI_CONFIRM_HIT_OK；
+ * 传 NONE 返回 0 尺寸。取消在左、确认在右 —— 与系统弹窗一致，
+ * 而且把不可撤销的那个放在右手边「顺手位置」之外的位置更容易被想清楚。
+ */
+cand_rect_t ui_confirm_btn_rect(int16_t screen_w, int16_t screen_h, ui_confirm_hit_t which);
+
+/** 点中了哪个按钮（含面板外的空白：返回 NONE，弹窗保持不动） */
+ui_confirm_hit_t ui_confirm_hit(int16_t screen_w, int16_t screen_h, int16_t x, int16_t y);
+
 #ifdef __cplusplus
 }
 #endif

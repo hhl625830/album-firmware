@@ -33,6 +33,8 @@ typedef enum {
     SCENE_ERR_ASR,         /* 没听清 / 请再说一次 */
     SCENE_ERR_NET,         /* 网络不太好 / 请再说一次 */
     SCENE_OFFLINE,         /* 没有联网 / 请先连上家里的 Wi-Fi */
+    /* ---- v1.2 追加：设备端解绑的确认弹窗。只追加，不改既有值 ---- */
+    SCENE_CONFIRM_UNBIND   /* 「解除绑定？」两个按钮。不可撤销，所以必须两步 */
 } app_scene_id_t;
 
 typedef enum {
@@ -72,7 +74,9 @@ typedef enum {
  */
 static inline bool app_scene_owns_text(app_scene_id_t scene)
 {
-    return scene == SCENE_PAIR || scene == SCENE_OTA;
+    /* CONFIRM_UNBIND 也独占：弹窗自己的「解除绑定？」被一条「网络断开」顶掉，
+     * 用户就会看着一个没有问题的按钮点下去 —— 而这是不可撤销的操作。 */
+    return scene == SCENE_PAIR || scene == SCENE_OTA || scene == SCENE_CONFIRM_UNBIND;
 }
 
 #define APP_FW_VERSION_MAX 32   /* esp_app_desc_t::version 上限 32 字节 */
@@ -82,6 +86,15 @@ static inline bool app_scene_owns_text(app_scene_id_t scene)
 typedef struct {
     uint8_t  scene;      /* app_scene_id_t */
     bool     net_up;
+    /**
+     * 本次开机以来**曾经连上过**。
+     *
+     * 为什么需要它：Wi-Fi 从开机到拿到 IP 要 1~4 秒，这段时间 `net_up` 是 false，
+     * 但它不是「断网」而是「还没连上」。屏幕上照实画就会出现「每次开机先闪一个
+     * 灰色 wifi 图标，几秒后消失」—— 用户读到的是「这机器有点毛病」。
+     * 断网角标只在 `net_ever_up && !net_up` 时点亮：先连上、再掉线，那才是真断网。
+     */
+    bool     net_ever_up;
     bool     sd_ok;
     bool     muted;
     int8_t   rssi;

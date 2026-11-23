@@ -57,3 +57,52 @@ bool ui_rect_hit(const cand_rect_t *r, int16_t x, int16_t y)
     return x >= r->x && x < (int16_t)(r->x + r->w) &&
            y >= r->y && y < (int16_t)(r->y + r->h);
 }
+
+cand_rect_t ui_confirm_panel_rect(int16_t screen_w, int16_t screen_h)
+{
+    /* 面板 + 四周留白必须装得下，否则整块作废：一个贴边到屏幕外的弹窗，
+     * 按钮会被切掉一半，而用户仍然能点到底下那个「不可撤销」的位置 */
+    if (screen_w < (int16_t)(UI_CONFIRM_W + 2 * UI_EDGE_MARGIN) ||
+        screen_h < (int16_t)(UI_CONFIRM_H + 2 * UI_EDGE_MARGIN)) {
+        return rect_of(0, 0, 0, 0);
+    }
+    return rect_of((int16_t)((screen_w - UI_CONFIRM_W) / 2),
+                   (int16_t)((screen_h - UI_CONFIRM_H) / 2),
+                   UI_CONFIRM_W,
+                   UI_CONFIRM_H);
+}
+
+cand_rect_t ui_confirm_btn_rect(int16_t screen_w, int16_t screen_h, ui_confirm_hit_t which)
+{
+    if (which != UI_CONFIRM_HIT_CANCEL && which != UI_CONFIRM_HIT_OK) {
+        return rect_of(0, 0, 0, 0);
+    }
+    const cand_rect_t p = ui_confirm_panel_rect(screen_w, screen_h);
+    if (p.w <= 0 || p.h <= 0) {
+        return rect_of(0, 0, 0, 0);
+    }
+
+    /* 一排两键在面板内水平居中；y 贴面板底部减去内边距 */
+    const int16_t total = (int16_t)(2 * UI_CONFIRM_BTN_W + UI_CONFIRM_BTN_GAP);
+    const int16_t x0    = (int16_t)(p.x + (p.w - total) / 2);
+    const int16_t y     = (int16_t)(p.y + p.h - UI_CONFIRM_BTN_PAD - UI_CONFIRM_BTN_H);
+    const int16_t x     = (which == UI_CONFIRM_HIT_CANCEL)
+                              ? x0
+                              : (int16_t)(x0 + UI_CONFIRM_BTN_W + UI_CONFIRM_BTN_GAP);
+    return rect_of(x, y, UI_CONFIRM_BTN_W, UI_CONFIRM_BTN_H);
+}
+
+ui_confirm_hit_t ui_confirm_hit(int16_t screen_w, int16_t screen_h, int16_t x, int16_t y)
+{
+    /* 先判取消：两键之间有 40px 空隙，半开区间本身不会同时命中，
+     * 这里的顺序只是为了让「误触时更安全的那一个」先被检查 */
+    const cand_rect_t cancel = ui_confirm_btn_rect(screen_w, screen_h, UI_CONFIRM_HIT_CANCEL);
+    if (ui_rect_hit(&cancel, x, y)) {
+        return UI_CONFIRM_HIT_CANCEL;
+    }
+    const cand_rect_t ok = ui_confirm_btn_rect(screen_w, screen_h, UI_CONFIRM_HIT_OK);
+    if (ui_rect_hit(&ok, x, y)) {
+        return UI_CONFIRM_HIT_OK;
+    }
+    return UI_CONFIRM_HIT_NONE;
+}

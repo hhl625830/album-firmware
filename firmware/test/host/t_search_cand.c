@@ -189,8 +189,21 @@ int main(void)
         t_eq_int(s.page, 1, "第 2 页");
         t_eq_int(s.first, 5, "第 2 页首张下标 5");
         t_eq_int(s.per_page, 4, "第 2 页 4 格");
-        t_eq_int(s.cell[3].x, 480, "第 4 格起始 x=480");
+        /* 4 张不足 5 格 → 整组居中：(800-4*160)/2 = 80，第 4 格 80+3*160 = 560 */
+        t_eq_int(s.cell[0].x, 80, "4 格时起点居中 x=80");
+        t_eq_int(s.cell[3].x, 560, "第 4 格起始 x=560");
         t_eq_int(s.cell[4].w, 0, "不存在的第 5 格宽为 0");
+
+        /* 3 张：真机照片上左对齐时右侧空出 320px，读成「三块图贴在左下角」。
+         * 现在整组居中 (800-480)/2 = 160，且左右留白相等。 */
+        s = cand_strip_layout(3, 0, SCREEN_W, SCREEN_H);
+        t_eq_int(s.cell[0].x, 160, "3 格时起点居中 x=160");
+        t_eq_int(s.cell[0].x, SCREEN_W - (s.cell[2].x + s.cell[2].w), "3 格左右留白相等");
+        t_eq_int(s.cell[1].x, s.cell[0].x + s.cell[0].w, "居中后相邻格仍无缝隙");
+
+        /* 2 张：(800-320)/2 = 240 */
+        s = cand_strip_layout(2, 0, SCREEN_W, SCREEN_H);
+        t_eq_int(s.cell[0].x, 240, "2 格时起点居中 x=240");
 
         /* 越界页码 clamp，不崩 */
         s = cand_strip_layout(9, 7, SCREEN_W, SCREEN_H);
@@ -217,7 +230,24 @@ int main(void)
         s = cand_strip_layout(9, 1, SCREEN_W, SCREEN_H);
         t_eq_int(cand_strip_hit(&s, 80, 430), 5, "第 2 页首格 → 总下标 5");
         t_eq_int(cand_strip_hit(&s, 639, 430), 8, "第 2 页末格 → 总下标 8");
-        t_eq_int(cand_strip_hit(&s, 700, 430), -1, "第 2 页第 5 格不存在，右侧空白判未命中");
+        /* 4 格居中后占 80..720，720..800 才是空白 */
+        t_eq_int(cand_strip_hit(&s, 750, 430), -1, "第 2 页第 5 格不存在，右侧空白判未命中");
+
+        /* 3 张：整组居中 x0=160。命中必须跟着布局走。
+         *
+         * 这条钉的是一个真实发生过的 bug：命中曾经用 `idx = x / cell_w`，
+         * 在从 x=0 起排的旧布局下碰巧正确；改成居中之后，点第 3 格
+         * (480..639) 算出来 480/160 = 3 >= per_page，直接判未命中。
+         * 屏上条子画着，用户点右边几格却毫无反应。上面那些 5 张 / 9 张的断言
+         * 全部照样通过（5 张 x0=0、9 张第 2 页 x0=80 恰好等于半格），
+         * 所以必须专设一组「非整除偏移」的坐标。 */
+        s = cand_strip_layout(3, 0, SCREEN_W, SCREEN_H);
+        t_eq_int(cand_strip_hit(&s, 160, 430), 0, "3 张居中：首格左边界 → 0");
+        t_eq_int(cand_strip_hit(&s, 200, 430), 0, "3 张居中：首格格心 → 0");
+        t_eq_int(cand_strip_hit(&s, 520, 430), 2, "3 张居中：末格格心 → 2（旧算法在此判未命中）");
+        t_eq_int(cand_strip_hit(&s, 639, 430), 2, "3 张居中：末格右边界内 → 2");
+        t_eq_int(cand_strip_hit(&s, 640, 430), -1, "3 张居中：末格右侧空白 → 未命中");
+        t_eq_int(cand_strip_hit(&s, 159, 430), -1, "3 张居中：首格左侧空白 → 未命中");
 
         s = cand_strip_layout(1, 0, SCREEN_W, SCREEN_H);
         t_eq_int(cand_strip_hit(&s, 80, 430), -1, "无条时任何点击都不选中");
