@@ -49,6 +49,13 @@ export class AssetController {
     })
   }
 
+  /** 重排索引：failed/ready → queued，交 IndexerService 重跑（真模式用） */
+  @Post(':assetId/reindex')
+  @UseGuards(SessionGuard)
+  reindex(@Req() req: CtxRequest, @Param('assetId') assetId: string) {
+    return this.assets.reindex(ctxOf(req).householdId, assetId)
+  }
+
   /** 设备换短时效 GET 凭证（≤15min） */
   @Get(':assetId/download-url')
   @UseGuards(DeviceGuard)

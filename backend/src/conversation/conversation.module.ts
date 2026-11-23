@@ -2,8 +2,10 @@ import { Module } from '@nestjs/common'
 import { ConversationController } from './conversation.controller'
 import { ConversationService } from './conversation.service'
 import { DeviceConversationController } from './device-conversation.controller'
+import { SearchModule } from '../search/search.module'
 
 @Module({
+  imports: [SearchModule],
   controllers: [ConversationController, DeviceConversationController],
   providers: [ConversationService],
   /* 语音入口（voice.module）复用同一个 ConversationService 实例 ——

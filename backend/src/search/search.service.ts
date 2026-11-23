@@ -1,0 +1,294 @@
+/**
+ * search.service.ts — 统一检索内核（两条入口共用的唯一实现）
+ *
+ * 职责边界：
+ *   - mock：读 asset_index.search_text（无行则用 demoTextFor 兜底），进程内词面匹配，不调 ai-service；
+ *   - real：调 ai-service 取 query 向量 → 拉本户 asset_index.embedding → JS 手算余弦 → 排序；
+ *   - 降级全部在 backend 这一层完成：上游故障 → recent_fallback；召回不足 → keyword_fallback；
+ *   - **白名单二次校验唯一落点** = toHits()：先按 household 重取 id/layers，再 presignGet。
+ *     ai-service 返回值、客户端字段、caption 注入文本都不得决定 asset_id 或 thumb_url。
+ *
+ * 契约不变：{status: matched|not_found, items, engine, degraded_from: null|hybrid}。
+ * 构造阶段调 resolveSearchConfig() 做启动自检（配置矛盾 → DI 失败 → 进程起不来）。
+ */
+import { Injectable, Logger } from '@nestjs/common'
+import { Db } from '../common/db'
+import { StorageService } from '../common/storage'
+import { EmbeddingClient } from './embedding-client'
+import { rank, tokenize, type LexicalRow, type RankedHit } from './lexical'
+import {
+  DEGRADED_FROM,
+  DEFAULT_TOP_K,
+  ENGINE,
+  resolveSearchConfig,
+  type DegradedFrom,
+  type Engine,
+  type SearchConfig,
+  type SearchHit,
+  type SearchResult
+} from './search.types'
+import { demoTextFor } from './vocab'
+
+const GET_TTL_S = Number(process.env.GET_TTL_S || 900)
+/** 一轮索引扫描/召回的硬上限，避免恶意 top_k 之外的行全进内存 */
+const MAX_CANDIDATES = 200
+/** 向量值写库时统一版本号（P1 灰度换模型时再动） */
+const INDEX_VERSION = 'v1'
+
+interface Candidate extends RankedHit {}
+
+@Injectable()
+export class SearchService {
+  private readonly logger = new Logger('search')
+  private readonly config: SearchConfig
+
+  constructor(
+    private readonly db: Db,
+    private readonly embedder: EmbeddingClient,
+    private readonly storage: StorageService
+  ) {
+    // 启动自检：INDEX_MODE / SEARCH_ENGINE 矛盾在这里直接抛，绝不带病运行
+    this.config = resolveSearchConfig()
+    if (this.config.index_mode === 'real') {
+      this.logger.log(`search_ready mode=real engine=${this.config.search_engine} embed_dim=${this.config.embed_dim}`)
+    } else {
+      this.logger.log(`search_ready mode=mock engine=${ENGINE.MOCK_LEXICAL}`)
+    }
+  }
+
+  /** 入口 1..10，内核 clamp 9；parsed.top_k 回的就是这个值 */
+  effectiveTopKFor(topK: number): number {
+    const n = Number(topK)
+    const k = Number.isFinite(n) && n > 0 ? Math.floor(n) : DEFAULT_TOP_K
+    return Math.min(k, this.config.effective_top_k)
+  }
+
+  /** householdId 只能由 guard 注入；text 消费；topK 在内核 clamp */
+  async search(householdId: string, text: string, topK: number, requestId = ''): Promise<SearchResult> {
+    const k = this.effectiveTopKFor(topK)
+    if (this.config.index_mode === 'mock') {
+      return this.lexicalSearch(householdId, text, k)
+    }
+    return this.hybridSearch(householdId, text, k, requestId)
+  }
+
+  /* ---------------- mock：进程内词面匹配 ---------------- */
+
+  private async lexicalSearch(householdId: string, text: string, k: number): Promise<SearchResult> {
+    const tokens = tokenize(text)
+    const rows = await this.db.query<any>(
+      `SELECT a.id, a.created_at, a.content_sha256, ai.search_text
+         FROM assets a
+         LEFT JOIN asset_index ai
+           ON ai.asset_id = a.id AND ai.household_id = a.household_id
+        WHERE a.household_id = $1 AND a.deleted_at IS NULL
+          AND a.upload_status = 'verified' AND a.index_status = 'ready'
+        ORDER BY a.created_at DESC, a.id DESC
+        LIMIT $2`,
+      [householdId, MAX_CANDIDATES]
+    )
+    const lexicalRows: LexicalRow[] = rows.map((r) => ({
+      id: String(r.id),
+      created_at: r.created_at,
+      // 种子文本优先；未注入资产按 content_sha256 确定性兜底（不落库）
+      search_text: r.search_text || demoTextFor(r.content_sha256)
+    }))
+    const candidates = rank(tokens, lexicalRows, k)
+    const items = await this.toHits(householdId, candidates)
+    return {
+      status: items.length ? 'matched' : 'not_found',
+      items,
+      engine: ENGINE.MOCK_LEXICAL,
+      degraded_from: DEGRADED_FROM.NONE
+    }
+  }
+
+  /* ---------------- real：query 向量 → 余弦 → 降级 ---------------- */
+
+  private async hybridSearch(
+    householdId: string,
+    text: string,
+    k: number,
+    requestId: string
+  ): Promise<SearchResult> {
+    let queryVector: number[]
+    try {
+      const embedded = await this.embedder.embedQuery(text, householdId, requestId)
+      queryVector = embedded.vector
+    } catch {
+      // 超时 / 5xx / 熔断 / 429：有候选就出图 + 角标，没候选就 not_found，契约不变
+      this.logDegraded(ENGINE.RECENT_FALLBACK, householdId, requestId)
+      const candidates = await this.recentFallback(householdId, k)
+      const items = await this.toHits(householdId, candidates)
+      return {
+        status: items.length ? 'matched' : 'not_found',
+        items,
+        engine: ENGINE.RECENT_FALLBACK,
+        degraded_from: DEGRADED_FROM.HYBRID
+      }
+    }
+
+    const rows = await this.db.query<any>(
+      `SELECT a.id, a.created_at, a.content_sha256, ai.search_text, ai.embedding
+         FROM assets a
+         JOIN asset_index ai
+           ON ai.asset_id = a.id AND ai.household_id = a.household_id
+        WHERE a.household_id = $1 AND a.deleted_at IS NULL
+          AND a.upload_status = 'verified' AND a.index_status = 'ready'
+        ORDER BY a.created_at DESC, a.id DESC
+        LIMIT $2`,
+      [householdId, MAX_CANDIDATES]
+    )
+
+    const vectorHits: Candidate[] = rows
+      .map((r) => ({
+        id: String(r.id),
+        created: timeOf(r.created_at),
+        raw: cosine(queryVector, toVector(r.embedding))
+      }))
+      .filter((r) => r.raw > 0)
+      .map((r) => ({
+        id: r.id,
+        created: r.created,
+        score: round4(r.raw),
+        low_confidence: round4(r.raw) < 0.5
+      }))
+      .sort(compareCandidates)
+      .slice(0, k)
+
+    if (vectorHits.length >= k) {
+      const items = await this.toHits(householdId, vectorHits)
+      return {
+        status: items.length ? 'matched' : 'not_found',
+        items,
+        engine: ENGINE.HYBRID,
+        degraded_from: DEGRADED_FROM.NONE
+      }
+    }
+
+    // 按设计 §4.1：召回不足 topK → 在同批行上重跑词面匹配
+    const tokens = tokenize(text)
+    const lexicalRows: LexicalRow[] = rows.map((r) => ({
+      id: String(r.id),
+      created_at: r.created_at,
+      search_text: r.search_text || demoTextFor(r.content_sha256)
+    }))
+    const keywordHits = rank(tokens, lexicalRows, k)
+
+    // 词面更强或相等 → 标记 keyword_fallback；向量本来就更好则不必假降级。
+    // 两边都空 = 真无匹配：按 PRD §4.3 记 not_found + degraded_from=null。
+    if (keywordHits.length === 0 && vectorHits.length === 0) {
+      return { status: 'not_found', items: [], engine: ENGINE.HYBRID, degraded_from: DEGRADED_FROM.NONE }
+    }
+    const useKeyword = keywordHits.length >= vectorHits.length
+    if (useKeyword) this.logDegraded(ENGINE.KEYWORD_FALLBACK, householdId, requestId)
+    const chosen = useKeyword ? keywordHits : vectorHits
+    const items = await this.toHits(householdId, chosen)
+    return {
+      status: items.length ? 'matched' : 'not_found',
+      items,
+      engine: useKeyword ? ENGINE.KEYWORD_FALLBACK : ENGINE.HYBRID,
+      degraded_from: useKeyword ? DEGRADED_FROM.HYBRID : DEGRADED_FROM.NONE
+    }
+  }
+
+  /** 上游故障兜底：本户最近 ready 资产，score 固定 0.3、low_confidence 恒 true */
+  private async recentFallback(householdId: string, k: number): Promise<Candidate[]> {
+    const rows = await this.db.query<any>(
+      `SELECT id FROM assets
+        WHERE household_id = $1 AND deleted_at IS NULL
+          AND upload_status = 'verified' AND index_status = 'ready'
+        ORDER BY created_at DESC, id DESC
+        LIMIT $2`,
+      [householdId, k]
+    )
+    return rows.map((r) => ({ id: String(r.id), score: 0.3, low_confidence: true }))
+  }
+
+  /**
+   * 白名单二次校验：**全文件唯一**从 layers 取 L2.key 的地方。
+   * 用动态 IN 占位符而非 ANY($2::uuid[])，pg 与 pglite 都吃这一套，无驱动差异。
+   */
+  private async toHits(householdId: string, candidates: readonly Candidate[]): Promise<SearchHit[]> {
+    if (candidates.length === 0) return []
+    const ids = Array.from(new Set(candidates.map((c) => String(c.id))))
+    const placeholders = ids.map((_, i) => `$${i + 2}`).join(',')
+    const rows = await this.db.query<any>(
+      `SELECT id, layers FROM assets
+        WHERE household_id = $1 AND id IN (${placeholders})
+          AND deleted_at IS NULL AND upload_status = 'verified' AND index_status = 'ready'`,
+      [householdId, ...ids]
+    )
+    const allowed = new Map<string, any>(rows.map((r) => [String(r.id), r]))
+    const items: SearchHit[] = []
+    for (const candidate of candidates) {
+      const row = allowed.get(String(candidate.id))
+      if (!row) continue // 跨户 id / 已删 id / 状态不对：在这里被拦掉
+      const key = row.layers?.L2?.key
+      items.push({
+        asset_id: String(row.id),
+        score: candidate.score,
+        low_confidence: candidate.low_confidence,
+        thumb_url: key ? this.storage.presignGet(key, GET_TTL_S) : ''
+      })
+    }
+    return items
+  }
+
+  private logDegraded(engine: Engine, householdId: string, requestId: string): void {
+    this.logger.warn(
+      `search_degraded engine=${engine} degraded_from=hybrid household=${householdId} trace=${requestId || '-'}`
+    )
+  }
+}
+
+/* ---------------- 纯函数 ---------------- */
+
+function timeOf(v: string | Date): number {
+  const t = new Date(v).getTime()
+  return Number.isFinite(t) ? t : 0
+}
+
+/** score DESC → created_at DESC → id DESC（与 lexical.rank 同序） */
+function compareCandidates(
+  a: { id: string; score: number; created: number },
+  b: { id: string; score: number; created: number }
+): number {
+  if (a.score !== b.score) return b.score - a.score
+  if (a.created !== b.created) return b.created - a.created
+  return a.id === b.id ? 0 : a.id < b.id ? 1 : -1
+}
+
+/** pg / pglite 对 float8[] 的返回形态可能是 number[] 或 '{...}' 字符串，两种都吃 */
+function toVector(raw: unknown): number[] {
+  if (Array.isArray(raw)) {
+    return raw.map((v) => Number(v)).filter((v) => Number.isFinite(v))
+  }
+  if (typeof raw === 'string') {
+    const inner = raw.trim().replace(/^\{/, '').replace(/\}$/, '')
+    if (!inner) return []
+    return inner
+      .split(',')
+      .map((v) => Number(v.trim()))
+      .filter((v) => Number.isFinite(v))
+  }
+  return []
+}
+
+function cosine(a: readonly number[], b: readonly number[]): number {
+  if (a.length === 0 || b.length === 0 || a.length !== b.length) return 0
+  let dot = 0
+  let na = 0
+  let nb = 0
+  for (let i = 0; i < a.length; i++) {
+    dot += a[i] * b[i]
+    na += a[i] * a[i]
+    nb += b[i] * b[i]
+  }
+  if (na <= 0 || nb <= 0) return 0
+  return dot / (Math.sqrt(na) * Math.sqrt(nb))
+}
+
+function round4(v: number): number {
+  return Math.round(v * 10000) / 10000
+}

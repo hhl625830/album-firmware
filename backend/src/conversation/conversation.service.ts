@@ -1,33 +1,22 @@
 /**
- * conversation.service.ts — 检索入口（M1 桩实现）
+ * conversation.service.ts — 检索入口（两入口共用同一实现）
  *
- * 真检索要 ai-service（caption/ocr/embedding/rerank），那部分不在本次切片里。
- * 这里保证**契约形状完全正确**：同一 text 每次返回同一批 asset（按 created_at 稳定排序，
- * 不含随机扰动），小程序与设备端可以照契约联调，之后只换实现不换接口。
+ * run() 只做三件事：委托 SearchService 检索、落 turns、组装 6 字段契约。
+ * **检索实现不在这里**：mock 词面 / hybrid 余弦 / 两种降级全在 SearchService，
+ * 因此小程序文字、设备文字、设备语音三条路必然同句同户同结果（A11）。
  */
 import { Injectable } from '@nestjs/common'
 import { randomUUID } from 'node:crypto'
 import { Db } from '../common/db'
 import { badRequest } from '../common/http'
-import { StorageService } from '../common/storage'
+import { SearchService } from '../search/search.service'
+import type { SearchOrigin } from '../search/search.types'
 
-const GET_TTL_S = Number(process.env.GET_TTL_S || 900)
-const ENGINE = process.env.SEARCH_ENGINE || 'stub-recent'
-
-/**
- * 「谁问的」。两种入口共用同一条检索实现：
- *   - 小程序：{ userId }（有登录会话，没有设备）；
- *   - 相框：  { deviceId }（有设备令牌，没有登录用户）。
- * 两者互斥但都必须落进 turns，否则同一句「找海边照片」在两端会得到不同的可追溯性。
- */
-export interface SearchOrigin {
-  userId?: string | null
-  deviceId?: string | null
-}
+export type { SearchOrigin }
 
 @Injectable()
 export class ConversationService {
-  constructor(private readonly db: Db, private readonly storage: StorageService) {}
+  constructor(private readonly db: Db, private readonly search: SearchService) {}
 
   /** 会话入口（小程序） */
   async query(householdId: string, userId: string, text: string, topK: number, modality = 'text') {
@@ -54,24 +43,10 @@ export class ConversationService {
   ) {
     const started = Date.now()
 
-    const rows = await this.db.query<any>(
-      `SELECT id, layers FROM assets
-        WHERE household_id = $1 AND deleted_at IS NULL
-          AND upload_status = 'verified' AND index_status = 'ready'
-        ORDER BY created_at DESC, id DESC
-        LIMIT $2`,
-      [householdId, topK]
-    )
-
-    const items = rows.map((r, i) => ({
-      asset_id: r.id,
-      // 分数只用于排序展示，桩实现给等距递减；真引擎接进来后由 rerank 给真实分
-      score: Math.max(0.3, 0.9 - i * 0.1),
-      low_confidence: false,
-      thumb_url: r.layers?.L2?.key ? this.storage.presignGet(r.layers.L2.key, GET_TTL_S) : ''
-    }))
-
-    const status = items.length ? 'matched' : 'not_found'
+    // 唯一检索内核：mock/hybrid + 两种降级 + 白名单二次校验都在 SearchService 里。
+    // 契约字段 sr.engine / sr.status / sr.items / sr.degraded_from 原样透传，不新增枚举。
+    const sr = await this.search.search(householdId, text, topK)
+    const { status, items } = sr
     const latency = Date.now() - started
     const turnId = randomUUID()
 
@@ -93,11 +68,11 @@ export class ConversationService {
 
     return {
       turn_id: turnId,
-      engine: ENGINE,
-      parsed: { top_k: topK },
+      engine: sr.engine,
+      parsed: { top_k: this.search.effectiveTopKFor(topK) },
       result: { status, items },
       latency_ms: latency,
-      degraded_from: null
+      degraded_from: sr.degraded_from
     }
   }
 

@@ -180,6 +180,29 @@ export class AssetService {
     return { asset_id: assetId, deleted: true, purged: removed }
   }
 
+  /**
+   * 重排索引：failed/ready 资产重置为 queued 并清掉旧向量，交给 IndexerService 重跑。
+   * household_id 只从 guard 注入的参数进来；只动本户、未删除、已 verified 的资产。
+   * 清 embedding 是必要的：检索只认 ready + 有向量，留旧向量会在 processing 窗口里
+   * 命中上一版模型的排序结果（架构 §5.2「换模型不原地覆盖」的轻量版）。
+   */
+  async reindex(householdId: string, assetId: string) {
+    const row = await this.db.one<any>(
+      `UPDATE assets SET index_status = 'queued'
+        WHERE id = $1 AND household_id = $2 AND deleted_at IS NULL
+          AND upload_status = 'verified' AND index_status IN ('failed', 'ready')
+        RETURNING id, index_status`,
+      [assetId, householdId]
+    )
+    if (!row) throw notFound('ASSET_NOT_FOUND', '资产不存在或当前状态不可重排')
+    await this.db.query(
+      `UPDATE asset_index SET embedding = NULL, updated_at = now()
+        WHERE asset_id = $1 AND household_id = $2`,
+      [assetId, householdId]
+    )
+    return { asset_id: assetId, index_status: 'queued' }
+  }
+
   private thumbOf(layers: any): string {
     const key = layers?.L2?.key
     return key ? this.storage.presignGet(key, GET_TTL_S) : ''

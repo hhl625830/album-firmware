@@ -22,6 +22,7 @@ import { randomUUID } from 'node:crypto'
 import { Db } from '../common/db'
 import { ApiError, badRequest } from '../common/http'
 import { ConversationService } from '../conversation/conversation.service'
+import { resolveSearchConfig } from '../search/search.types'
 import { AsrClient } from './asr-client'
 import {
   VOICE_MAX_BODY_BYTES,
@@ -247,9 +248,14 @@ export class VoiceService {
   }
 }
 
-/** 引擎名与 ConversationService 的 ENGINE 同源（那边由 env 决定，这里只做兜底显示） */
+/**
+ * 引擎名兜底：读唯一真相 resolveSearchConfig()，不再硬编码基线遗留的 'stub-recent'。
+ * 旧别名 stub-recent 由 search.types.ts 统一归一为 mock-lexical 并打 WARN，
+ * 因此 voice 响应里的 engine 也只可能是四值枚举（架构 §七.1 硬不变量）。
+ * 配置矛盾在 SearchService 构造阶段（进程启动）已校验过，这里不会抛。
+ */
 function engineName(): string {
-  return process.env.SEARCH_ENGINE || 'stub-recent'
+  return resolveSearchConfig().search_engine
 }
 
 /**
