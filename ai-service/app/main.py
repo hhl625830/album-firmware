@@ -21,8 +21,9 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from .asr.router import router as asr_router
-from .config import settings
+from .config import search_settings, settings
 from .errors import ApiError
+from .search.router import router as search_router
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s")
 logger = logging.getLogger("ai-service")
@@ -44,12 +45,21 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     )
     if settings.provider == "mock":
         logger.warning("asr_mock_mode 生产环境必须设置 ASR_PROVIDER=openai_compat")
+    logger.info(
+        "search_ready provider=%s embed_dim=%d model=%s",
+        search_settings.provider,
+        search_settings.embed_dim,
+        search_settings.model if search_settings.provider == "openai_compat" else "hash-mock",
+    )
+    if search_settings.provider == "mock":
+        logger.warning("search_mock_mode 生产环境必须设置 SEARCH_PROVIDER=openai_compat")
     yield
 
 
 app = FastAPI(title="album ai-service", version="0.2.0", lifespan=lifespan)
 
 app.include_router(asr_router)
+app.include_router(search_router)
 
 
 @app.exception_handler(ApiError)
@@ -72,4 +82,6 @@ async def healthz() -> dict[str, object]:
         "providers": settings.providers,
         "model": settings.model if settings.provider == "openai_compat" else "mock",
         "timeout_ms": settings.timeout_ms,
+        "search_provider": search_settings.provider,
+        "embed_dim": search_settings.embed_dim,
     }

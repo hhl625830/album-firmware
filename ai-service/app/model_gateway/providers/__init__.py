@@ -51,3 +51,33 @@ class AsrProvider(Protocol):
         mock_text: Optional[str] = None,
     ) -> ProviderResult:
         ...  # pragma: no cover - Protocol
+
+
+# ==================== 向量化（语义检索）====================
+# 与 ASR 平行的一套协议/结果类型，**不动上面任何 ASR 定义**。
+# 复用 ProviderError 的 kind 语义（timeout/server/client/network），
+# 因此单独取一个别名 EmbedError，让 embedding 侧的报错一眼可辨来源。
+
+
+@dataclass(frozen=True)
+class EmbeddingResult:
+    """一次成功向量化的结果（字段与 `SearchQueryResponse` 同形）。"""
+
+    vector: list[float]
+    provider: str
+    ms: int
+
+
+class EmbedError(ProviderError):
+    """向量供应商调用失败。kind 语义完全复用 ``ProviderError``。"""
+
+    pass
+
+
+class EmbeddingProvider(Protocol):
+    """向量化供应商接口：mock（默认，确定性哈希）与 openai_compat（生产）。"""
+
+    name: str
+
+    async def embed(self, text: str, timeout_s: float) -> EmbeddingResult:
+        ...  # pragma: no cover - Protocol

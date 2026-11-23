@@ -101,3 +101,77 @@ def load_settings() -> Settings:
 
 # 进程级单例：main.py 装配时用它。
 settings = load_settings()
+
+
+# ==================== 语义检索 向量化配置（本次新增）====================
+# ASR 的 Settings 一个字段都不动；这里另起一个 frozen dataclass + 单例，
+# 与 embedding_client.py / search/ 包共用。默认值仍唯一来源于 model_gateway/config.py。
+
+DEFAULT_EMBED_DIM = 512
+DEFAULT_EMBED_MODEL = "text-embedding-v3"
+
+
+@dataclass(frozen=True)
+class SearchSettings:
+    """向量化配置快照。provider 名非法 / openai_compat 缺凭据 → load 时抛，启动即失败。"""
+
+    provider: str = "mock"
+    fallback_provider: str = ""
+    embed_dim: int = DEFAULT_EMBED_DIM
+    base_url: str = ""
+    api_key: str = ""
+    model: str = DEFAULT_EMBED_MODEL
+
+    timeout_ms: int = gw.DEFAULT_TIMEOUT_MS
+    retry_delay_ms: int = gw.DEFAULT_RETRY_DELAY_MS
+    max_attempts: int = gw.DEFAULT_MAX_ATTEMPTS
+
+    circuit_fail_threshold: int = gw.DEFAULT_CIRCUIT_FAIL_THRESHOLD
+    circuit_window_ms: int = gw.DEFAULT_CIRCUIT_WINDOW_MS
+    circuit_open_ms: int = gw.DEFAULT_CIRCUIT_OPEN_MS
+
+    metering_window_ms: int = gw.DEFAULT_METERING_WINDOW_MS
+    metering_window_calls: int = gw.DEFAULT_METERING_WINDOW_CALLS
+
+    @property
+    def providers(self) -> list[str]:
+        names = [self.provider or "mock"]
+        if self.fallback_provider and self.fallback_provider != self.provider:
+            names.append(self.fallback_provider)
+        return names
+
+
+def load_search_settings() -> SearchSettings:
+    """每次调用重新读 env（便于测试改完 env 后重建）。名字拼错不静默跳过。"""
+    provider = (os.environ.get("SEARCH_PROVIDER") or "mock").strip().lower()
+    fallback = (os.environ.get("SEARCH_FALLBACK_PROVIDER") or "").strip().lower()
+    for name in (provider, fallback):
+        if name and name not in gw.PROVIDER_NAMES:
+            raise RuntimeError(f"未知的 SEARCH_PROVIDER：{name}（可选：{', '.join(gw.PROVIDER_NAMES)}）")
+
+    base_url = (os.environ.get("SEARCH_BASE_URL") or "").strip()
+    api_key = (os.environ.get("SEARCH_API_KEY") or "").strip()
+    needs_http = "openai_compat" in (provider, fallback)
+    if needs_http and (not base_url or not api_key):
+        raise RuntimeError("SEARCH_PROVIDER=openai_compat 需要 SEARCH_BASE_URL 与 SEARCH_API_KEY")
+
+    return SearchSettings(
+        provider=provider,
+        fallback_provider=fallback,
+        embed_dim=_int("EMBED_DIM", DEFAULT_EMBED_DIM),
+        base_url=base_url,
+        api_key=api_key,
+        model=(os.environ.get("SEARCH_MODEL") or DEFAULT_EMBED_MODEL).strip() or DEFAULT_EMBED_MODEL,
+        timeout_ms=_int("SEARCH_TIMEOUT_MS", gw.DEFAULT_TIMEOUT_MS),
+        retry_delay_ms=_int("SEARCH_RETRY_DELAY_MS", gw.DEFAULT_RETRY_DELAY_MS),
+        max_attempts=_int("SEARCH_MAX_ATTEMPTS", gw.DEFAULT_MAX_ATTEMPTS),
+        circuit_fail_threshold=_int("SEARCH_CIRCUIT_FAIL_THRESHOLD", gw.DEFAULT_CIRCUIT_FAIL_THRESHOLD),
+        circuit_window_ms=_int("SEARCH_CIRCUIT_WINDOW_MS", gw.DEFAULT_CIRCUIT_WINDOW_MS),
+        circuit_open_ms=_int("SEARCH_CIRCUIT_OPEN_MS", gw.DEFAULT_CIRCUIT_OPEN_MS),
+        metering_window_ms=_int("SEARCH_METERING_WINDOW_MS", gw.DEFAULT_METERING_WINDOW_MS),
+        metering_window_calls=_int("SEARCH_METERING_WINDOW_CALLS", gw.DEFAULT_METERING_WINDOW_CALLS),
+    )
+
+
+# 进程级单例：search/router.py 与 main.py 用它。
+search_settings = load_search_settings()
