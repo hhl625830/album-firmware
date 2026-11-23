@@ -16,6 +16,7 @@
 #include <string.h>
 
 #include "cand_layout.h"   /* 候选条几何：与 touch 命中共用同一份算式 */
+#include "app_log.h"
 #include "keypad.h"        /* 配对键盘几何：同上，画与判必须同一个函数 */
 #include "ui_geom.h"       /* 麦克风角标 / 顶部横条几何：同上，与 touch 命中同源 */
 #include "lvgl.h"
@@ -24,8 +25,9 @@ LV_FONT_DECLARE(ui_font_20);
 LV_FONT_DECLARE(ui_font_28);
 LV_FONT_DECLARE(ui_font_48);
 
-/* Wi-Fi 状态图标：白=联网 / 灰=断网。图片不依赖字库，避开中文 label 排版坑。 */
-LV_IMAGE_DECLARE(wifi_icon_on);
+/* Wi-Fi 状态图标（32×32 ARGB8888）。只用「离线」那一版：联网时整个角标是隐藏的，
+ * 屏幕上不需要一个「一切正常」的常驻提示。图标资源见 icons/wifi_icon.c，
+ * 且必须在 CMakeLists 的 SRCS 里登记 —— 只 declare 不 compile 是链接期找不到符号。 */
 LV_IMAGE_DECLARE(wifi_icon_off);
 
 #define SCR_W          800
@@ -37,6 +39,20 @@ LV_IMAGE_DECLARE(wifi_icon_off);
 #define COL_LINE       0x3A3A3C
 #define COL_TEXT       0xFFFFFF
 #define COL_TEXT_DIM   0x8E8E93
+/* 码格空位的边框。
+ *
+ * 用 COL_LINE(0x3A3A3C) 在真机照片上几乎看不见：只剩前几格像"格子"，
+ * 后几格跟背景糊成一片，用户根本读不出「还差 3 位」。
+ * 但它又不能跟"当前待输入格"的白色一样亮 —— 那两格就没有主次了。
+ * 0x5E5E62 是这条中间线：看得见框，又不抢当前格。 */
+#define COL_LINE_STRONG 0x5E5E62
+/* 说明性小字的颜色。COL_TEXT_DIM 在 20 号字上偏灰，照片里那行
+ * 「请输入 6 位配对码」几乎读不出来 —— 而它恰恰是失败时唯一的解释来源。 */
+#define COL_TEXT_SOFT  0xC7C7CC
+/* 确认按钮的暖橙：既区别于「取消」的中性灰，又不像红色那样读成"设备坏了"。
+ * 这是本工程唯一一处允许出现彩色的控件 —— 它标的是**不可撤销**。 */
+#define COL_WARN       0x8A4B00
+#define COL_BTN        0x2C2C2E
 
 #define TEXTBAR_H      64
 #define TEXTBAR_Y      (SCR_H - TEXTBAR_H)
@@ -84,13 +100,35 @@ static lv_obj_t *s_ota_text;
 static lv_obj_t *s_pair;
 static lv_obj_t *s_pair_title;
 static lv_obj_t *s_pair_cell[PAIR_CELLS];
+/** 每个码格里的数字（48 号字）。空位显式设成空串而不是「留着上一次的字」——
+ *  否则删一位之后屏上还留着被删掉的数字。 */
+static lv_obj_t *s_pair_cell_num[PAIR_CELLS];
+/** 码格下方的状态文案（「配对码不对，请重新输入」等）。**不能省**：
+ *  app_pair_text() 里那套文案是用户唯一能知道"为什么没配对成功"的地方，
+ *  早先 apply_pair 只渲染标题、把这行丢了，于是失败时屏幕上什么都不变。 */
+static lv_obj_t *s_pair_hint;
 static lv_obj_t *s_pair_key[KP_KEY_COUNT]; /* 按 keypad_layout 出来的 12 个键位 */
 
+/* 确认弹窗（解除绑定）。两个按钮的矩形来自 ui_geom.h —— 与 app_touch 的命中同源。
+ * 这是本工程唯一一处「可点区域不是候选格」的界面，所以按钮对象必须能被用户看见，
+ * 但**不能由 LVGL 接收点击**（手势归 touch_policy 判，见 build_confirm 里的注释）。 */
+static lv_obj_t *s_confirm;
+static lv_obj_t *s_confirm_title;
+static lv_obj_t *s_confirm_body;
+static lv_obj_t *s_confirm_btn[2]; /* [0]=取消 [1]=解除 */
+
 static lv_obj_t *s_badge_net;
-/* 角标里的「网」字 label：联网白 / 断网灰（见 apply 末尾）。
- * 这里原本是图标版 s_badge_net_img（联网白 / 断网灰的 Wi-Fi 图），改成文字角标后
- * 那个变量已无人使用；留着它就是一条 -Wunused-variable，所以整条删除。 */
-static lv_obj_t *s_badge_net_label;
+/**
+ * Wi-Fi 状态角标。
+ *
+ * 语义（用户口径）：**联网时不显示，断网才出现灰色 Wi-Fi 图标**。
+ * 联网也挂一个白图标等于在照片上钉一个永远不需要看的东西 —— 照片是主角，
+ * 状态图标只在「出问题了」的时候才值得占像素。
+ *
+ * 资源见 icons/wifi_icon.c（32×32 ARGB8888）。这里必须用真图标而不是汉字：
+ * 早先用 28 号「网」字顶上，用户在照片上看到的是一个白字方块，读起来像故障提示。
+ */
+static lv_obj_t *s_badge_net_img;
 /** 麦克风角标：**同时是触摸目标**，位置来自 ui_geom.h（与 app_touch 同一份几何）。
  *  文字用单字母 "M" 而不是"麦克风"：64px 见方的格子里放不下四个字，
  *  而"这句话到底什么意思"由旁边的横条（DISP_STR_MUTE）负责说清。 */
@@ -102,9 +140,11 @@ static lv_obj_t *s_strip_hint;
 static lv_obj_t *s_strip_hint_label;
 
 /* 角标尺寸。麦克风角标用 ui_geom.h 的 UI_MIC_BADGE_SIZE，另两个是本文件自己的
- * 排版量（它们不是触摸目标，所以不需要与 touch 共享）。 */
-#define BADGE_NET_W  52
-#define BADGE_NET_H  48
+ * 排版量（它们不是触摸目标，所以不需要与 touch 共享）。
+ * Wi-Fi 角标按图标 32×32 留 6px 内边距 → 44×44。 */
+#define BADGE_NET_W  44
+#define BADGE_NET_H  44
+#define BADGE_NET_ICON 32
 #define BADGE_DEG_W 140
 #define BADGE_DEG_H  32
 
@@ -113,6 +153,12 @@ static char s_cur_title[96];
 static char s_cur_text[128];
 /* 占位文案单独一份缓存：s_cur_text 是照片底部文字条的，两者不能互相覆盖 */
 static char s_cur_ph[24];
+/* 配对页状态行单独一份缓存：它和正文用的是两个不同 label。共用 s_cur_text 时，
+ * 「配对页 → 照片页 → 再回配对页」会因缓存命中而跳过写入，屏上留着上一页的字。 */
+static char s_cur_pair_hint[128];
+/* 配对页标题同理：它与 s_center_title 是两个对象，共用缓存会在标题文字相同时
+ * 只更新其中一个（另一页留着旧标题）。 */
+static char s_cur_pair_title[96];
 
 /**
  * 图像描述符。**必须是静态的**：lv_image_set_src 只存指针，LVGL 在之后任意一帧
@@ -215,9 +261,17 @@ static void build_photo(lv_obj_t *scr)
         s_strip_slot[i] = lv_obj_create(s_strip);
         lv_obj_set_style_bg_color(s_strip_slot[i], lv_color_hex(COL_CARD), 0);
         lv_obj_set_style_bg_opa(s_strip_slot[i], LV_OPA_COVER, 0);
-        lv_obj_set_style_border_color(s_strip_slot[i], lv_color_hex(COL_LINE), 0);
+        /* 1px **纯黑**描边 + 8px 圆角，是为了让相邻两张读成「两个格子」而不是一张拼图。
+         *
+         * 几何上相邻格的 x 差正好等于格宽（严丝合缝）—— 真在几何里留 2px 缝，
+         * 手指落在那 2px 上就是「点了没反应」。所以缝只能画：每格自带 1px 描边，
+         * 相邻两格自然叠出一道 2px 黑线，外轮廓也被压住。
+         * 颜色用 COL_BG 而不是 COL_LINE：COL_LINE 的灰在明亮照片上等于没有。
+         * clip_corner 必须开 —— 缩略图是子对象，不开它圆角只圆了底、图还是方的。 */
+        lv_obj_set_style_border_color(s_strip_slot[i], lv_color_hex(COL_BG), 0);
         lv_obj_set_style_border_width(s_strip_slot[i], 1, 0);
-        lv_obj_set_style_radius(s_strip_slot[i], 0, 0);
+        lv_obj_set_style_radius(s_strip_slot[i], 8, 0);
+        lv_obj_set_style_clip_corner(s_strip_slot[i], true, 0);
         lv_obj_set_style_pad_all(s_strip_slot[i], 0, 0);
         /* 不可点不可滚：手势归 touch_policy 判，别让 LVGL 把滑动吃成滚动 */
         lv_obj_set_scrollable(s_strip_slot[i], false);
@@ -229,8 +283,20 @@ static void build_photo(lv_obj_t *scr)
         show(s_strip_img[i], false);
         show(s_strip_slot[i], false);
     }
-    /* 页码：候选条上只有位置没有图时，页码是唯一能告诉用户「还有更多」的东西 */
-    s_strip_label = make_label(s_photo, &ui_font_20, lv_color_hex(COL_TEXT_DIM));
+    /* 页码：候选条上只有位置没有图时，页码是唯一能告诉用户「还有更多」的东西。
+     *
+     * 但它压在照片上，而照片什么颜色都有。原来用 20 号灰字直接画 —— 真机拍出来
+     * 在天空/雪地那种亮背景上**完全看不见这行字**，等于没写。
+     * 所以给它一个深色药丸底：由底色保证可读性，字色才敢固定用白。
+     * 宽度必须改成 SIZE_CONTENT，否则 make_label 的 width=SCR_W-96 会让药丸横贯整屏。 */
+    s_strip_label = make_label(s_photo, &ui_font_20, lv_color_hex(COL_TEXT));
+    lv_obj_set_width(s_strip_label, LV_SIZE_CONTENT);
+    lv_label_set_long_mode(s_strip_label, LV_LABEL_LONG_CLIP);
+    lv_obj_set_style_bg_color(s_strip_label, lv_color_hex(COL_BG), 0);
+    lv_obj_set_style_bg_opa(s_strip_label, LV_OPA_70, 0);
+    lv_obj_set_style_radius(s_strip_label, 10, 0);
+    lv_obj_set_style_pad_hor(s_strip_label, 12, 0);
+    lv_obj_set_style_pad_ver(s_strip_label, 3, 0);
     lv_obj_align(s_strip_label, LV_ALIGN_TOP_MID, 0, 12);
 
     show(s_photo, false);
@@ -271,11 +337,11 @@ static void build_pair(lv_obj_t *scr)
     plain(s_pair, lv_color_hex(COL_BG), LV_OPA_COVER);
 
     s_pair_title = make_label(s_pair, &ui_font_28, lv_color_hex(COL_TEXT));
-    lv_obj_align(s_pair_title, LV_ALIGN_TOP_MID, 0, 20);
+    lv_obj_align(s_pair_title, LV_ALIGN_TOP_MID, 0, 2);
 
-    /* 6 个格子：已输入的位用实心填充表达，不依赖任何字符（缺字就会变成方块，
-     * 而这里恰好是「用户必须看懂还剩几位」的地方）。
-     * 位置来自 keypad_code_cell：和命中判定同一套算术。 */
+    /* 6 个格子：**格子里画用户真正按下的数字**，而不是「涂实心表示已输入」。
+     * 涂实心的版本里，输 1 和输 9 在屏上完全一样，用户输错一位无从核对 ——
+     * 这正是配对失败最常见的原因。位置来自 keypad_code_cell：与命中同一套算术。 */
     const keypad_t kp = keypad_layout(SCR_W, SCR_H);
     for (int i = 0; i < PAIR_CELLS; i++) {
         kp_key_t r;
@@ -288,9 +354,22 @@ static void build_pair(lv_obj_t *scr)
         lv_obj_set_style_border_width(s_pair_cell[i], 2, 0);
         lv_obj_set_style_bg_color(s_pair_cell[i], lv_color_hex(COL_BG), 0);
         lv_obj_set_style_bg_opa(s_pair_cell[i], LV_OPA_COVER, 0);
+        lv_obj_set_style_pad_all(s_pair_cell[i], 0, 0);
         lv_obj_set_scrollable(s_pair_cell[i], false);
         lv_obj_set_clickable(s_pair_cell[i], false);
+
+        /* 数字用独立 label（不能用 make_label：它强制 width=SCR_W-96 且 LONG_WRAP，
+         * 66 宽的格子里会被排成竖排，一个字都看不见） */
+        s_pair_cell_num[i] = lv_label_create(s_pair_cell[i]);
+        lv_obj_set_style_text_font(s_pair_cell_num[i], &ui_font_48, 0);
+        lv_obj_set_style_text_color(s_pair_cell_num[i], lv_color_hex(COL_BG), 0);
+        lv_label_set_text(s_pair_cell_num[i], "");
+        lv_obj_align(s_pair_cell_num[i], LV_ALIGN_CENTER, 0, 0);
     }
+
+    /* 码格下方的状态行：占 108..136，20 号字（行高 22）刚好放下 */
+    s_pair_hint = make_label(s_pair, &ui_font_20, lv_color_hex(COL_TEXT_SOFT));
+    lv_obj_align(s_pair_hint, LV_ALIGN_TOP_MID, 0, 110);
 
     /* 键盘容器整屏透明；12 个键按 keypad_layout 的**绝对坐标**摆。
      * 不用 flex：flex 由 LVGL 排版决定位置，命中由 keypad_hit 决定，两套坐标系必然分叉。 */
@@ -317,18 +396,110 @@ static void build_pair(lv_obj_t *scr)
             show(s_pair_key[i], false);   /* 空位：不画按钮，位置本来就没人能点 */
             continue;
         }
-        char txt[4];
-        if (k->key == KP_KEY_DEL) {
-            snprintf(txt, sizeof(txt), "<-");
+        char txt[12];
+        const bool is_del = (k->key == KP_KEY_DEL);
+        if (is_del) {
+            /* 「回退」而不是 "<-"，也不是「删除」：字库里没有「删」和「格」
+             * （--symbols 里就没带），写上去是个空白豆腐块。
+             * 「回退」两个字都在字库里，且对老人来说比一个细箭头明确得多 ——
+             * 照片上那个 "<-" 细得像没画完。 */
+            snprintf(txt, sizeof(txt), "回退");
         } else {
             snprintf(txt, sizeof(txt), "%u", (unsigned)k->key);
         }
-        lv_obj_t *t = make_label(s_pair_key[i], &ui_font_28, lv_color_hex(COL_TEXT));
+        lv_obj_t *t = make_label(s_pair_key[i], &ui_font_28,
+                                 lv_color_hex(is_del ? COL_TEXT_DIM : COL_TEXT));
         lv_label_set_text(t, txt);
         lv_obj_align(t, LV_ALIGN_CENTER, 0, 0);
+        /* 只在前两个键上回读一次：这一行用来把「键上没字」两种成因分开 ——
+         * 文本没设上（代码/内存）还是设上了但画不出来（字体/字形）。 */
+        if (i < 2) {
+            lv_area_t a;
+            lv_obj_get_coords(t, &a);
+            APP_LOGI("app_display", "pair_key_dbg",
+                     "i=%d key=%u want=%s got=%s font=%p label_xywh=%d,%d,%d,%d",
+                     i, (unsigned)k->key, txt, lv_label_get_text(t), (void *)&ui_font_28,
+                     (int)a.x1, (int)a.y1, (int)lv_area_get_width(&a), (int)lv_area_get_height(&a));
+        }
     }
 
     show(s_pair, false);
+}
+
+/**
+ * 确认弹窗（解除绑定）。
+ *
+ * 布局三段：遮罩 → 面板 → 标题 / 说明 / 两个按钮。位置全部来自 ui_geom.h：
+ * app_touch 用 ui_confirm_hit() 判命中，用的是同一组函数、同一对屏幕尺寸，
+ * 所以「看着按了取消、实际解绑了」在结构上不可能发生。
+ *
+ * 按钮**不设 clickable**：与候选格、键盘键同一条规矩 —— LVGL 一旦接管点击，
+ * 手势就不再经过 touch_policy，也就没人判「现在是不是在弹窗里」。
+ */
+static void build_confirm(lv_obj_t *scr)
+{
+    s_confirm = lv_obj_create(scr);
+    lv_obj_set_size(s_confirm, SCR_W, SCR_H);
+    /* 遮罩：照片还在下面，压暗而不是盖黑 —— 用户要能认出"我解绑的是哪台相框" */
+    plain(s_confirm, lv_color_hex(COL_BG), LV_OPA_80);
+    lv_obj_set_clickable(s_confirm, false);
+
+    const cand_rect_t p = ui_confirm_panel_rect(SCR_W, SCR_H);
+    lv_obj_t *panel = lv_obj_create(s_confirm);
+    lv_obj_set_pos(panel, p.x, p.y);
+    lv_obj_set_size(panel, p.w, p.h);
+    lv_obj_set_style_bg_color(panel, lv_color_hex(COL_CARD), 0);
+    lv_obj_set_style_bg_opa(panel, LV_OPA_COVER, 0);
+    lv_obj_set_style_radius(panel, 16, 0);
+    lv_obj_set_style_border_width(panel, 0, 0);
+    lv_obj_set_style_pad_all(panel, 0, 0);
+    lv_obj_set_scrollable(panel, false);
+    lv_obj_set_clickable(panel, false);
+
+    /* 标题与说明用独立 label 而不是 make_label：后者强制 width=SCR_W-96，
+     * 比面板(520)还宽，中文会排出面板外（角标那次踩过同样的坑）。 */
+    s_confirm_title = lv_label_create(panel);
+    lv_obj_set_style_text_font(s_confirm_title, &ui_font_28, 0);
+    lv_obj_set_style_text_color(s_confirm_title, lv_color_hex(COL_TEXT), 0);
+    lv_obj_set_style_text_align(s_confirm_title, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_long_mode(s_confirm_title, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(s_confirm_title, (int32_t)p.w - 48);
+    lv_obj_align(s_confirm_title, LV_ALIGN_TOP_MID, 0, 26);
+    lv_label_set_text(s_confirm_title, "解除绑定？");
+
+    s_confirm_body = lv_label_create(panel);
+    lv_obj_set_style_text_font(s_confirm_body, &ui_font_20, 0);
+    lv_obj_set_style_text_color(s_confirm_body, lv_color_hex(COL_TEXT_DIM), 0);
+    lv_obj_set_style_text_align(s_confirm_body, LV_TEXT_ALIGN_CENTER, 0);
+    lv_label_set_long_mode(s_confirm_body, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(s_confirm_body, (int32_t)p.w - 64);
+    lv_obj_align(s_confirm_body, LV_ALIGN_TOP_MID, 0, 80);
+    lv_label_set_text(s_confirm_body, "");
+
+    static const char *btn_text[2] = { "取消", "解除" };
+    for (int i = 0; i < 2; i++) {
+        const ui_confirm_hit_t which = (i == 0) ? UI_CONFIRM_HIT_CANCEL : UI_CONFIRM_HIT_OK;
+        const cand_rect_t b = ui_confirm_btn_rect(SCR_W, SCR_H, which);
+        s_confirm_btn[i] = lv_obj_create(panel);
+        lv_obj_set_pos(s_confirm_btn[i], b.x - p.x, b.y - p.y); /* 面板内相对坐标 */
+        lv_obj_set_size(s_confirm_btn[i], b.w, b.h);
+        lv_obj_set_style_bg_color(s_confirm_btn[i],
+                                  lv_color_hex((i == 0) ? COL_BTN : COL_WARN), 0);
+        lv_obj_set_style_bg_opa(s_confirm_btn[i], LV_OPA_COVER, 0);
+        lv_obj_set_style_radius(s_confirm_btn[i], 12, 0);
+        lv_obj_set_style_border_width(s_confirm_btn[i], 0, 0);
+        lv_obj_set_style_pad_all(s_confirm_btn[i], 0, 0);
+        lv_obj_set_scrollable(s_confirm_btn[i], false);
+        lv_obj_set_clickable(s_confirm_btn[i], false);
+
+        lv_obj_t *t = lv_label_create(s_confirm_btn[i]);
+        lv_obj_set_style_text_font(t, &ui_font_28, 0);
+        lv_obj_set_style_text_color(t, lv_color_hex(COL_TEXT), 0);
+        lv_label_set_text(t, btn_text[i]);
+        lv_obj_align(t, LV_ALIGN_CENTER, 0, 0);
+    }
+
+    show(s_confirm, false);
 }
 
 /**
@@ -390,16 +561,13 @@ static void build_badges(lv_obj_t *scr)
     lv_obj_set_style_radius(s_badge_net, 8, 0);
     lv_obj_set_style_pad_all(s_badge_net, 0, 0);
     lv_obj_set_scrollable(s_badge_net, false);
-    /* 角标要容下 28px「网」字，常驻显示：联网白、断网灰（见 apply 末尾）。
-     * 注意：不能用 make_label —— 它强制 width=SCR_W-96=704 且 LONG_WRAP，
-     * 塞进小角标后排版异常、整行字看不见（实测两次：只出空方块）。
-     * 角标 label 必须独立创建、宽度自适应内容。 */
-    s_badge_net_label = lv_label_create(s_badge_net);
-    lv_obj_set_style_text_font(s_badge_net_label, &ui_font_28, 0);
-    lv_obj_set_style_text_color(s_badge_net_label, lv_color_hex(COL_TEXT), 0);
-    lv_label_set_text(s_badge_net_label, "网");
-    lv_obj_align(s_badge_net_label, LV_ALIGN_CENTER, 0, 0);
-    show(s_badge_net, true);
+    /* 角标要容下 32×32 的 Wi-Fi 图标。用真图标而不是文字 label：
+     * 文字版必须靠 ui_font_28，而照片上任何方块字都会被读成「故障提示」。 */
+    s_badge_net_img = lv_image_create(s_badge_net);
+    lv_image_set_src(s_badge_net_img, &wifi_icon_off);
+    lv_obj_align(s_badge_net_img, LV_ALIGN_CENTER, 0, 0);
+    /* 默认不显示：联网是常态，屏幕上不该常驻一个状态灯（见 s_badge_net_img 的注释） */
+    show(s_badge_net, false);
 
     /* ---- 麦克风角标（触摸目标 64×64，几何由 place_badges 从 ui_geom 取）---- */
     s_badge_mute = lv_obj_create(scr);
@@ -463,10 +631,13 @@ void display_ui_create(void)
     build_photo(scr);
     build_ota(scr);
     build_pair(scr);
+    build_confirm(scr);
     build_badges(scr);
 
     s_cur_title[0] = '\0';
     s_cur_text[0] = '\0';
+    s_cur_pair_hint[0] = '\0';
+    s_cur_pair_title[0] = '\0';
 }
 
 /* ------------------------------------------------------------------ 应用 */
@@ -605,18 +776,53 @@ static void apply_ota(const disp_frame_t *f, const char *text)
     show(s_ota, true);
 }
 
-static void apply_pair(const disp_frame_t *f, const char *title)
+/**
+ * 确认弹窗的内容。标题/说明都来自 ui_model 的事件文案，这里只兜底一个字面量，
+ * 绝不自己改口径（文案的唯一来源是 app_ui_model，两处各写一句必然不一致）。
+ */
+static void apply_confirm(const disp_frame_t *f, const char *title, const char *text)
+{
+    (void)f;
+    const char *t = (title != NULL && title[0] != '\0') ? title : "解除绑定？";
+    set_text_if_changed(s_confirm_title, t, s_cur_title, sizeof(s_cur_title));
+    set_text_if_changed(s_confirm_body, (text != NULL) ? text : "", s_cur_text,
+                        sizeof(s_cur_text));
+    show(s_confirm, true);
+}
+
+static void apply_pair(const disp_frame_t *f, const char *title, const char *text)
 {
     const char *t = (title != NULL && title[0] != '\0') ? title : "输入配对码";
-    set_text_if_changed(s_pair_title, t, s_cur_title, sizeof(s_cur_title));
+    set_text_if_changed(s_pair_title, t, s_cur_pair_title, sizeof(s_cur_pair_title));
+
+    /* 状态文案：唯一告诉用户「为什么没成功」的地方（配对码不对 / 已被用过 /
+     * 网络不通 / 冷却中）。早先这里被整段丢掉，失败时屏上毫无变化 —— 用户只能
+     * 反复重按，最后认为设备坏了。 */
+    set_text_if_changed(s_pair_hint, (text != NULL) ? text : "请输入 6 位配对码",
+                        s_cur_pair_hint, sizeof(s_cur_pair_hint));
 
     for (int i = 0; i < PAIR_CELLS; i++) {
-        const bool filled = (i < (int)f->entry_len);
+        const char c = f->entry[i];
+        const bool filled = (c >= '0' && c <= '9');
+        /* 下一位待输入格：边框提亮，让「现在该按第几位」一眼可见。
+         * 不计入 frame（它由 entry_len 决定，已在帧里），这里只是随位重算。 */
+        const bool next = (!filled && (i == (int)f->entry_len));
+
         lv_obj_set_style_bg_color(s_pair_cell[i],
                                   lv_color_hex(filled ? COL_TEXT : COL_BG), 0);
         lv_obj_set_style_border_color(s_pair_cell[i],
-                                      lv_color_hex(filled ? COL_TEXT : COL_LINE), 0);
+                                      lv_color_hex(filled ? COL_TEXT
+                                                          : (next ? COL_TEXT : COL_LINE_STRONG)), 0);
+        lv_obj_set_style_border_width(s_pair_cell[i], filled ? 0 : (next ? 3 : 2), 0);
+
+        /* 数字：填了才画出对应字符，没填就是空串。
+         * 深色字压在白色格子上 —— 照片相框的距离下，白底黑字比黑底白字更清楚。 */
+        char s[2] = { filled ? c : '\0', '\0' };
+        if (strcmp(lv_label_get_text(s_pair_cell_num[i]), s) != 0) {
+            lv_label_set_text(s_pair_cell_num[i], s);
+        }
     }
+
     /* 键盘置灰：在途 / 冷却 / 已绑定时按键本来就会被 pair_flow 拒绝。
      * 不置灰用户只会以为触屏坏了，而真实原因要等 15s / 60s 才结束。
      * 逐键设置而不是整层改 opa：容器的 opa 是否递归到子对象在 LVGL 版本间变过，
@@ -640,20 +846,25 @@ void display_ui_apply(const disp_frame_t *f, const char *title, const char *text
     show(s_photo, false);
     show(s_ota, false);
     show(s_pair, false);
+    show(s_confirm, false);
 
     switch (f->main) {
-    case DISP_MAIN_PHOTO: apply_photo(f, text, px); break;
-    case DISP_MAIN_OTA:   apply_ota(f, text);       break;
-    case DISP_MAIN_PAIR:  apply_pair(f, title);     break;
-    default:              apply_center(f, title, text); break;
+    case DISP_MAIN_PHOTO:   apply_photo(f, text, px);   break;
+    case DISP_MAIN_OTA:     apply_ota(f, text);         break;
+    case DISP_MAIN_PAIR:    apply_pair(f, title, text);      break;
+    case DISP_MAIN_CONFIRM: apply_confirm(f, title, text); break;
+    default:                apply_center(f, title, text); break;
     }
 
-    /* Wi-Fi 状态：常驻小图标。联网白（COL_TEXT），断网灰（COL_TEXT_DIM）。
-     * net 角标语义反转过：DISP_BADGE_NET 置位 = 断网，所以置位时反而是灰的。 */
-    const bool net_up = (f->badges & DISP_BADGE_NET) == 0;
-    lv_obj_set_style_text_color(s_badge_net_label,
-                                lv_color_hex(net_up ? COL_TEXT : COL_TEXT_DIM), 0);
-    show(s_badge_net_label, true);
+    /* Wi-Fi 状态：**只有断网才画**。联网时整块收起 —— 照片是主角，
+     * 一个「我一切正常」的图标不值得长期占屏（用户原话：连上以后应该自动隐藏）。
+     * 断网用灰色图标（wifi_icon_off），不用红色：这里的语义是"暂时没有网"，
+     * 不是"设备坏了"。 */
+    const bool net_down = (f->badges & DISP_BADGE_NET) != 0;
+    if (net_down) {
+        lv_image_set_src(s_badge_net_img, &wifi_icon_off);
+    }
+    show(s_badge_net, net_down);
 
     show(s_badge_mute, (f->badges & DISP_BADGE_MUTE) != 0);
     show(s_badge_degraded, (f->badges & DISP_BADGE_DEGRADED) != 0);
@@ -664,6 +875,7 @@ void display_ui_apply(const disp_frame_t *f, const char *title, const char *text
     switch (f->strip_hint) {
     case DISP_STRIP_MUTE:      hint = DISP_STR_MUTE;      break;
     case DISP_STRIP_MIC_FAULT: hint = DISP_STR_MIC_FAULT; break;
+    case DISP_STRIP_UNBIND:    hint = DISP_STR_UNBIND;    break;
     case DISP_STRIP_NONE:
     default:                   hint = NULL;               break;
     }

@@ -32,7 +32,9 @@
 #include "app_net.h"
 #include "app_touch.h"
 #include "app_voice.h"
+#include "app_pair_text.h" /* APP_PAIR_ST_* / APP_PAIR_RS_*：与屏幕文案同一套枚举 */
 #include "cand_layout.h"   /* CAND_PANEL_W/H：与 display 画条、touch 命中共用同一对值 */
+#include "app_cand.h"      /* app_cand_selecting()：cands 命令回执里报两态 */
 
 static const char *TAG = "app_console";
 
@@ -365,6 +367,49 @@ static int cmd_voice(int argc, char **argv)
     return 1;
 }
 
+/**
+ * cands [n] — 注入 n 张假候选（默认 3）。
+ *
+ * 存在的理由：候选条只在「后端返回 ≥2 张」时出现，而条子的布局、点选退场、
+ * 轻触召回、闲置 20s 回收这四件事，全都没法在没有后端、或家里照片不够时验证。
+ *
+ * 走的是 app_search_publish_result —— 与真实检索结果**完全同一条**解析与订阅路径
+ * （JSON 编码 → EV_SEARCH_RESULT → app_cand 解析入库 → 自动进入选择态），
+ * 不是绕过链路的「假渲染」。唯一假的是 asset_id，所以格子会停在空卡片上：
+ * 缩略图下不来（下载会 404），但条子几何、命中、两态全都能验。
+ */
+static int cmd_cands(int argc, char **argv)
+{
+    unsigned n = 3;
+    if (argc >= 2) {
+        const int v = atoi(argv[1]);
+        if (v < 0 || v > APP_SEARCH_MAX) {
+            printf("张数 0..%d（0=清空候选）\n", APP_SEARCH_MAX);
+            return 1;
+        }
+        n = (unsigned)v;
+    }
+
+    app_search_result_t r;
+    memset(&r, 0, sizeof(r));
+    r.count = (uint8_t)n;
+    for (uint8_t i = 0; i < r.count; i++) {
+        snprintf(r.asset_id[i], sizeof(r.asset_id[i]),
+                 "00000000-dead-4000-8000-%012u", (unsigned)i);
+    }
+
+    /* 先 START 再结果：与 cmd_search 同理，反过来「正在查找」会晚一步亮 */
+    (void)app_search_publish_start();
+    const app_err_t err = app_search_publish_result(&r);
+    if (err != APP_OK) {
+        printf("事件投递失败 err=%d（句柄池满，稍后重试）\n", (int)err);
+        return 1;
+    }
+    printf("注入 count=%u。接下来可验：tap <x> <y> 点选退场 / tap 照片区召回 / 闲置 20s 自动退场\n",
+           (unsigned)r.count);
+    return 0;
+}
+
 static int cmd_search(int argc, char **argv)
 {
     if (argc < 2) {
@@ -457,6 +502,97 @@ static int cmd_swipe(int argc, char **argv)
     return (err == APP_OK) ? 0 : 1;
 }
 
+/**
+ * 合成一次长按的**结果**（弹确认框）。
+ *
+ * 为什么不合成"按住 3 秒"：长按判据在 app_touch 的 indev 回调里，
+ * 依赖真实的按下时刻；台面上造一个假时间戳只能测到判据本身（那已经有 host 单测），
+ * 测不到"按下 → 提示 → 弹窗"这条链的时延。所以这条命令只把链路末端打开，
+ * 用来在没有手指按屏时验证弹窗渲染与按钮命中。
+ */
+static int cmd_hold(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    app_event_t ev = {0};
+    ev.id = EV_UI_UNBIND_ASK;
+    const app_err_t err = app_event_post(&ev);
+    printf("hold ask err=%d（应弹出「解除绑定？」）\n", (int)err);
+    return (err == APP_OK) ? 0 : 1;
+}
+
+static int cmd_bound(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    /* 合成「配对成功」。存在的理由：真实配对要先在小程序里拿一次会话码，没有手机
+     * 就复现不了「配对完成 → 回收蓝牙 → 重启」这条收尾路径，而它恰恰是唯一会
+     * 主动重启设备的分支（写错就是重启循环）。
+     * 注意：它只投事件、不写凭据 —— 设备重启后仍是未绑定态，属于自检工具。 */
+    app_event_t ev = {0};
+    ev.id = EV_PAIR_BOUND;
+    const app_err_t err = app_event_post(&ev);
+    printf("pair bound err=%d（应显示「配对成功」并在 %d ms 后重启）\n", (int)err, 2000);
+    return (err == APP_OK) ? 0 : 1;
+}
+
+/**
+ * pairui [数字串] — 预览配对页排版（**只投事件，不写凭据、不联网**）。
+ *
+ * 存在的理由：配对页只在未绑定的拆箱阶段出现。设备一旦配对成功，这辈子都不会
+ * 再画这一页 —— 于是「码格重叠」「输进去看不到数字」这类纯排版问题只能靠解绑
+ * 复现，而解绑又要求重新走一遍配对。有了它，改完布局就能立刻看效果。
+ *
+ * 参数是 0~6 位数字（不给就是空态）。事件走的是和真按键完全相同的 EV_PAIR_PROGRESS，
+ * 所以它验证的是真实渲染路径，不是另画一套假界面。
+ */
+static int cmd_pairui(int argc, char **argv)
+{
+    char    code[PAIR_CODE_LEN + 1];
+    uint8_t len = 0;
+
+    if (argc >= 2) {
+        for (const char *p = argv[1]; *p != '\0' && len < PAIR_CODE_LEN; p++) {
+            if (*p < '0' || *p > '9') {
+                printf("只接受 0~9，最多 %d 位\n", (int)PAIR_CODE_LEN);
+                return 1;
+            }
+            code[len++] = *p;
+        }
+    }
+    code[len] = '\0';
+
+    app_event_t ev = {0};
+    ev.id  = EV_PAIR_PROGRESS;
+    ev.len = (uint16_t)(3 + len);
+    /* TYPING / IDLE 只影响键盘是否置灰，与格子里画什么无关 */
+    ev.p.raw[0] = (len == 0) ? (uint8_t)APP_PAIR_ST_IDLE : (uint8_t)APP_PAIR_ST_TYPING;
+    ev.p.raw[1] = len;
+    ev.p.raw[2] = (uint8_t)APP_PAIR_RS_OK;
+    for (uint8_t i = 0; i < len; i++) {
+        ev.p.raw[3 + i] = (uint8_t)code[i];
+    }
+
+    const app_err_t err = app_event_post(&ev);
+    printf("pairui \"%s\" err=%d（应显示 %u 个数字格；返回照片页用 photo 命令）\n",
+           code, (int)err, (unsigned)len);
+    return (err == APP_OK) ? 0 : 1;
+}
+
+/** photo — 从配对页预览退回照片场景（只切屏，不触发轮询/语音） */
+static int cmd_photo(int argc, char **argv)
+{
+    (void)argc;
+    (void)argv;
+    app_event_t ev = {0};
+    ev.id  = EV_UI_DEBUG_SCENE;
+    ev.len = 1;
+    ev.p.raw[0] = (uint8_t)SCENE_PHOTO;
+    const app_err_t err = app_event_post(&ev);
+    printf("photo err=%d（应回到照片页）\n", (int)err);
+    return (err == APP_OK) ? 0 : 1;
+}
+
 static int cmd_unbind(int argc, char **argv)
 {
     (void)argc;
@@ -483,11 +619,16 @@ static const esp_console_cmd_t s_cmds[] = {
     { .command = "sn",     .help = "本机序列号",                     .func = cmd_sn },
     { .command = "pair",   .help = "直接提交 6 位配对码",            .func = cmd_pair },
     { .command = "search", .help = "设备侧检索（等价于说一句话）",    .func = cmd_search },
+    { .command = "cands",  .help = "注入 N 张假候选（验证候选条与两态）", .func = cmd_cands },
     { .command = "mic",    .help = "麦克风自检：status/on/off/level", .func = cmd_mic },
     { .command = "voice",  .help = "语音链路自检：stat / say <一句话>", .func = cmd_voice },
     { .command = "tap",    .help = "合成一次点击（验证候选条命中）",  .func = cmd_tap },
     { .command = "swipe",  .help = "合成一次滑动（验证翻页）",        .func = cmd_swipe },
     { .command = "unbind", .help = "清除设备凭据（解绑）",            .func = cmd_unbind },
+    { .command = "hold",   .help = "合成一次长按（验证解绑弹窗）",    .func = cmd_hold },
+    { .command = "bound",  .help = "合成一次配对成功（验证回收重启）", .func = cmd_bound },
+    { .command = "pairui", .help = "预览配对页排版：pairui [6位数字]", .func = cmd_pairui },
+    { .command = "photo",  .help = "从配对页预览退回照片",            .func = cmd_photo },
     { .command = "reboot", .help = "重启",                           .func = cmd_reboot },
 };
 

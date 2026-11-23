@@ -19,6 +19,13 @@ static const char *TAG = "app_ui_model";
 static ui_model_snapshot_t s_snapshot;
 static portMUX_TYPE        s_lock = portMUX_INITIALIZER_UNLOCKED;
 
+/**
+ * 确认弹窗出现之前的那一页（EV_UI_UNBIND_ASK 写、用户点「取消」时读）。
+ * 只在 ui_model 内部流转：它不属于运行态（没人需要从外部知道），
+ * 也不是快照字段（快照要能被整体拷走做遥测，这个不行）。
+ */
+static app_scene_id_t      s_prev_scene = SCENE_IDLE;
+
 static const app_event_id_t s_subscribed[] = {
     EV_NET_UP,          EV_NET_DOWN,        EV_NET_PROV_NEEDED,
     EV_VOICE_WAKE,      EV_VOICE_LISTENING, EV_VOICE_MUTED,
@@ -31,6 +38,11 @@ static const app_event_id_t s_subscribed[] = {
     EV_OTA_PROGRESS,    EV_OTA_FAILED,      EV_OTA_ROLLED_BACK,
     EV_SD_FAULT,        EV_CACHE_LOW_SPACE,
     EV_PAIR_PROGRESS,   EV_PAIR_BOUND,
+    /* v1.2 设备端解绑：长按进度 → 弹窗 → 选择。三条都只是「屏幕该说什么」，
+     * 真正清凭据的是 app_net（它也订阅 EV_UI_UNBIND_CHOICE） */
+    EV_UI_UNBIND_HOLD,  EV_UI_UNBIND_ASK,   EV_UI_UNBIND_CHOICE,
+    /* 开发期场景预览：只有本订阅者，不碰网络/语音/轮询 */
+    EV_UI_DEBUG_SCENE,
 };
 
 /**
@@ -68,9 +80,14 @@ static void set_scene(app_scene_id_t scene)
      * 都是**必然**发生的常态，不该抢屏。
      *
      * 放行 IDLE 是因为 EV_PAIR_BOUND 走的是它；配对过程中的失败由 EV_PAIR_PROGRESS
-     * 的 result 文案表达，不需要切场景。 */
+     * 的 result 文案表达，不需要切场景。
+     *
+     * 放行 NET_CONFIG 是因为**配网比输码更前置**：没有 Wi-Fi 的相框提交 6 位码必然
+     * 失败（真机上就是敲完一遍收到「网络不通」），这时屏上该出现的是"去配网"，
+     * 不是键盘。配对任务自己也不在未配网时发 EV_PAIR_PROGRESS，两处口径一致。 */
     taskENTER_CRITICAL(&s_lock);
-    if (s_snapshot.scene == SCENE_PAIR && scene != SCENE_PAIR && scene != SCENE_IDLE) {
+    if (s_snapshot.scene == SCENE_PAIR && scene != SCENE_PAIR && scene != SCENE_IDLE &&
+        scene != SCENE_NET_CONFIG) {
         taskEXIT_CRITICAL(&s_lock);
         return;
     }
@@ -146,10 +163,12 @@ void ui_model_on_event(const app_event_t *ev, void *ctx)
         break;
 
     case EV_NET_PROV_NEEDED: {
-        /* 配网页在手机浏览器上完成，屏幕这边只显示热点名大字提示。
+        /* 配网页在手机浏览器/小程序上完成，屏幕这边只显示热点名大字提示。
          * AP 名由 app_net 经事件载荷带来（ui_model 禁止依赖 app_net）。
-         * force 是因为无网设备此时多半停在 PAIR 独占页 —— 而"先连哪个 Wi-Fi"
-         * 比"输配对码"更前置，用户必须看得见这一步。 */
+         *
+         * 早先这里只改文字、不切场景 —— 于是开机时屏还停在 BOOT（启动页不读文字），
+         * 随后又被告配对的手机端顶成键盘页，"先配网"这句话一次都没被看见过。
+         * 现在场景与文字一起给，且 force 让配对页的独占作文本也让位。 */
         char apname[APP_EVENT_PAYLOAD_BYTES];
         if (ev->len > 0 && ev->len <= sizeof(apname)) {
             memcpy(apname, ev->p.raw, ev->len);
@@ -158,10 +177,13 @@ void ui_model_on_event(const app_event_t *ev, void *ctx)
             apname[0] = '\0';
         }
         if (apname[0] != '\0') {
-            set_text_ex("先连热点配网", apname, true);
+            /* 副行只放热点名：它同时是蓝牙广播名，用户在手机的设备列表里
+             * 看到的也是这串 —— 一行字对齐两处界面，比写"打开小程序"更可执行 */
+            set_text_ex("用手机连上相框", apname, true);
         } else {
-            set_text_ex("需要配网", "请连接相框热点", true);
+            set_text_ex("用手机连上相框", "在手机小程序里选相框", true);
         }
+        set_scene(SCENE_NET_CONFIG);
         break;
     }
 
@@ -330,13 +352,27 @@ void ui_model_on_event(const app_event_t *ev, void *ctx)
         break;
 
     case EV_PAIR_PROGRESS: {
-        /* 一条事件带全状态/位数/结果：分开成三条会因到达顺序不同拼出错误界面 */
+        /* 一条事件带全状态/位数/结果/已输入字符：分开成几条会因到达顺序不同拼出错误界面 */
         const uint8_t st = ev->p.raw[0];
         const uint8_t len = ev->p.raw[1];
         const uint8_t rs = ev->p.raw[2];
 
+        /* 码字符长度由载荷长度推出，不信 raw[1]：两者不一致时以「实际带了几位」为准，
+         * 否则会读到载荷之外的字节（事件体是定长 union，越界读不会崩但会读出脏字符） */
+        uint8_t n = 0;
+        if (ev->len > 3) {
+            n = (uint8_t)(ev->len - 3);
+        }
+        if (n > UI_MODEL_ENTRY_MAX) {
+            n = UI_MODEL_ENTRY_MAX;
+        }
+
         taskENTER_CRITICAL(&s_lock);
-        s_snapshot.entry_len = (len > 6U) ? 6U : len;
+        s_snapshot.entry_len = (len > UI_MODEL_ENTRY_MAX) ? UI_MODEL_ENTRY_MAX : len;
+        memset(s_snapshot.entry, 0, sizeof(s_snapshot.entry));
+        for (uint8_t i = 0; i < n; i++) {
+            s_snapshot.entry[i] = (char)ev->p.raw[3 + i];
+        }
         s_snapshot.pair_state = st;
         taskEXIT_CRITICAL(&s_lock);
 
@@ -348,10 +384,85 @@ void ui_model_on_event(const app_event_t *ev, void *ctx)
     case EV_PAIR_BOUND:
         taskENTER_CRITICAL(&s_lock);
         s_snapshot.entry_len = 0;
+        memset(s_snapshot.entry, 0, sizeof(s_snapshot.entry));
         taskEXIT_CRITICAL(&s_lock);
         set_scene(SCENE_IDLE);
         set_text("配对成功", "正在准备相框");
         break;
+
+    case EV_UI_DEBUG_SCENE: {
+        /* 开发期预览：直接写快照场景，**绕过 set_scene 的「配对页独占」闸门**。
+         *
+         * 那个闸门的目的是「配对进行中不许后台事件把键盘顶掉」。而这里正是要
+         * 主动离开配对页（看排版 → 退回照片），性质相反。若走 set_scene，
+         * 从 SCENE_PAIR 退到 SCENE_PHOTO 会被判为非法并静默丢弃，屏上永远停在配对页。
+         *
+         * 只写 scene 与文字，不动 entry / 网络 / 语音 —— 它模拟的是「屏幕状态」，
+         * 不是「设备状态」。 */
+        if (ev->len < 1) {
+            break;
+        }
+        const app_scene_id_t want = (app_scene_id_t)ev->p.raw[0];
+        if (want != SCENE_PAIR && want != SCENE_PHOTO) {
+            break; /* 只开放这两页：其余页面有真实数据依赖，伪造出来只会误导 */
+        }
+        if (want == SCENE_PHOTO) {
+            refresh_asset_from_state();
+        }
+        taskENTER_CRITICAL(&s_lock);
+        s_snapshot.scene = want;
+        if (want != SCENE_PAIR) {
+            s_snapshot.entry_len = 0;
+            memset(s_snapshot.entry, 0, sizeof(s_snapshot.entry));
+        }
+        s_snapshot.title[0] = '\0';
+        s_snapshot.text[0] = '\0';
+        taskEXIT_CRITICAL(&s_lock);
+        (void)app_state_set_scene(want);
+        break;
+    }
+
+    case EV_UI_UNBIND_HOLD: {
+        /* 只改一个位：横条由 disp_policy 折算，正文一个字都不动 ——
+         * 用户按住屏幕时若正在看照片，照片不该被一句话盖住。 */
+        const bool on = (ev->len > 0 && ev->p.raw[0] != 0);
+        taskENTER_CRITICAL(&s_lock);
+        s_snapshot.unbind_hold = on;
+        taskEXIT_CRITICAL(&s_lock);
+        break;
+    }
+
+    case EV_UI_UNBIND_ASK: {
+        /* 记住弹窗盖住的是哪一页：取消时要原样退回去。
+         * 不记的话只能退到 IDLE —— 用户本来在看照片，按了「取消」照片却没了。 */
+        taskENTER_CRITICAL(&s_lock);
+        if (s_snapshot.scene != SCENE_CONFIRM_UNBIND) {
+            s_prev_scene = s_snapshot.scene;
+        }
+        s_snapshot.unbind_hold = false; /* 弹窗出来了，横条该让位 */
+        taskEXIT_CRITICAL(&s_lock);
+
+        set_scene(SCENE_CONFIRM_UNBIND);
+        /* 文案必须说清代价：会重新配对、照片会没。不可撤销的操作不能只问「确定吗」 */
+        set_text_ex("解除绑定？",
+                    "解除后需要重新配对才能使用。已下载的照片会被清除，Wi-Fi 保留。",
+                    true);
+        break;
+    }
+
+    case EV_UI_UNBIND_CHOICE: {
+        const bool ok = (ev->len > 0 && ev->p.raw[0] != 0);
+        if (ok) {
+            /* 屏幕先给出「正在处理」：清凭据 + 重启要几秒，
+             * 期间没有任何反馈的话用户会再按一次，而那时设备可能已经在重启路上 */
+            set_text_ex("正在解除绑定", "相框会自动重启", true);
+            break;
+        }
+        const app_scene_id_t back = s_prev_scene;
+        set_scene(back);
+        set_text("", "");
+        break;
+    }
 
     default:
         break;

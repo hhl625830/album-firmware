@@ -52,6 +52,15 @@ static int16_t s_last_x;
 static int16_t s_last_y;
 static int64_t s_press_us;
 
+/* 长按（仅在 PHOTO / IDLE 上生效）。
+ *
+ * 为什么在按下那一刻就把「这场手势允不允许长按」定死：长按判据要读场景，
+ * 而 indev_read 跑在 LVGL 任务里、每 20ms 一次。按一次读一次足够，
+ * 而且按下时定死的语义更稳 —— 手势进行到一半场景被网络事件切走时，
+ * 不该突然从「按住解绑」变成「按住没意义」再变回来。 */
+static touch_hold_t s_hold_stage;
+static bool         s_hold_enabled;
+
 /** 当前的候选条几何。与 display 用的是同一个函数、同一份 count/page —— 不可能错位 */
 static cand_strip_t current_strip(void)
 {
@@ -62,6 +71,9 @@ static void apply_action(touch_action_t a)
 {
     switch (a.act) {
     case TOUCH_ACT_SELECT: {
+        /* 先退出选择态再发选图：屏上立刻退回满屏，用户看得到「我选了」的结果。
+         * 候选表**不动** —— 选错了只要轻触照片就能召回重挑。 */
+        app_cand_select_end();
         app_event_t ev = {0};
         ev.id = EV_UI_SELECT;
         ev.len = 1;
@@ -72,16 +84,27 @@ static void apply_action(touch_action_t a)
              * 而在这里重试等于把触摸回调拖成阻塞路径。 */
             APP_LOGW(TAG, "select_dropped", "index=%u err=%d", (unsigned)a.index, (int)err);
         }
+        APP_LOGI(TAG, "select", "index=%u err=%d", (unsigned)a.index, (int)err);
         break;
     }
 
     case TOUCH_ACT_PAGE_NEXT:
         app_cand_page_next();
+        app_cand_select_touch(); /* 还在挑：刷新闲置计时，别翻到第 2 页就被收回 */
         break;
 
     case TOUCH_ACT_PAGE_PREV:
         app_cand_page_prev();
+        app_cand_select_touch();
         break;
+
+    case TOUCH_ACT_RECALL: {
+        /* 观看态轻触照片：把上一轮候选重新叫出来。
+         * 没候选时 begin 内部就返回 false，屏上不会有任何变化。 */
+        const bool ok = app_cand_select_begin();
+        APP_LOGI(TAG, "recall", "ok=%d count=%u", (int)ok, (unsigned)app_cand_count());
+        break;
+    }
 
     case TOUCH_ACT_NONE:
     default:
@@ -98,6 +121,26 @@ app_err_t touch_handle_gesture(int16_t x0, int16_t y0, int16_t x1, int16_t y1)
     }
 
     const uint32_t ms = (uint32_t)((esp_timer_get_time() - s_press_us) / 1000);
+
+    /* 确认弹窗：整屏只有两个可点区域，其它地方点了什么都不做（弹窗不消失）。
+     * 判在麦克风角标之前 —— 角标此刻被遮罩盖住了，看上去就点不到。 */
+    if (st.scene == (uint8_t)SCENE_CONFIRM_UNBIND) {
+        const uint8_t hit = touch_policy_confirm(CAND_PANEL_W, CAND_PANEL_H, x0, y0);
+        APP_LOGI(TAG, "confirm_tap", "x=%d y=%d hit=%u", (int)x0, (int)y0, (unsigned)hit);
+        if (hit == (uint8_t)UI_CONFIRM_HIT_NONE) {
+            return APP_OK;
+        }
+        app_event_t ev = {0};
+        ev.id  = EV_UI_UNBIND_CHOICE;
+        ev.len = 1;
+        ev.p.raw[0] = (hit == (uint8_t)UI_CONFIRM_HIT_OK) ? 1 : 0;
+        if (app_event_post(&ev) != APP_OK) {
+            /* 总线满：这次选择丢了。不重试 —— 用户看到弹窗还在，会再点一次；
+             * 而在这里重试等于把 LVGL 任务拖成阻塞路径。 */
+            APP_LOGW(TAG, "confirm_dropped", "hit=%u", (unsigned)hit);
+        }
+        return APP_OK;
+    }
 
     /* 麦克风角标：**常驻、与场景无关**，所以判在场景分支之前。
      *
@@ -141,21 +184,33 @@ app_err_t touch_handle_gesture(int16_t x0, int16_t y0, int16_t x1, int16_t y1)
         return APP_OK;
     }
 
+    /* 只有照片画面才有候选条。THINKING / EMPTY / NOTICE 上条子根本没画，
+     * 却仍然能按几何命中 —— 用户在「网络不通」的提示页上点一下屏幕底部，
+     * 就会静悄悄换掉照片，而那一页上他根本看不到任何格子。
+     * 判在 cand_strip 之前：这一层管的是「这个坐标此刻意味着什么」，
+     * 而答案首先取决于"屏上有没有那条子"。 */
+    if (st.scene != (uint8_t)SCENE_PHOTO) {
+        return APP_OK;
+    }
+
     const cand_strip_t s = current_strip();
+    /* 选择态每场手势现读：条子显隐由它决定，命中判据必须用同一个值，
+     * 否则「条子看不见却点得中」—— 用户点一下照片底部就静悄悄换了张图。 */
+    const bool selecting = app_cand_selecting();
 
     /* 先判滑，不成再判点：翻页门槛（≥48px 且偏水平）比点选严得多，
      * 两条判据不会同时成立，顺序只影响可读性不影响结果。 */
-    touch_action_t a = touch_policy_swipe(&s, x0, y0, x1, y1);
+    touch_action_t a = touch_policy_swipe(&s, selecting, x0, y0, x1, y1);
     if (a.act == TOUCH_ACT_NONE) {
         /* 命中用**按下点**：抬手时手指总会挪几像素，不该因此换一格 */
-        a = touch_policy_tap(&s, x0, y0);
+        a = touch_policy_tap(&s, selecting, x0, y0);
     }
 
     /* 每对坐标留一行：没这条日志，现场「点了没反应」只能靠猜。
      * 带上条几何，一眼能分辨是「没命中」还是「条根本没画」。 */
-    APP_LOGI(TAG, "gesture", "x0=%d y0=%d x1=%d y1=%d ms=%u act=%d idx=%u strip=%d page=%u/%u cell=%dx%d y=%d",
+    APP_LOGI(TAG, "gesture", "x0=%d y0=%d x1=%d y1=%d ms=%u act=%d idx=%u strip=%d sel=%d page=%u/%u cell=%dx%d y=%d",
              (int)x0, (int)y0, (int)x1, (int)y1, (unsigned)ms, (int)a.act, (unsigned)a.index,
-             (int)s.visible, (unsigned)s.page, (unsigned)s.pages,
+             (int)s.visible, (int)selecting, (unsigned)s.page, (unsigned)s.pages,
              (int)s.cell_w, (int)s.cell_h, (int)s.strip_y);
 
     apply_action(a);
@@ -163,6 +218,64 @@ app_err_t touch_handle_gesture(int16_t x0, int16_t y0, int16_t x1, int16_t y1)
 }
 
 #if CONFIG_ESP_BOARD_DEV_LCD_TOUCH_SUPPORT
+/* ---- 长按：事件的发法与推进。判定在 touch_policy_hold ---- */
+static void post_hold(bool on)
+{
+    app_event_t ev = {0};
+    ev.id  = EV_UI_UNBIND_HOLD;
+    ev.len = 1;
+    ev.p.raw[0] = on ? 1U : 0U;
+    if (app_event_post(&ev) != APP_OK) {
+        /* 丢了会让横条停在上一态：松手不消失 / 按住不出现。
+         * 下一场手势会重新发一次正确值，所以不值得在渲染任务里重试。 */
+        APP_LOGW(TAG, "hold_dropped", "on=%d", (int)on);
+    }
+}
+
+static void post_unbind_ask(void)
+{
+    app_event_t ev = {0};
+    ev.id  = EV_UI_UNBIND_ASK;
+    ev.len = 0;
+    if (app_event_post(&ev) != APP_OK) {
+        APP_LOGW(TAG, "ask_dropped", "");
+    }
+}
+
+/**
+ * 长按推进。只在按住期间调用；一次手势里 stage 只会往上走或回 NONE。
+ *
+ * 只有 PHOTO / IDLE 允许长按：配对页（键盘）、升级页（进度环）、确认页（已经
+ * 在问同一件事）上再叠一层解绑确认，用户根本分不清自己在确认什么。
+ */
+static void poll_hold(void)
+{
+    if (!s_hold_enabled) {
+        return;
+    }
+    const uint32_t hold_ms = (uint32_t)((esp_timer_get_time() - s_press_us) / 1000);
+    const touch_hold_t stage =
+        touch_policy_hold(hold_ms, s_press_x, s_press_y, s_last_x, s_last_y);
+    if (stage == s_hold_stage) {
+        return;
+    }
+
+    if (stage == TOUCH_HOLD_HINT) {
+        post_hold(true);
+        APP_LOGI(TAG, "hold_hint", "ms=%u", (unsigned)hold_ms);
+    } else if (stage == TOUCH_HOLD_FIRE) {
+        /* 弹窗自己会说清要做什么，横条让位 */
+        post_hold(false);
+        post_unbind_ask();
+        APP_LOGI(TAG, "hold_fire", "ms=%u", (unsigned)hold_ms);
+    } else if (s_hold_stage == TOUCH_HOLD_HINT) {
+        /* 手指移开或松手：收起提示。判 HINT 而不是无条件发，
+         * 是为了不在「刚按下还没到 1.2s」时无意义地刷事件 */
+        post_hold(false);
+    }
+    s_hold_stage = stage;
+}
+
 /**
  * LVGL indev 读取回调（LVGL 任务上下文，已持锁）。
  *
@@ -187,14 +300,36 @@ static void indev_read(lv_indev_t *indev, lv_indev_data_t *data)
         s_last_y = (int16_t)pt.y;
     }
 
+    if (s_down) {
+        poll_hold(); /* 只读时钟与静态量，不碰任何 LVGL 对象 */
+    }
+
     if (touched && !s_down) {
         s_down     = true;
         s_press_x  = s_last_x;
         s_press_y  = s_last_y;
         s_press_us = esp_timer_get_time();
+        s_hold_stage = TOUCH_HOLD_NONE;
+
+        /* 按下这一刻决定「这场手势允不允许长按」：只有照片页与待机页允许。
+         * 状态读不到就按不允许处理 —— 宁可长按没反应，也不要在配对页上
+         * 突然弹出解绑框。 */
+        app_state_t st;
+        memset(&st, 0, sizeof(st));
+        s_hold_enabled = (app_state_get(&st) == APP_OK) &&
+                         (st.scene == (uint8_t)SCENE_PHOTO || st.scene == (uint8_t)SCENE_IDLE);
     } else if (!touched && s_down) {
         s_down = false;
-        (void)touch_handle_gesture(s_press_x, s_press_y, s_last_x, s_last_y);
+        if (s_hold_stage != TOUCH_HOLD_NONE) {
+            /* 已经进入长按：抬起只是结束长按，**不再当成一次点击**。
+             * 否则按住 1.5 秒松手会顺带选中手指底下那张照片。 */
+            if (s_hold_stage == TOUCH_HOLD_HINT) {
+                post_hold(false);
+            }
+            s_hold_stage = TOUCH_HOLD_NONE;
+        } else {
+            (void)touch_handle_gesture(s_press_x, s_press_y, s_last_x, s_last_y);
+        }
     }
 
     data->point.x          = s_last_x;

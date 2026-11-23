@@ -16,10 +16,23 @@ static touch_action_t mk(touch_act_t act)
     return a;
 }
 
-touch_action_t touch_policy_tap(const cand_strip_t *strip, int16_t x, int16_t y)
+touch_action_t touch_policy_tap(const cand_strip_t *strip, bool selecting,
+                                int16_t x, int16_t y)
 {
+    /* 没有候选（0 或 1 张）：既没有可挑也没有可召回的，一律不响应 */
+    if (strip == NULL || !strip->visible) {
+        return mk(TOUCH_ACT_NONE);
+    }
+
+    if (!selecting) {
+        /* 观看态：条子不在屏上，这个坐标就是照片 → 召回上一轮候选。
+         * 不回 NONE 的理由见 touch_policy.h：没有召回入口，想改挑就只能重说一遍话。 */
+        return mk(TOUCH_ACT_RECALL);
+    }
+
     const int idx = cand_strip_hit(strip, x, y);
     if (idx < 0) {
+        /* 选择态下点照片区不做动作：此时用户是在看候选，误触不该让整条消失 */
         return mk(TOUCH_ACT_NONE);
     }
     touch_action_t a;
@@ -30,10 +43,14 @@ touch_action_t touch_policy_tap(const cand_strip_t *strip, int16_t x, int16_t y)
     return a;
 }
 
-touch_action_t touch_policy_swipe(const cand_strip_t *strip,
+touch_action_t touch_policy_swipe(const cand_strip_t *strip, bool selecting,
                                   int16_t x0, int16_t y0,
                                   int16_t x1, int16_t y1)
 {
+    /* 观看态不翻：相框被随手一滑换掉照片，是「我只是想擦一下屏幕」最坏的后果 */
+    if (!selecting) {
+        return mk(TOUCH_ACT_NONE);
+    }
     if (strip == NULL || !strip->visible || strip->pages <= 1U) {
         return mk(TOUCH_ACT_NONE); /* 没有条或只有一页：翻不动就别发动作 */
     }
@@ -65,4 +82,31 @@ bool touch_policy_mic_badge(int16_t screen_w, int16_t screen_h, int16_t x, int16
 {
     const cand_rect_t r = ui_mic_badge_rect(screen_w, screen_h);
     return ui_rect_hit(&r, x, y);
+}
+
+touch_hold_t touch_policy_hold(uint32_t hold_ms,
+                               int16_t x0, int16_t y0,
+                               int16_t x1, int16_t y1)
+{
+    const int32_t dx = (int32_t)x1 - (int32_t)x0;
+    const int32_t dy = (int32_t)y1 - (int32_t)y0;
+    const int32_t adx = (dx < 0) ? -dx : dx;
+    const int32_t ady = (dy < 0) ? -dy : dy;
+
+    /* 位移判定优先于时长：手指已经移开就不该在移开的那一帧突然弹出解绑框 */
+    if (adx > TOUCH_HOLD_SLOP_PX || ady > TOUCH_HOLD_SLOP_PX) {
+        return TOUCH_HOLD_NONE;
+    }
+    if (hold_ms >= TOUCH_HOLD_FIRE_MS) {
+        return TOUCH_HOLD_FIRE;
+    }
+    if (hold_ms >= TOUCH_HOLD_HINT_MS) {
+        return TOUCH_HOLD_HINT;
+    }
+    return TOUCH_HOLD_NONE;
+}
+
+uint8_t touch_policy_confirm(int16_t screen_w, int16_t screen_h, int16_t x, int16_t y)
+{
+    return (uint8_t)ui_confirm_hit(screen_w, screen_h, x, y);
 }

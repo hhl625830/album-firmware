@@ -26,6 +26,12 @@ static disp_led_t led_of(app_scene_id_t scene, disp_main_t main)
         const disp_led_t l = { true, 40, 40, 40, 0 }; /* 白，常亮：请用户动手 */
         return l;
     }
+    if (main == DISP_MAIN_CONFIRM) {
+        /* 暖橙常亮：与配网同一档色。红色会读成"设备坏了"，
+         * 而这里只是一次需要用户想清楚的操作 */
+        const disp_led_t l = { true, 72, 48, 0, 0 };
+        return l;
+    }
     if (main != DISP_MAIN_NOTICE) {
         return LED_OFF; /* BOOT / IDLE / PHOTO：屏自己会说话，灯是干扰 */
     }
@@ -64,6 +70,8 @@ static disp_main_t main_of(app_scene_id_t scene)
     case SCENE_PHOTO:      return DISP_MAIN_PHOTO;
     case SCENE_OTA:        return DISP_MAIN_OTA;
     case SCENE_PAIR:       return DISP_MAIN_PAIR;
+    /* 确认弹窗必须单独一档：它要盖住底下的照片，并且只有两个可点区域 */
+    case SCENE_CONFIRM_UNBIND: return DISP_MAIN_CONFIRM;
     /* 下面这些共用「大字提示」布局：只有文案不同，布局一致 */
     case SCENE_LISTENING:
     case SCENE_THINKING:
@@ -92,12 +100,17 @@ static disp_main_t main_of(app_scene_id_t scene)
  * app_ui_model 在分层表里只能依赖 app_core，它读得到 app_state，但横条属于
  * 渲染计划（disp_frame_t），归本层。
  */
-static disp_strip_t strip_of(const app_state_t *state, disp_main_t main)
+static disp_strip_t strip_of(const app_state_t *state, disp_main_t main, bool unbind_hold)
 {
     /* BOOT 期不推导：此时 muted / mic_fault 还是初值，照实画就会在开机瞬间
      * 闪一条「麦克风已关闭」。误报比不报更伤信任 —— 与 NET 角标同一条理由 */
     if (main == DISP_MAIN_BOOT) {
         return DISP_STRIP_NONE;
+    }
+    /* 长按进度优先于一切：它是用户此刻**正在做**的动作的回执。
+     * 被别的文案顶掉，用户会以为长按没生效而松手。 */
+    if (unbind_hold) {
+        return DISP_STRIP_UNBIND;
     }
     if (state->mic_fault) {
         return DISP_STRIP_MIC_FAULT;
@@ -147,7 +160,11 @@ disp_frame_t disp_policy_resolve(const ui_model_snapshot_t *snap,
      * 照实画就是开机一瞬间闪一个"断网"图标 —— 误报比不报更伤信任。
      */
     if (f.main != DISP_MAIN_BOOT) {
-        if (!state->net_up) {
+        /* 断网角标只在「先连上过、后来又掉线」时点亮。
+         * 开机到拿到 IP 有 1~4 秒，那段时间 net_up 也是 false —— 但它不是断网，
+         * 是还没连上。照实画就是每次开机先闪一个灰色 wifi，用户读到「这机器有毛病」。
+         * 误报比不报更伤信任。 */
+        if (state->net_ever_up && !state->net_up) {
             f.badges |= DISP_BADGE_NET;
         }
         if (state->muted) {
@@ -179,6 +196,13 @@ disp_frame_t disp_policy_resolve(const ui_model_snapshot_t *snap,
     if (f.main == DISP_MAIN_PAIR) {
         /* 超过 6 位一律截断：屏幕只有 6 个格子，多出来的位画不出来也不该影响布局 */
         f.entry_len = (uint8_t)((snap->entry_len > 6U) ? 6U : snap->entry_len);
+        /* 码字符逐位透传（截断到 6 位并保证结尾 '\0'）：渲染层据此在格子里写数字，
+         * 而不是把整格涂白。空串 = 一位都没输，此时不该画出 0。 */
+        for (uint8_t i = 0; i < (uint8_t)(UI_MODEL_ENTRY_MAX); i++) {
+            const char c = snap->entry[i];
+            f.entry[i] = (c >= '0' && c <= '9') ? c : '\0';
+        }
+        f.entry[UI_MODEL_ENTRY_MAX] = '\0';
         /* 什么时候该把键盘置灰：状态机此刻本来就会拒绝按键（在途/冷却/已绑定）。
          * 界面不表达这一点，用户只会以为触屏坏了 —— 而真实原因要等 15s 或 60s 才结束。 */
         f.keypad_enabled = (snap->pair_state != (uint8_t)APP_PAIR_ST_CLAIMING) &&
@@ -190,9 +214,14 @@ disp_frame_t disp_policy_resolve(const ui_model_snapshot_t *snap,
     /*
      * 条子只属于照片画面：THINKING / EMPTY 阶段虽然已经有候选数，但还没有可点的画面，
      * 提前把条子画出来等于让用户点一张还没到的图。
-     * 单张不画条（cand_count <= 1）—— 直接铺满，见 cand_layout.h。
+     *
+     * 两个条件都不可少：
+     *   cand_selecting —— 用户此刻在「挑一张」，不是在看照片。缺了它，
+     *                     搜过一次之后条子永远退不场，底部 1/5 从此被占；
+     *   cand_count > 1 —— 单张没有可挑的，直接铺满（见 cand_layout.h）。
      */
-    if (f.main == DISP_MAIN_PHOTO && snap->cand_count > 1U) {
+    if (f.main == DISP_MAIN_PHOTO && env != NULL && env->cand_selecting &&
+        snap->cand_count > 1U) {
         f.show_strip = true;
         f.cand_count = snap->cand_count;
         /* 页码 clamp 到这里而不是信任调用方：翻页发生在触摸回调里，
@@ -207,7 +236,7 @@ disp_frame_t disp_policy_resolve(const ui_model_snapshot_t *snap,
 
     /* ---------------- 顶部常驻横条 ---------------- */
     /* 放在最后算：它要读 f.main（BOOT 不画），而 f.main 可能被上面的分支改过 */
-    f.strip_hint = strip_of(state, f.main);
+    f.strip_hint = strip_of(state, f.main, snap->unbind_hold);
 
     /* ---------------- 灯与背光 ---------------- */
     f.led = led_of(scene, f.main);
@@ -240,6 +269,9 @@ bool disp_frame_equal(const disp_frame_t *a, const disp_frame_t *b)
            a->show_progress == b->show_progress &&
            a->progress == b->progress &&
            a->entry_len == b->entry_len &&
+           /* ⚠️ 码字符必须比：位数相同但某一位换了数字（用户删一位重输）时，
+            * 只比 length 会判定「无变化」，屏上停在上一个数字。 */
+           memcmp(a->entry, b->entry, sizeof(a->entry)) == 0 &&
            a->show_strip == b->show_strip &&
            a->cand_count == b->cand_count &&
            a->strip_page == b->strip_page &&

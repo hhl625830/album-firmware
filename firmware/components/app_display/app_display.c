@@ -11,6 +11,7 @@
  */
 #include "app_display.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #include "esp_task_wdt.h"
@@ -36,6 +37,10 @@
 
 static const char *TAG = "app_display";
 
+/* 字库在 app_display/fonts 下。这里只声明、不定义，用于开机自检：
+ * 字形取不到时屏上不会报错，只会「框都在、字没有」，所以必须能自证一次。 */
+LV_FONT_DECLARE(ui_font_28);
+
 /* 30fps：与 app_task.c 冻结表里 display 任务的 deadline（33ms 一帧）对应 */
 #define DISP_TICK_MS  33
 
@@ -60,9 +65,13 @@ static char         s_last_asset[UI_MODEL_ASSET_MAX];
 
 static void log_frame(const char *why, const disp_frame_t *f)
 {
-    APP_LOGI(TAG, "frame", "why=%s main=%d photo=%d badges=%u prog=%u entry=%u led=%d bl=%d",
+    /* strip / cnt 一定要打：候选条的显隐与张数是「观看态 / 选择态」唯一的外部证据。
+     * 不打这两个字段，现场只会看到「条子没了」，无法分辨是超时收回、点选退场，
+     * 还是根本没画出来 —— 而这三件事的修法完全不同。 */
+    APP_LOGI(TAG, "frame", "why=%s main=%d photo=%d badges=%u prog=%u entry=%u led=%d bl=%d strip=%d cnt=%u pg=%u",
              why, (int)f->main, (int)f->photo, (unsigned)f->badges, (unsigned)f->progress,
-             (unsigned)f->entry_len, (int)f->led.on, (int)f->backlight);
+             (unsigned)f->entry_len, (int)f->led.on, (int)f->backlight,
+             (int)f->show_strip, (unsigned)f->cand_count, (unsigned)f->strip_page);
 }
 
 #if CONFIG_ESP_BOARD_DEV_DISPLAY_LCD_SUPPORT
@@ -90,6 +99,43 @@ static void ui_timer_cb(lv_timer_t *t)
     display_tick();
 }
 #endif
+
+/**
+ * 打一行 LVGL 池用量。
+ *
+ * 值得常态化打，是因为池满时 `lv_label_set_text` 是**静默失败**：对象照建、
+ * 圆角矩形照画，只是文本没上去。屏上表现为「框都在、一个字也没有」，极易被
+ * 误判成字库缺字或字体没加载。两者症状像但成因完全不同：
+ *   字库缺字 → 字形缺失/方块，布局里的其它文字正常；
+ *   池满     → 所有 label 一起空，连按钮上的单个数字都没有。
+ * 这行日志负责把两者当场分开。
+ */
+static void log_mem(const char *why)
+{
+    char buf[160];
+    display_mem_report(buf, sizeof(buf));
+    APP_LOGI(TAG, "lvgl_heap", "why=%s %s", why, buf);
+
+    /* 字库自检：只查字形描述（cmap 能不能找到这个字、盒子尺寸是否非 0）。
+     *
+     * **不要**在这里调 lv_font_get_glyph_bitmap：LVGL 9.6 的签名要求传入可写的
+     * lv_draw_buf_t 作为解码目标，传 NULL 会立刻 Load access fault（实测崩在
+     * 9.6 上，表现为开机重启循环）。位图能不能解出来，用眼睛看屏最直接。
+     *
+     * 这条日志的用途是区分「cmap 找不到字」（box=0，属于字库缺字）与
+     * 「字有、但画不出来」（box 正常，属于渲染/配置）。 */
+    lv_font_glyph_dsc_t gd;
+    lv_memzero(&gd, sizeof(gd));
+    const bool ok_dsc = lv_font_get_glyph_dsc(&ui_font_28, &gd, '1', 0);
+    APP_LOGI(TAG, "font_probe", "glyph='1' dsc=%d box=%dx%d compressed=%d",
+             (int)ok_dsc, (int)gd.box_w, (int)gd.box_h,
+#if LV_USE_FONT_COMPRESSED
+             1
+#else
+             0
+#endif
+    );
+}
 
 app_err_t display_init(void)
 {
@@ -193,6 +239,7 @@ app_err_t display_init(void)
     /* 面板已就绪：此刻才允许 disp_policy 点亮背光（首帧画完由 tick 置 first_frame） */
     s_env.panel_ready = true;
     display_tick();
+    log_mem("boot");
     return APP_OK;
 #endif
 }
@@ -212,9 +259,17 @@ void display_tick(void)
         return;
     }
 
+    /* 挑选态超时：本函数是系统里唯一的周期节拍（30fps），闲置回收只能挂在这里。
+     * 放在读环境之前 —— 本帧要画的是「超时退出之后」的样子。
+     * 超时本身由 app_cand 打 select_idle_off，本帧随后的 why=change 就是它的结果。 */
+    (void)app_cand_select_poll();
+
     /* 页码每帧现读：翻页本身不发事件（它只是渲染态），
      * 快照里也没地方放它 —— 读了才知道这一帧和上一帧是不是同一页。 */
     s_env.cand_page = app_cand_page();
+    /* 选择态同理：它是「用户此刻在挑还是在看」，属于渲染输入而非业务数据，
+     * 所以不进快照、每帧现读。 */
+    s_env.cand_selecting = app_cand_selecting();
 
     const disp_frame_t f = disp_policy_resolve(&snap, &st, &s_env);
     const bool same_frame = s_has_last && disp_frame_equal(&f, &s_last);
@@ -350,4 +405,18 @@ app_err_t display_set_led_enabled(bool enabled)
     /* 立即重算一次：关灯要马上生效，不该等到下一个事件把画面刷新 */
     display_tick();
     return APP_OK;
+}
+
+void display_mem_report(char *out, size_t cap)
+{
+    if (out == NULL || cap == 0) {
+        return;
+    }
+    lv_mem_monitor_t mon;
+    lv_mem_monitor(&mon);
+    snprintf(out, cap,
+             "lvgl mem total=%u used=%u free=%u frag=%u%% max_used=%u",
+             (unsigned)mon.total_size, (unsigned)(mon.total_size - mon.free_size),
+             (unsigned)mon.free_size, (unsigned)mon.frag_pct,
+             (unsigned)mon.max_used);
 }

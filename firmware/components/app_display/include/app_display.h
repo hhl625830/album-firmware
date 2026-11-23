@@ -8,6 +8,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #include "app_err.h"
@@ -46,6 +47,18 @@ app_err_t display_set_status(app_status_icon_t icon, const char *text);
 
 /* 辅助灯开关：夜间/隐私场景可整灯关闭，屏幕状态不受影响 */
 app_err_t display_set_led_enabled(bool enabled);
+
+/**
+ * LVGL 内存池用量（诊断用）。
+ *
+ * 为什么要暴露它：LVGL 用的是内置定长池（CONFIG_LV_MEM_SIZE），池满时
+ * `lv_label_set_text` 只是**静默失败**——对象照建、矩形照画，屏上表现是
+ * 「有框没字」。这种症状会被误判成字库缺字或字体没加载，实际是内存问题。
+ * 所以把这个数做成可查询的，排查时先看它，别先怀疑字库。
+ *
+ * 写入形如 "lvgl mem total=65536 used=61000 free=4536 frag=12% max_used=62000"。
+ */
+void display_mem_report(char *out, size_t cap);
 
 #ifdef __cplusplus
 }

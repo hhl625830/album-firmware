@@ -147,14 +147,17 @@ int main(void)
         const ui_model_snapshot_t ph = mk_snap(SCENE_PHOTO);
         app_state_t st = mk_state(NULL);
 
+        /* 断网 = 「先连上过、现在掉了」。只把 net_up 置 false 是「还没连上」（开机
+         * 前 1~4 秒就是这个状态），不能画成断网 —— 那样每次开机都闪一个灰 wifi。 */
+        st.net_ever_up = true;
         st.net_up = false;
         disp_frame_t f = disp_policy_resolve(&ph, &st, &env);
-        t_true((f.badges & DISP_BADGE_NET) != 0, "断网 → NET 角标");
+        t_true((f.badges & DISP_BADGE_NET) != 0, "连过又掉线 → NET 角标");
         t_eq_int(f.main, DISP_MAIN_PHOTO, "断网不切场景（照片照画）");
 
         st.net_up = true;
         f = disp_policy_resolve(&ph, &st, &env);
-        t_true((f.badges & DISP_BADGE_NET) == 0, "联网 → 无 NET 角标");
+        t_true((f.badges & DISP_BADGE_NET) == 0, "联网 → 无 NET 角标（联网时隐藏）");
 
         st.muted = true;
         f = disp_policy_resolve(&ph, &st, &env);
@@ -164,6 +167,13 @@ int main(void)
         st.net_up = false;
         f = disp_policy_resolve(&ph, &st, &env);
         t_eq_int(f.badges, DISP_BADGE_NET | DISP_BADGE_MUTE, "断网 + 静音 → 两个角标");
+
+        /* 开机还没连上（net_ever_up 仍为 false）：不许报断网，也不许任何角标 */
+        app_state_t st_cold = mk_state(NULL);
+        st_cold.net_up = false;
+        st_cold.net_ever_up = false;
+        f = disp_policy_resolve(&ph, &st_cold, &env);
+        t_true((f.badges & DISP_BADGE_NET) == 0, "开机未连上不误报断网（关键：避免每次开机闪灰 wifi）");
 
         /* BOOT 期不画：app_state 里 net_up 初值就是 false，照实画会闪一个"断网" */
         const ui_model_snapshot_t boot = mk_snap(SCENE_BOOT);
@@ -175,6 +185,7 @@ int main(void)
         /* 配对界面：正文被配对指令占满，断网只能靠角标说 */
         const ui_model_snapshot_t pair = mk_snap(SCENE_PAIR);
         app_state_t st_pair = mk_state(NULL);
+        st_pair.net_ever_up = true;
         st_pair.net_up = false;
         f = disp_policy_resolve(&pair, &st_pair, &env);
         t_eq_int(f.main, DISP_MAIN_PAIR, "断网不顶掉配对布局");
@@ -223,7 +234,7 @@ int main(void)
         t_eq_int(f.progress, 0, "非 OTA 进度恒为 0");
     }
 
-    /* ================= 7. 配对位数 ================= */
+    /* ================= 7. 配对位数与码字符 ================= */
     {
         ui_model_snapshot_t s = mk_snap(SCENE_PAIR);
         s.entry_len = 3;
@@ -237,6 +248,39 @@ int main(void)
         const ui_model_snapshot_t ota = mk_snap(SCENE_OTA);
         f = disp_policy_resolve(&ota, &st_empty, &env);
         t_eq_int(f.entry_len, 0, "非配对场景不残留位数");
+    }
+
+    /* ============ 7b. 码字符必须透传到渲染层（否则屏上只有白块，没有数字）============ */
+    {
+        /* 位数由 app_ui_model 与 pair_flow 各自定义，必须一致 —— 本层不能 include
+         * app_net（分层红线），所以对齐这件事只能在这里断言 */
+        t_eq_int(UI_MODEL_ENTRY_MAX, 6, "码位数与 PAIR_CODE_LEN 一致（6）");
+
+        ui_model_snapshot_t s = mk_snap(SCENE_PAIR);
+        s.entry_len = 3;
+        memcpy(s.entry, "482", 3);
+        s.entry[3] = '\0';
+        disp_frame_t f = disp_policy_resolve(&s, &st_empty, &env);
+        t_eq_str(f.entry, "482", "码字符透传：用户能看见自己输的 482");
+        t_true(f.entry[3] == '\0', "未输入的位不残留字符");
+        t_eq_int(f.entry_len, 3, "位数与字符数一致");
+
+        /* 位数相同、某一位不同（删一位重输）必须产生不同的帧，否则屏上不重绘 */
+        s.entry[2] = '9';
+        const disp_frame_t g = disp_policy_resolve(&s, &st_empty, &env);
+        t_true(!disp_frame_equal(&f, &g), "同位数不同字符 → 帧不等（会重绘）");
+
+        /* 非数字字符一律丢弃：脏载荷不该在格子里画出乱码 */
+        memset(s.entry, 0, sizeof(s.entry));
+        memcpy(s.entry, "1a3", 3);
+        s.entry_len = 3;
+        f = disp_policy_resolve(&s, &st_empty, &env);
+        t_eq_str(f.entry, "1", "非数字字符被截断，不画乱码");
+
+        /* 非配对场景不残留码字符 */
+        const ui_model_snapshot_t idle = mk_snap(SCENE_IDLE);
+        f = disp_policy_resolve(&idle, &st_empty, &env);
+        t_eq_str(f.entry, "", "非配对场景不残留码字符");
     }
 
     /* ================= 8. 辅助灯 ================= */
@@ -357,25 +401,39 @@ int main(void)
         t_true(memcmp(&env, &e0, sizeof(env)) == 0, "解析不修改环境");
     }
 
-    /* ================= 12. 候选条：只有照片画面且多张才画 ================= */
+    /* ================= 12. 候选条：照片画面 + 选择态 + 多张，三个条件缺一不可 =================
+     *
+     * mk_env 故意不设 cand_selecting（保持默认 false）：条子出不出现必须由每一条断言
+     * 显式表达，不能靠构造函数的默认值"恰好通过"。
+     */
     {
         ui_model_snapshot_t s = mk_snap(SCENE_PHOTO);
+        disp_env_t e_sel = env;
+        e_sel.cand_selecting = true;
 
         s.cand_count = 0;
-        disp_frame_t f = disp_policy_resolve(&s, &st_photo, &env);
+        disp_frame_t f = disp_policy_resolve(&s, &st_photo, &e_sel);
         t_true(!f.show_strip, "无候选不画条");
 
         s.cand_count = 1;
-        f = disp_policy_resolve(&s, &st_photo, &env);
+        f = disp_policy_resolve(&s, &st_photo, &e_sel);
         t_true(!f.show_strip, "单张不画条（直接铺满）");
 
         s.cand_count = 5;
-        f = disp_policy_resolve(&s, &st_photo, &env);
-        t_true(f.show_strip, "多张画条");
+        f = disp_policy_resolve(&s, &st_photo, &e_sel);
+        t_true(f.show_strip, "选择态 + 多张 → 画条");
         t_eq_int(f.cand_count, 5, "张数透传给渲染层");
 
+        /* 表里还有 5 张，但用户此刻在看照片：条子必须退场。
+         * 缺这一条判据的后果是「搜过一次之后这台相框就再也不是相框」——
+         * 点选不退、无人再搜就永远遮着底部 1/5，而且没有退出路径。 */
+        s.cand_count = 5;
+        f = disp_policy_resolve(&s, &st_photo, &env); /* env 的 cand_selecting = false */
+        t_true(!f.show_strip, "观看态不画条（表里还有候选，但用户在看照片）");
+        t_eq_int(f.cand_count, 0, "不画条时张数必须为 0");
+
         s.cand_count = 9;
-        f = disp_policy_resolve(&s, &st_photo, &env);
+        f = disp_policy_resolve(&s, &st_photo, &e_sel);
         t_eq_int(f.cand_count, 9, "上限 9 张照传");
 
         /* 还没到照片画面时不许提前画条：那是一排点不动的格子 */
@@ -386,14 +444,14 @@ int main(void)
         for (size_t i = 0; i < sizeof(others) / sizeof(others[0]); i++) {
             ui_model_snapshot_t o = mk_snap(others[i]);
             o.cand_count = 5;
-            const disp_frame_t fo = disp_policy_resolve(&o, &st_photo, &env);
+            const disp_frame_t fo = disp_policy_resolve(&o, &st_photo, &e_sel);
             t_true(!fo.show_strip, names[i]);
             t_eq_int(fo.cand_count, 0, "不画条时张数必须为 0（否则渲染层按脏值算布局）");
         }
 
         /* 照片还没落位时条子照样画：用户可以先挑，不必等第一张解码完 */
         s.cand_count = 5;
-        f = disp_policy_resolve(&s, &st_empty, &env);
+        f = disp_policy_resolve(&s, &st_empty, &e_sel);
         t_eq_int(f.photo, DISP_PHOTO_LOADING, "LOADING 状态");
         t_true(f.show_strip, "LOADING 时也画条（先挑后看）");
     }
@@ -404,6 +462,7 @@ int main(void)
         s.cand_count = 9; /* 2 页 */
 
         disp_env_t e = env;
+        e.cand_selecting = true;
         e.cand_page = 0;
         const disp_frame_t p0 = disp_policy_resolve(&s, &st_photo, &e);
         t_eq_int(p0.strip_page, 0, "第 1 页");

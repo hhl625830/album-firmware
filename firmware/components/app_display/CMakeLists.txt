@@ -10,6 +10,10 @@ idf_component_register(
         "app_display_ui.c"
         "photo_view.c"
         "disp_policy.c"
+        # Wi-Fi 状态图标（32×32 ARGB8888，白/灰两版）。曾经只在 app_display_ui.c 里
+        # LV_IMAGE_DECLARE、却没进这个 SRCS —— 于是链接期找不到符号，界面退化成
+        # 一个「网」字。图标资源必须在这里登记，否则「声明了」不等于「编进去了」。
+        "icons/wifi_icon.c"
         "fonts/ui_font_20.c"
         "fonts/ui_font_28.c"
         "fonts/ui_font_48.c"

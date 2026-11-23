@@ -30,7 +30,7 @@ int main(void)
         t_eq_int(s9p0.pages, 2, "9 张 2 页");
         t_eq_int(s9p0.per_page, 5, "第 1 页满 5 格");
         t_eq_int(s9p1.first, 5, "第 2 页从第 5 张开始");
-        t_eq_int(s9p1.per_page, 4, "第 2 页 4 格（左对齐）");
+        t_eq_int(s9p1.per_page, 4, "第 2 页 4 格（整组居中，x0=80）");
         t_eq_int(s9p0.strip_y, 384, "条带顶边 = 480 - 96");
         t_eq_int(s9p0.cell_w, 160, "格宽 800/5");
         t_eq_int(s9p0.cell_h, 96, "格高 5:3");
@@ -39,73 +39,101 @@ int main(void)
     /* ================= 2. 点选：返回总下标 ================= */
     {
         /* 第 1 页每格的格心 */
-        t_eq_int(touch_policy_tap(&s9p0, 80, 432).index, 0, "第 1 格 → 0");
-        t_eq_int(touch_policy_tap(&s9p0, 240, 432).index, 1, "第 2 格 → 1");
-        t_eq_int(touch_policy_tap(&s9p0, 720, 432).index, 4, "第 5 格 → 4");
+        t_eq_int(touch_policy_tap(&s9p0, true, 80, 432).index, 0, "第 1 格 → 0");
+        t_eq_int(touch_policy_tap(&s9p0, true, 240, 432).index, 1, "第 2 格 → 1");
+        t_eq_int(touch_policy_tap(&s9p0, true, 720, 432).index, 4, "第 5 格 → 4");
 
         /* 第 2 页第 1 格必须是 5，不是 0：这是「页内下标 vs 总下标」的经典错 */
-        const touch_action_t a = touch_policy_tap(&s9p1, 80, 432);
+        const touch_action_t a = touch_policy_tap(&s9p1, true, 80, 432);
         t_eq_int(a.act, TOUCH_ACT_SELECT, "第 2 页格子可点");
         t_eq_int(a.index, 5, "第 2 页第 1 格 → 总下标 5（不是 0）");
-        t_eq_int(touch_policy_tap(&s9p1, 560, 432).index, 8, "第 2 页第 4 格 → 8");
+        t_eq_int(touch_policy_tap(&s9p1, true, 560, 432).index, 8, "第 2 页第 4 格 → 8");
     }
 
     /* ================= 3. 点选：不该响的地方一律 NONE ================= */
     {
-        t_eq_int(touch_policy_tap(&s9p0, 400, 200).act, TOUCH_ACT_NONE, "照片区点击不动");
-        t_eq_int(touch_policy_tap(&s9p0, -5, 432).act, TOUCH_ACT_NONE, "左边界外");
-        t_eq_int(touch_policy_tap(&s9p0, 400, 383).act, TOUCH_ACT_NONE, "条带上沿之上 1px");
-        t_eq_int(touch_policy_tap(&s9p0, 400, 479).act, TOUCH_ACT_SELECT, "条带最下一行仍有效");
+        t_eq_int(touch_policy_tap(&s9p0, true, 400, 200).act, TOUCH_ACT_NONE,
+                 "选择态点照片区不动（防止误触把整条撤掉）");
+        t_eq_int(touch_policy_tap(&s9p0, true, -5, 432).act, TOUCH_ACT_NONE, "左边界外");
+        t_eq_int(touch_policy_tap(&s9p0, true, 400, 383).act, TOUCH_ACT_NONE, "条带上沿之上 1px");
+        t_eq_int(touch_policy_tap(&s9p0, true, 400, 479).act, TOUCH_ACT_SELECT,
+                 "条带最下一行仍有效");
 
-        /* 最后一页只有 4 格：右侧 160px 空白不能顺延出第 5 张 */
-        t_eq_int(touch_policy_tap(&s9p1, 720, 432).act, TOUCH_ACT_NONE,
+        /* 最后一页只有 4 格（居中 80..719）：右侧 80px 空白不能顺延出第 5 张 */
+        t_eq_int(touch_policy_tap(&s9p1, true, 760, 432).act, TOUCH_ACT_NONE,
                  "末页右侧空白不算命中（否则会点出第 9 张）");
 
-        /* 单张/空：没有条就什么都点不到 */
+        /* 单张/空：没有条就什么都点不到，也召回不出东西 */
         const cand_strip_t one = strip_of(1, 0);
         const cand_strip_t zero = strip_of(0, 0);
-        t_eq_int(touch_policy_tap(&one, 80, 432).act, TOUCH_ACT_NONE, "单张不画条，点了也没有候选");
-        t_eq_int(touch_policy_tap(&zero, 80, 432).act, TOUCH_ACT_NONE, "无候选不响应");
-        t_eq_int(touch_policy_tap(NULL, 80, 432).act, TOUCH_ACT_NONE, "NULL 条不崩");
+        t_eq_int(touch_policy_tap(&one, true, 80, 432).act, TOUCH_ACT_NONE,
+                 "单张不画条，点了也没有候选");
+        t_eq_int(touch_policy_tap(&zero, true, 80, 432).act, TOUCH_ACT_NONE, "无候选不响应");
+        t_eq_int(touch_policy_tap(NULL, true, 80, 432).act, TOUCH_ACT_NONE, "NULL 条不崩");
+    }
+
+    /* ================= 3b. 观看态：轻触照片 = 召回，不是选图 =================
+     *
+     * 这一节钉的是最危险的一类回归：条子被隐藏后（selecting=false）若仍按
+     * 格子命中，用户点一下照片底部就会静悄悄换一张图，而屏幕上找不到任何原因。
+     */
+    {
+        /* 底部那 96px 条子没画，此刻它就是照片 → 召回 */
+        t_eq_int(touch_policy_tap(&s9p0, false, 80, 432).act, TOUCH_ACT_RECALL,
+                 "观看态点照片底部 → 召回（不是选中第 0 张）");
+        t_eq_int(touch_policy_tap(&s9p0, false, 400, 200).act, TOUCH_ACT_RECALL,
+                 "观看态点照片中部 → 召回");
+        t_eq_int(touch_policy_tap(&s9p0, false, 400, 432).act, TOUCH_ACT_RECALL,
+                 "观看态点条带原位置也是召回");
+
+        /* 没有候选时不能召回：begin 会被拒，屏上不该有任何反应 */
+        const cand_strip_t one = strip_of(1, 0);
+        t_eq_int(touch_policy_tap(&one, false, 400, 200).act, TOUCH_ACT_NONE,
+                 "只有 1 张：没有可召回的东西");
+        t_eq_int(touch_policy_tap(NULL, false, 400, 200).act, TOUCH_ACT_NONE, "NULL 条不崩");
     }
 
     /* ================= 4. 滑动翻页 ================= */
     {
-        const touch_action_t l = touch_policy_swipe(&s9p0, 600, 200, 300, 210);
+        const touch_action_t l = touch_policy_swipe(&s9p0, true, 600, 200, 300, 210);
         t_eq_int(l.act, TOUCH_ACT_PAGE_NEXT, "左滑 → 下一页");
 
-        const touch_action_t r = touch_policy_swipe(&s9p1, 300, 200, 600, 210);
+        const touch_action_t r = touch_policy_swipe(&s9p1, true, 300, 200, 600, 210);
         t_eq_int(r.act, TOUCH_ACT_PAGE_PREV, "右滑 → 上一页");
 
         /* 阈值：48px 才算 */
-        t_eq_int(touch_policy_swipe(&s9p0, 600, 200, 560, 200).act, TOUCH_ACT_NONE,
+        t_eq_int(touch_policy_swipe(&s9p0, true, 600, 200, 560, 200).act, TOUCH_ACT_NONE,
                  "位移 40px 不足阈值");
-        t_eq_int(touch_policy_swipe(&s9p0, 600, 200, 552, 200).act, TOUCH_ACT_PAGE_NEXT,
+        t_eq_int(touch_policy_swipe(&s9p0, true, 600, 200, 552, 200).act, TOUCH_ACT_PAGE_NEXT,
                  "位移 48px 正好达阈值");
     }
 
     /* ================= 5. 滑动：不该翻的情形 ================= */
     {
+        /* 观看态一律不翻：相框不该被「擦一下屏幕」换掉照片 */
+        t_eq_int(touch_policy_swipe(&s9p0, false, 600, 200, 300, 210).act, TOUCH_ACT_NONE,
+                 "观看态左滑不翻页");
+
         /* 偏竖直：dx=60 dy=100，2*ady > adx */
-        t_eq_int(touch_policy_swipe(&s9p0, 400, 100, 460, 200).act, TOUCH_ACT_NONE,
+        t_eq_int(touch_policy_swipe(&s9p0, true, 400, 100, 460, 200).act, TOUCH_ACT_NONE,
                  "偏竖直不翻页");
         /* 45° 边界：dx=100 dy=50 → 2*50 == 100，不算超过，仍翻 */
-        t_eq_int(touch_policy_swipe(&s9p0, 400, 100, 300, 150).act, TOUCH_ACT_PAGE_NEXT,
+        t_eq_int(touch_policy_swipe(&s9p0, true, 400, 100, 300, 150).act, TOUCH_ACT_PAGE_NEXT,
                  "45° 以内仍算水平滑动");
 
         /* 起点落在候选条上：那是点选区，误触不该把条子翻走 */
-        t_eq_int(touch_policy_swipe(&s9p0, 700, 430, 200, 430).act, TOUCH_ACT_NONE,
+        t_eq_int(touch_policy_swipe(&s9p0, true, 700, 430, 200, 430).act, TOUCH_ACT_NONE,
                  "从候选条上起手的横滑不翻页");
 
         /* 只有一页：发了动作也翻不动，等于让用户以为卡住 */
         const cand_strip_t s5 = strip_of(5, 0);
-        t_eq_int(touch_policy_swipe(&s5, 600, 200, 300, 200).act, TOUCH_ACT_NONE,
+        t_eq_int(touch_policy_swipe(&s5, true, 600, 200, 300, 200).act, TOUCH_ACT_NONE,
                  "只有一页不产生翻页动作");
 
         const cand_strip_t one = strip_of(1, 0);
-        t_eq_int(touch_policy_swipe(&one, 600, 200, 300, 200).act, TOUCH_ACT_NONE,
+        t_eq_int(touch_policy_swipe(&one, true, 600, 200, 300, 200).act, TOUCH_ACT_NONE,
                  "无条时不翻页");
-        t_eq_int(touch_policy_swipe(NULL, 600, 200, 300, 200).act, TOUCH_ACT_NONE,
+        t_eq_int(touch_policy_swipe(NULL, true, 600, 200, 300, 200).act, TOUCH_ACT_NONE,
                  "NULL 条不崩");
     }
 
@@ -113,11 +141,11 @@ int main(void)
     {
         /* 模拟：第 1 页左滑到第 2 页，然后点第 3 格 */
         cand_strip_t cur = s9p0;
-        const touch_action_t sw = touch_policy_swipe(&cur, 600, 200, 300, 200);
+        const touch_action_t sw = touch_policy_swipe(&cur, true, 600, 200, 300, 200);
         t_eq_int(sw.act, TOUCH_ACT_PAGE_NEXT, "翻到下一页");
 
         cur = strip_of(9, 1);
-        t_eq_int(touch_policy_tap(&cur, 400, 432).index, 7, "第 2 页第 3 格 → 总下标 7");
+        t_eq_int(touch_policy_tap(&cur, true, 400, 432).index, 7, "第 2 页第 3 格 → 总下标 7");
     }
 
     /* ================= 7. 麦克风角标的命中（与 display 同一份几何） =================
@@ -162,6 +190,40 @@ int main(void)
         /* 极端小屏：装不下就不可点，且不返回负坐标导致的假命中 */
         t_true(!touch_policy_mic_badge(40, 40, 0, 0), "小屏角标不可点");
         t_true(!touch_policy_mic_badge(0, 0, 756, 44), "0×0 屏不命中");
+    }
+
+    /* ================= 长按（设备端解绑的唯一入口） ================= */
+    {
+        const int16_t x = 400;
+        const int16_t y = 240;
+
+        t_eq_int(touch_policy_hold(0, x, y, x, y), TOUCH_HOLD_NONE, "0ms：无任何反馈");
+        t_eq_int(touch_policy_hold(TOUCH_HOLD_HINT_MS - 1, x, y, x, y), TOUCH_HOLD_NONE,
+                 "1.2s 之前不提示（普通点按不该闪横条）");
+        t_eq_int(touch_policy_hold(TOUCH_HOLD_HINT_MS, x, y, x, y), TOUCH_HOLD_HINT,
+                 "满 1.2s 出「继续按住」");
+        t_eq_int(touch_policy_hold(TOUCH_HOLD_FIRE_MS - 1, x, y, x, y), TOUCH_HOLD_HINT,
+                 "3s 之前仍只是提示");
+        t_eq_int(touch_policy_hold(TOUCH_HOLD_FIRE_MS, x, y, x, y), TOUCH_HOLD_FIRE,
+                 "满 3s 请求弹确认框");
+
+        /* 位移优先级高于时长：手指移开就不该在那一帧弹出解绑框。
+         * 这条钉的是「按住候选条再滑走」——判成长按的话，用户翻页翻到一半
+         * 会突然看到不可撤销的弹窗。 */
+        t_eq_int(touch_policy_hold(TOUCH_HOLD_FIRE_MS, x, y, (int16_t)(x + TOUCH_HOLD_SLOP_PX + 1), y),
+                 TOUCH_HOLD_NONE, "右移超阈值不算按住");
+        t_eq_int(touch_policy_hold(TOUCH_HOLD_FIRE_MS, x, y, x, (int16_t)(y + TOUCH_HOLD_SLOP_PX + 1)),
+                 TOUCH_HOLD_NONE, "下移超阈值不算按住");
+        t_eq_int(touch_policy_hold(TOUCH_HOLD_FIRE_MS, x, y, (int16_t)(x - TOUCH_HOLD_SLOP_PX), y),
+                 TOUCH_HOLD_FIRE, "恰好等于阈值仍算按住（边界含在内）");
+
+        /* 确认弹窗命中：触摸层只问「这个坐标意味着什么」，几何归 ui_geom */
+        const cand_rect_t ok = ui_confirm_btn_rect(CAND_PANEL_W, CAND_PANEL_H, UI_CONFIRM_HIT_OK);
+        t_eq_int(touch_policy_confirm(CAND_PANEL_W, CAND_PANEL_H,
+                                      (int16_t)(ok.x + ok.w / 2), (int16_t)(ok.y + ok.h / 2)),
+                 UI_CONFIRM_HIT_OK, "确认键中心 → 解除");
+        t_eq_int(touch_policy_confirm(CAND_PANEL_W, CAND_PANEL_H, 10, 10),
+                 UI_CONFIRM_HIT_NONE, "屏幕左上角 → 不命中");
     }
 
     return t_summary();

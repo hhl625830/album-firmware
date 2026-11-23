@@ -23,6 +23,7 @@
 
 #include "esp_crt_bundle.h"
 #include "esp_http_client.h"
+#include "esp_system.h" /* esp_restart：解绑的最后一步 */
 #include "nvs_flash.h"
 
 #include "app_core.h"
@@ -60,6 +61,15 @@ static char             s_cur_asset[CE_ASSET_ID_MAX]; /* 已钉住的照片，�
  * 所以回调只记账 + 叫醒 photo 任务，真正的取图在任务里做。
  */
 static volatile int16_t s_pending_select = -1;
+
+/**
+ * 解绑请求（用户在确认弹窗上点了「解除」）。
+ *
+ * 与 s_pending_select 同一个理由：事件回调不能做阻塞事（这里要做一次 HTTP
+ * 通知 + 全缓存清空 + NVS 擦除），所以回调只置位 + 叫醒任务。
+ * 用 __atomic 而不是普通 bool：写者（分发任务）与读者（photo 任务）在不同核上。
+ */
+static bool s_unbind_requested;
 
 /* ------------------------------------------------------------------ pending */
 
@@ -862,11 +872,52 @@ static const char *act_name(ce_action_t a)
     }
 }
 
+/* ------------------------------------------------------------------ 解绑 */
+
+/**
+ * 设备端解绑（长按 → 弹窗确认 → 这里执行）。
+ *
+ * 顺序不是随便排的：
+ *   1. 先通知服务端 —— 本地凭据一旦清掉，设备再也没法证明「这台就是我」，
+ *      服务端那台相框会永远留在家里的设备列表里（幽灵设备），
+ *      原主人点它下发命令永远没人执行，也永远不知道它已经不在了；
+ *   2. 清照片缓存 —— 旧户的照片不该留给下一个主人，也不该在重新配对后
+ *      被 photo_restore_last() 恢复上屏（串户）；
+ *   3. 弃凭据 —— 此后 net_is_paired() 为假，重启即落配对页；
+ *   4. 重启 —— **保留 Wi-Fi**：用户换的只是「家庭」，不是「网络」，
+ *      让他再输一次 Wi-Fi 密码是没必要的惩罚。
+ */
+static void run_unbind_local(void)
+{
+    __atomic_store_n(&s_unbind_requested, false, __ATOMIC_RELEASE);
+    APP_LOGW(TAG, "unbind_begin", "device=%.8s", net_device_id());
+
+    const app_err_t nerr = net_self_unbind();      /* best-effort，失败也继续 */
+    const app_err_t perr = cache_purge_household();
+    (void)app_state_set_current_asset("");         /* 屏上那张已经不存在了 */
+    const app_err_t cerr = net_clear_credentials();
+
+    APP_LOGW(TAG, "unbind_done", "net=%d purge=%d cred=%d", (int)nerr, (int)perr, (int)cerr);
+
+    /* 给日志与 NVS 落盘留时间：重启前掉电最容易丢的就是刚 commit 的那几个 key，
+     * 而这里恰好是「清了却还在」后果最重的一处 —— 第二个人还能拿旧凭据刷图 */
+    vTaskDelay(pdMS_TO_TICKS(500));
+    esp_restart();
+}
+
 static void photo_task(void *arg)
 {
     (void)arg;
 
     for (;;) {
+        /* 解绑优先于一切：它是一次**不可撤销**的用户动作，屏幕上已经写着
+         * 「正在解除绑定」。此时还在跑 pending / 下载 只会让用户多等几秒，
+         * 甚至在下到一半时把文件写进即将被清掉的缓存里。 */
+        if (__atomic_load_n(&s_unbind_requested, __ATOMIC_ACQUIRE)) {
+            run_unbind_local();
+            /* run_unbind_local() 末尾会重启，走不到这里 */
+        }
+
         uint32_t sleep_ms = CE_POLL_INTERVAL_MS;
         const ce_action_t act = cmd_exec_next(&s_exec, app_core_uptime_ms(), &sleep_ms);
 
@@ -919,6 +970,24 @@ static void on_event(const app_event_t *ev, void *ctx)
     (void)app_task_notify(APP_TASK_PHOTO);
 }
 
+/**
+ * 解绑确认。第二个订阅者（第一个是 ui_model，它只管屏幕）：
+ * 「屏幕说什么」与「设备做什么」分属两个域，让 ui_model 去调网络会把
+ * 「事件 → 语义」变成「事件 → 动作」，那条边界一旦破，渲染层就会开始联网。
+ */
+static void on_unbind(const app_event_t *ev, void *ctx)
+{
+    (void)ctx;
+    if (ev == NULL || ev->id != EV_UI_UNBIND_CHOICE) {
+        return;
+    }
+    if (ev->len == 0 || ev->p.raw[0] == 0) {
+        return; /* 取消：设备侧什么都不用做，ui_model 自己会退回上一页 */
+    }
+    __atomic_store_n(&s_unbind_requested, true, __ATOMIC_RELEASE);
+    (void)app_task_notify(APP_TASK_PHOTO);
+}
+
 /* -------------------------------------------------------------------- 对外 */
 
 app_err_t photo_init(void)
@@ -952,6 +1021,9 @@ app_err_t photo_init(void)
     }
     if (app_event_subscribe(EV_UI_SELECT, on_select, NULL) != APP_OK) {
         APP_LOGW(TAG, "subscribe_fail", "event=ui_select");
+    }
+    if (app_event_subscribe(EV_UI_UNBIND_CHOICE, on_unbind, NULL) != APP_OK) {
+        APP_LOGW(TAG, "subscribe_fail", "event=unbind_choice");
     }
     /* 检索一轮：START / NOT_FOUND / DEGRADED 也订阅 —— 它们都意味着
      * 「上一轮的候选作废」，不订阅就会继续为一批已经不存在的候选下缩略图 */

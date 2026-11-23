@@ -34,7 +34,8 @@ typedef enum {
     DISP_MAIN_PHOTO,    /* 照片铺满 800x480（占位图与真图同布局） */
     DISP_MAIN_NOTICE,   /* 大字提示：听 / 查 / 没找到 / 配网 / 故障 */
     DISP_MAIN_OTA,      /* 进度环 + 百分比 */
-    DISP_MAIN_PAIR      /* 6 格配对码 + 屏幕键盘 */
+    DISP_MAIN_PAIR,     /* 6 格配对码 + 屏幕键盘 */
+    DISP_MAIN_CONFIRM   /* 确认弹窗（解除绑定）：面板 + 取消/解除两个按钮 */
 } disp_main_t;
 
 /**
@@ -82,7 +83,11 @@ enum {
 typedef enum {
     DISP_STRIP_NONE = 0,   /* 无横条 */
     DISP_STRIP_MUTE,       /* 麦克风已关闭 · 点右上角开启 */
-    DISP_STRIP_MIC_FAULT   /* 麦克风不可用 · 请重启相框 */
+    DISP_STRIP_MIC_FAULT,  /* 麦克风不可用 · 请重启相框 */
+    /* 长按进度（v1.2）：用户按住屏幕满 1.2s 就出现，松手即消失。
+     * 优先级最高 —— 它是**对用户正在做的动作**的即时回应，被「麦克风已关闭」
+     * 顶掉的话，用户会以为长按没生效而松手。 */
+    DISP_STRIP_UNBIND
 } disp_strip_t;
 
 /*
@@ -95,6 +100,9 @@ typedef enum {
  */
 #define DISP_STR_MUTE      "麦克风已关闭 · 点右上角开启"
 #define DISP_STR_MIC_FAULT "麦克风不可用 · 请重启相框"
+/* 长按提示。用户不可能"猜到"相框支持长按，所以这一句只起「你已经按对了一半」的作用：
+ * 说清**还要继续按**，而不是解释长按能干什么（那由弹窗说）。 */
+#define DISP_STR_UNBIND    "继续按住 · 3 秒后解除绑定"
 /* 降级角标文案（PRD §6 #12：角标，不是正文）。设计文件表里只说「两个文案宏」，
  * 这条是同一张 PRD 文案表第 12 行的落地，取名与前两条同族，T03 不必再自造字面量。 */
 #define DISP_STR_DEGRADED  "结果可能不准"
@@ -118,6 +126,15 @@ typedef struct {
     bool         show_progress; /* 百分比数字；进度环由 main==OTA 决定 */
     uint8_t      progress;      /* 0~100 */
     uint8_t      entry_len;     /* 0~6，仅 main==PAIR 有意义 */
+    /**
+     * 已输入的码字符（'\0' 结尾）。仅 main==PAIR 有意义。
+     *
+     * 只给 entry_len 时渲染层只能把格子涂成实心白块 —— 用户输了 1 还是 9 完全一样，
+     * 输错一位也无从核对。码字符必须进帧，因为渲染层不许反查 pair_flow（分层红线）。
+     * ⚠️ 必须进 disp_frame_equal()：否则第 2 位和第 3 位字符不同、位数相同时
+     * 帧比较判定「无变化」，屏上停在上一个数字。
+     */
+    char         entry[UI_MODEL_ENTRY_MAX + 1];
     /**
      * 候选缩略图条。只有照片画面上才出现，且张数 >1 才出现 ——
      * 单张结果直接铺满，屏幕上放一条只有一个格子的条子只会让人以为能点。
@@ -158,6 +175,14 @@ typedef struct {
     bool    first_frame; /* 首帧已画完：背光只在之后点亮，避免上电花屏 */
     bool    led_enabled; /* 辅助灯总开关（夜间/隐私可关） */
     uint8_t cand_page;   /* app_cand_page() 的现读值；无条时忽略 */
+    /**
+     * 选择态（`app_cand_selecting()` 的现读值）。
+     *
+     * 条子出不出现由「意图」决定而不是「有几张」：只按张数判，
+     * 搜过一次之后条子就再也不会退场（点选不退、无人再搜就永远遮着底部 1/5）。
+     * 放 env 而不是快照：它和 cand_page 一样是渲染输入，不是业务数据。
+     */
+    bool cand_selecting;
 } disp_env_t;
 
 /**
