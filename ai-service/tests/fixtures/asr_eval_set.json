@@ -1,0 +1,139 @@
+{
+  "_comment": "ai-service ASR 端到端的离线评测集（域 B）。每条用例指定 mock 供应商的识别结果 mock_text，断言 /asr/transcribe 返回的 text 形状。这里**只评测 ai-service 自己负责的那一段**：b64 解码 → WAV 校验 → gateway → 短文本判空。谁截断、谁做同义词、谁判 not_found 都不在这里 —— 64 字截断在后端 voice.service.ts（clampTranscript），标点归一与 2-gram 在后端 lexical.ts。把职责划清，才能回答「这条用例红了该改哪一层」。expect_text_nonempty=false 的用例表示 ai-service 应把识别结果判为「没听清」并返回空串（阈值 MIN_TEXT_CHARS=2，与后端 countChars<2 同口径）。",
+  "_kinds": {
+    "ok": "正常一句话：应原样返回（只做首尾 strip）",
+    "empty": "空串或纯空白：应返回空串",
+    "single": "单字符（1 个码点，含 emoji）：应返回空串",
+    "long": "≥120 字长句：ai-service **不截断**，原样返回；截断是后端职责",
+    "punct": "纯标点：当前实现不做标点过滤 → 如实返回原文（见 note）",
+    "mixed": "中英数字混排：不得被任何归一化裁剪或转写"
+  },
+  "cases": [
+    {
+      "id": "a01",
+      "kind": "ok",
+      "mock_text": "找一下去年在海边拍的照片",
+      "expect_text_nonempty": true,
+      "note": "最典型的语音检索原话"
+    },
+    {
+      "id": "a02",
+      "kind": "ok",
+      "mock_text": "帮我找猫的照片",
+      "expect_text_nonempty": true,
+      "note": "短句：2 个字以上必须放行，不能被误判成没听清"
+    },
+    {
+      "id": "a03",
+      "kind": "ok",
+      "mock_text": "播放过年时候的烟花照片",
+      "expect_text_nonempty": true,
+      "note": "12 字；ai-service 不关心语义，只保证文本完整"
+    },
+    {
+      "id": "a04",
+      "kind": "empty",
+      "mock_text": "",
+      "expect_text_nonempty": false,
+      "note": "用户没说话：200 + text='' + confidence=0（不是 4xx）"
+    },
+    {
+      "id": "a05",
+      "kind": "empty",
+      "mock_text": "   ",
+      "expect_text_nonempty": false,
+      "note": "纯空格：strip 后为空，必须与空串同构"
+    },
+    {
+      "id": "a06",
+      "kind": "empty",
+      "mock_text": "\n\t ",
+      "expect_text_nonempty": false,
+      "note": "空白控制字符：strip 后为空（供应商常返回这种「看起来有内容」的串）"
+    },
+    {
+      "id": "a07",
+      "kind": "single",
+      "mock_text": "嗯",
+      "expect_text_nonempty": false,
+      "note": "单字语气词：len<2 → 空，与后端同口径"
+    },
+    {
+      "id": "a08",
+      "kind": "single",
+      "mock_text": "好",
+      "expect_text_nonempty": false,
+      "note": "单字：3 个 UTF-8 字节但只有 1 个码点 —— 按码点判，不按字节判"
+    },
+    {
+      "id": "a09",
+      "kind": "single",
+      "mock_text": "a",
+      "expect_text_nonempty": false,
+      "note": "单个 ASCII 字母"
+    },
+    {
+      "id": "a10",
+      "kind": "single",
+      "mock_text": "😀",
+      "expect_text_nonempty": false,
+      "note": "单个 4 字节 emoji：1 个码点 → 空；若按字节判会得到 4 被放行"
+    },
+    {
+      "id": "a11",
+      "kind": "long",
+      "mock_text": "那天下午我们一家人开车去郊外的湖边野餐带了帐篷和很多好吃的还有水果饮料和小零食孩子们在草地上跑来跑去放风筝和吹泡泡大人们坐在湖边聊天拍照说笑太阳快落山的时候我们一起收拾东西慢慢开车回家路上还在便利店买了冰淇淋和热咖啡还有一大袋橘子分给大家吃",
+      "expect_text_nonempty": true,
+      "note": "120 个中文字：ai-service 不截断（截断在后端 clampTranscript，64 字）"
+    },
+    {
+      "id": "a12",
+      "kind": "long",
+      "mock_text": "play the guitar in the living room and sing a happy birthday song together with grandparents and cousins and then cut the big chocolate cake and take many photos together before the candles melt",
+      "expect_text_nonempty": true,
+      "note": "194 个 ASCII 字符：英文不按词截断，也不做大小写归一（归一在检索侧）"
+    },
+    {
+      "id": "a13",
+      "kind": "punct",
+      "mock_text": "。。。",
+      "expect_text_nonempty": true,
+      "note": "**已知行为，不是期望**：ai-service 只判长度不判内容，3 个标点码点 ≥2 → 原样返回。标点归一是后端 lexical.normalize 的职责（服务边界见 test_asr_eval.py 的分工说明）"
+    },
+    {
+      "id": "a14",
+      "kind": "punct",
+      "mock_text": "!!!???",
+      "expect_text_nonempty": true,
+      "note": "与 a13 同一行为，换成 ASCII 标点，证明不是「中文标点特例」"
+    },
+    {
+      "id": "a15",
+      "kind": "punct",
+      "mock_text": "，。！？、；：",
+      "expect_text_nonempty": true,
+      "note": "7 个全角标点：同样原样返回；是否该在这一层判空属产品口径变更，需另开需求"
+    },
+    {
+      "id": "a16",
+      "kind": "mixed",
+      "mock_text": "你好 hello 世界 2024",
+      "expect_text_nonempty": true,
+      "note": "中英数字混排 + 词间空格：只 strip 首尾，内部空格必须保留原样"
+    },
+    {
+      "id": "a17",
+      "kind": "mixed",
+      "mock_text": "在 teamLab 看展拍了 200 张照片",
+      "expect_text_nonempty": true,
+      "note": "品牌名 + 数字：不得做任何「纠正」"
+    },
+    {
+      "id": "a18",
+      "kind": "mixed",
+      "mock_text": "播放 Hello World 这首歌",
+      "expect_text_nonempty": true,
+      "note": "以英文词开头，验证首尾 strip 不会吃掉必需内容"
+    }
+  ]
+}
