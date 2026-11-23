@@ -1,9 +1,0 @@
-{
-  "navigationBarTitleText": "全部照片",
-  "enablePullDownRefresh": true,
-  "backgroundTextStyle": "dark",
-  "onReachBottomDistance": 120,
-  "usingComponents": {
-    "privacy-sheet": "/components/privacy-sheet/privacy-sheet"
-  }
-}

@@ -1,8 +1,0 @@
-{
-  "navigationBarTitleText": "相框",
-  "enablePullDownRefresh": true,
-  "backgroundTextStyle": "dark",
-  "usingComponents": {
-    "privacy-sheet": "/components/privacy-sheet/privacy-sheet"
-  }
-}

@@ -1,7 +1,0 @@
-{
-  "navigationBarTitleText": "连接相框",
-  "backgroundTextStyle": "dark",
-  "usingComponents": {
-    "privacy-sheet": "/components/privacy-sheet/privacy-sheet"
-  }
-}
