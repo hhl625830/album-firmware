@@ -1,0 +1,60 @@
+%% 语义检索 —— 程序调用流程（对应设计文档 §四）
+%% 两条入口：小程序文字检索、设备语音检索；均含降级分支。
+
+%% ============ 4.1 小程序文字检索 ============
+sequenceDiagram
+    autonumber
+    participant U as 小程序
+    participant C as ConversationController<br/>(SessionGuard)
+    participant V as ConversationService.run
+    participant S as SearchService
+    participant L as lexical.ts
+    participant E as EmbeddingClient
+    participant A as ai-service /search/query
+    participant D as Db (assets + asset_index)
+    participant T as StorageService
+
+    U->>C: POST /v1/dialog/query {text, top_k}
+    C->>V: query(householdId, userId, text, topK)
+    V->>S: search(householdId, text, topK)
+    S->>S: effectiveTopK = min(topK, 9); normalize(text)
+
+    alt INDEX_MODE=mock
+        S->>D: SELECT a.id, a.created_at, COALESCE(ai.search_text, demoTextFor(a.content_sha256))
+        D-->>S: rows (户过滤 + verified + ready + deleted_at IS NULL)
+        S->>L: rank(queryTokens, rows)
+        L-->>S: hits (score>0), engine=mock-lexical
+    else INDEX_MODE=real + SEARCH_ENGINE=hybrid
+        S->>E: embedQuery(text, householdId, requestId)
+        E->>A: POST /search/query {text, household_id, top_k}
+        A->>A: EmbeddingGateway: metering→breaker→provider→charge
+        alt ai-service 正常
+            A-->>E: {vector[512], provider, ms}
+            E-->>S: vector
+            S->>D: SELECT id, embedding, created_at FROM asset_index JOIN assets (户/ready)
+            D-->>S: rows
+            S->>S: cosine(queryVec, row.embedding) → 排序 → topK
+            alt 得分>0 的候选数 >= effectiveTopK
+                S->>S: engine=hybrid, degraded_from=null
+            else 召回不足
+                S->>L: 同批 rows 上重跑词面匹配
+                L-->>S: hits
+                S->>S: engine=keyword_fallback, degraded_from=hybrid
+            end
+        else 超时 / 5xx / 熔断 / 429
+            A-->>E: 504 / 502 / 502 / 429
+            E-->>S: throw ApiError
+            S->>D: SELECT 本户最近 ready 资产 LIMIT effectiveTopK
+            D-->>S: rows
+            S->>S: engine=recent_fallback, degraded_from=hybrid,<br/>score=0.3, low_confidence=true
+        end
+    end
+
+    S->>D: 白名单二次校验：按 household_id + 命中 id 重取 id/layers
+    D-->>S: 合法 id + L2 key
+    S->>T: presignGet(L2.key)（仅对白名单内的 key）
+    T-->>S: thumb_url
+    S-->>V: {status, items, engine, degraded_from}
+    V->>D: INSERT turns (user_id, text, modality, status, result, latency_ms)
+    V-->>C: {turn_id, engine, parsed:{top_k}, result:{status,items}, latency_ms, degraded_from}
+    C-->>U: 200

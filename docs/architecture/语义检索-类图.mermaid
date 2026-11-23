@@ -1,0 +1,156 @@
+%% 语义检索 —— 数据结构与服务类图（对应设计文档 §三）
+classDiagram
+    direction LR
+
+    class SearchHit {
+        +string asset_id
+        +number score
+        +boolean low_confidence
+        +string thumb_url
+    }
+    class SearchResult {
+        +string status
+        +SearchHit[] items
+        +string engine
+        +string degraded_from
+    }
+    class SearchConfig {
+        +string index_mode
+        +string search_engine
+        +number effective_top_k
+    }
+    class SearchOrigin {
+        +string user_id
+        +string device_id
+    }
+    class EngineEnum {
+        <<enumeration>> MOCK_LEXICAL HYBRID KEYWORD_FALLBACK RECENT_FALLBACK
+    }
+    class DegradedEnum {
+        <<enumeration>> NULL HYBRID
+    }
+
+    class ConversationService {
+        +query(householdId, userId, text, topK, modality) SearchResult
+        +queryFromDevice(householdId, deviceId, text, topK, modality) SearchResult
+        -run(householdId, origin, text, topK, modality) object
+        +turn(householdId, turnId) object
+    }
+    class SearchService {
+        -Db db
+        -EmbeddingClient embedder
+        -StorageService storage
+        -SearchConfig config
+        +search(householdId, text, topK) SearchResult
+        -lexicalSearch(householdId, text, k) SearchHit[]
+        -hybridSearch(householdId, text, k) SearchResult
+        -recentFallback(householdId, k) SearchHit[]
+        -whitelist(householdId, ids) Map
+    }
+    class LexicalMatcher {
+        <<module>> normalize(text) string
+        tokenize(text) string[]
+        score(tokens, searchText) number
+        rank(tokens, rows, k) SearchHit[]
+    }
+    class Vocab {
+        <<module>> STOPWORDS SYNONYMS DEMO_VOCAB
+        demoTextFor(sha256) string
+    }
+    class EmbeddingClient {
+        -string baseUrl
+        -number timeoutMs
+        -CircuitState breaker
+        +embedQuery(text, householdId, requestId) EmbeddingResult
+        -allow() boolean
+        -recordFailure() void
+    }
+    class IndexerService {
+        -Db db
+        -EmbeddingClient embedder
+        +scanOnce() void
+        -processRow(row) void
+    }
+    class AssetService {
+        +confirm(householdId, assetId, input) object
+        +reindex(householdId, assetId) object
+    }
+    class AssetIndexRow {
+        +uuid asset_id
+        +uuid household_id
+        +string search_text
+        +float[] embedding
+        +string index_version
+        +string source
+    }
+
+    class SearchQueryRequest {
+        +string text
+        +string household_id
+        +string request_id
+        +int top_k
+    }
+    class SearchQueryResponse {
+        +float[] vector
+        +int dim
+        +string provider
+        +int ms
+    }
+    class SearchServicePy {
+        -EmbeddingGateway gateway
+        +embed(req SearchQueryRequest) SearchQueryResponse
+    }
+    class EmbeddingGateway {
+        -EmbeddingProvider[] providers
+        -Metering metering
+        -CircuitBreaker breaker
+        +embed(text, householdId) EmbeddingResult
+    }
+    class EmbeddingProvider {
+        <<interface>> +string name
+        +embed(text, timeout_s) EmbeddingResult
+    }
+    class MockEmbeddingProvider {
+        +string name
+        +embed(text, timeout_s) EmbeddingResult
+    }
+    class OpenAICompatEmbeddingProvider {
+        +string name
+        +embed(text, timeout_s) EmbeddingResult
+    }
+    class EmbeddingResult {
+        +float[] vector
+        +string provider
+        +int ms
+    }
+    class SearchSettings {
+        +string provider
+        +int embed_dim
+        +string base_url
+        +string api_key
+        +string model
+        +int timeout_ms
+    }
+
+    ConversationService --> SearchService : run() 委托
+    ConversationService --> VoiceService : 复用实例
+    SearchService --> LexicalMatcher : mock / keyword_fallback
+    SearchService --> EmbeddingClient : hybrid 唯一出网口
+    SearchService --> AssetIndexRow : 读 search_text / embedding
+    SearchService --> SearchHit : 产出
+    SearchHit --> SearchResult : 组成
+    SearchResult --> EngineEnum : engine
+    SearchResult --> DegradedEnum : degraded_from
+    Vocab --> LexicalMatcher : 停用词/同义词/兜底
+    IndexerService --> EmbeddingClient : 文本向量化
+    IndexerService --> AssetIndexRow : upsert embedding
+    AssetService --> AssetIndexRow : reindex 触发重置
+    EmbeddingClient --> SearchQueryRequest : 发送
+    EmbeddingClient <.. SearchQueryResponse : 接收
+    SearchServicePy --> EmbeddingGateway : embed()
+    SearchServicePy --> SearchQueryResponse : 产出
+    EmbeddingGateway --> EmbeddingProvider : 主备/重试
+    EmbeddingProvider <|.. MockEmbeddingProvider
+    EmbeddingProvider <|.. OpenAICompatEmbeddingProvider
+    EmbeddingProvider --> EmbeddingResult : 产出
+    SearchSettings --> EmbeddingGateway : 配置
