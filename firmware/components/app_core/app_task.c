@@ -1,7 +1,7 @@
 /**
  * app_task.c — 固件任务表实现（技术方案 §4.2.2）
  *
- * 表是不可变的：所有核/优先级/栈的争议都在这 12 行里解决，代码里不再出现魔数。
+ * 表是不可变的：所有核/优先级/栈的争议都在这张表里解决，代码里不再出现魔数。
  * 优先级选择的依据只有一条 —— 谁错过期限会被人看见。音频错过 20ms 会断音，排最高；
  * OTA 错过一秒钟没人知道，排最低，好让它被任何前台工作自然抢占。
  */
@@ -67,6 +67,9 @@ static const app_task_desc_t s_tasks[APP_TASK_MAX] = {
     { APP_TASK_PAIR,       "pair",       0,  4,  4096, false, false, "输入→配对结果 ≤1 次往返" },
     { APP_TASK_TELEMETRY,  "telemetry",  0,  3,  4096, false, false, "60s 周期，允许丢一拍" },
     { APP_TASK_OTA,        "ota",        0,  2,  8192, false, false, "无期限（后台）" },
+    /* 只创建一次：on_pair_bound() 收到 EV_PAIR_BOUND 后延时 2s 重启回收 BLE 栈。
+     * 栈 2048 是这条一次性任务的最小可用值；低优先级 1 保证它不抢 ota 之外任何前台工作。 */
+    { APP_TASK_PAIR_REBOOT,"pair_reboot",0,  1,  2048, false, false, "绑定回执后 2s 内重启" },
 };
 
 static TaskHandle_t s_handles[APP_TASK_MAX];
@@ -122,7 +125,7 @@ app_err_t app_task_check_table(void)
         }
     }
 
-    APP_LOGI(TAG, "task_table_ok", "count=%d rt=5 bg=7", (int)APP_TASK_MAX);
+    APP_LOGI(TAG, "task_table_ok", "count=%d rt=5 bg=8", (int)APP_TASK_MAX);
     return APP_OK;
 }
 

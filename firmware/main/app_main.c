@@ -11,12 +11,16 @@
 #include "esp_heap_caps.h"
 #include "esp_idf_version.h"
 #include "esp_psram.h"
+#include "esp_system.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
 #include "nvs_flash.h"
 #include "sdkconfig.h"
 
 #include "app_core.h"
 
 #include "app_audio.h"
+#include "app_ble.h"
 #include "app_console.h"
 #include "app_display.h"
 #include "app_mqtt.h"
@@ -46,10 +50,69 @@ static void boot_banner(void)
 /* 非致命阶段：失败只降级，不阻断启动（屏幕是唯一强制载体） */
 static void stage(const char *name, app_err_t err)
 {
+    /* 内部 RAM 剩余量跟着每个阶段一起报：I2S DMA 描述符与大栈任务都只能落在
+     * 内部 RAM，缺内存时的表现是「某个外设莫名其妙初始化失败」，看错误码根本
+     * 指不到内存上。带上这个数，谁吃掉的、在哪一步吃掉的，一眼就分期。 */
+    const size_t inner = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+
     if (err == APP_OK) {
-        APP_LOGI(TAG, "stage_ok", "name=%s", name);
+        APP_LOGI(TAG, "stage_ok", "name=%s inner_free=%u", name, (unsigned)inner);
     } else {
-        APP_LOGW(TAG, "stage_degraded", "name=%s err=%d", name, (int)err);
+        APP_LOGW(TAG, "stage_degraded", "name=%s err=%d inner_free=%u", name, (int)err,
+                 (unsigned)inner);
+    }
+}
+
+/* ---- 配对成功之后：把蓝牙那 35KB 还回去 ----
+ *
+ * 在 need_ble 成立的那一轮启动里，蓝牙是「配网 + 配对」的必需品。配对一完成它就
+ * 没有任何用途了：换 Wi-Fi、换账号都要先解绑，而解绑会把设备打回未绑定态、重启，
+ * 蓝牙自然又开。
+ *
+ * 但 BLE 栈**没法在运行时卸载**：NimBLE 的 host 任务、GATT 表、控制器缓冲一旦起来
+ * 就退不回去（没有 teardown API）。所以回收只有一个手段 —— 重启一次。而这一次
+ * 重启是有收益的：
+ *   - 不重启：蓝牙常驻 35KB，语音那 32KB AFE 要等到下次上电才可能有位置；
+ *   - 重启后：立刻回到「已配置」档位，空间还给麦克风，稳态还少一路射频，
+ *     Wi-Fi 的 coex 抖动一起消失。
+ *
+ * 2 秒延迟是给两件事留时间：屏幕把「配对成功」亮出来（只闪一帧等于没看见），
+ * 以及手机收完最后一条 STATUS 通知。手机收到 BOUND 之后是自己去 /households/me
+ * 复核的，那条请求走云端，不看这台设备的蓝牙还在不在。
+ */
+#define PAIR_REBOOT_DELAY_MS 2000
+
+/* 本轮启动是否带了蓝牙。只在装配层知道（need_ble），所以状态留在装配层 */
+static bool s_ble_boot;
+
+static void reboot_after_pair_task(void *arg)
+{
+    (void)arg;
+    vTaskDelay(pdMS_TO_TICKS(PAIR_REBOOT_DELAY_MS));
+    APP_LOGI(TAG, "reboot", "reason=pair_done,reclaim=ble");
+    esp_restart();
+}
+
+static void on_pair_bound(const app_event_t *ev, void *ctx)
+{
+    (void)ev;
+    (void)ctx;
+    /* 走 AP + 配对码兜底老路的机器没有蓝牙在跑，也就没有要还的资源：
+     * 白白重启一次只是让用户多等 3 秒开机动画，所以跳过。 */
+    if (!s_ble_boot) {
+        return;
+    }
+    /* 用一次性任务而不是就地 vTaskDelay：这个回调跑在**事件分发任务**里，
+     * 就地阻塞 2s 会让「配对成功」那一帧根本发不出去 —— 屏上卡在配对页两秒
+     * 然后黑掉重启，看起来像配对把设备搞崩了。 */
+    /* 必须走 app_task_create()：核/优先级/栈只在 app_task.c 表里定义（§4.2.2），
+     * 直接 xTaskCreate 会被 check_fw_rt.sh 拦下。重复事件（同一轮绑定回执重投）按
+     * 「已排程」处理，不当成错误。 */
+    const app_err_t err = app_task_create(APP_TASK_PAIR_REBOOT, reboot_after_pair_task, NULL);
+    if (err == APP_ERR_NO_MEM) {
+        APP_LOGW(TAG, "reboot_skip", "reason=no_mem");
+    } else if (err != APP_OK) {
+        APP_LOGW(TAG, "reboot_skip", "reason=already_scheduled err=%d", (int)err);
     }
 }
 
@@ -82,13 +145,18 @@ void app_main(void)
     stage("display", display_init());
     stage("touch", touch_init());
 
-    /* ---- 3. 网络 / 配对 / 音频 / 语音 ----
+    /* ---- 3. 控制台 ----
      * console 排在 net 之前：net_init() 若因没凭据直接返回，控制台仍然可用 ——
-     * 而「没凭据」正是最需要控制台的时刻。
+     * 而「没凭据」正是最需要控制台的时刻。 */
+    stage("console", console_init());
+
+    /* ---- 4. 网络 / 配对 ----
+     * 网络先起：它是所有联网功能的前提，而且**对内存形状不挑**（小块也能用），
+     * 起完之后才知道这台机器有没有完成设置 —— 下一步 BLE 开不开由它决定。
+     *
      * pair 紧跟 net 但**不依赖**它成功：未绑定时先把 6 位码输入页放出来（输入是
      * local 动作），提交那一步才需要网络。放在 net_init 内部的话，Wi-Fi 没配好
      * 就永远到不了那一行，屏幕上只剩一句「请配网」，没有任何可点的东西。 */
-    stage("console", console_init());
     /* net_init 无 Wi-Fi 凭据时返回 INVALID_STATE（不是整机失败）：此时起 SoftAP
      * 配网页，让手机连热点填账号密码。有凭据就跳过。 */
     const app_err_t net_err = net_init();
@@ -97,17 +165,66 @@ void app_main(void)
         stage("provision", net_provision_start());
     }
     stage("pair", net_pair_start());
-    stage("audio", audio_init());
-    stage("voice", voice_start());
 
-    /* ---- 4. 照片 / 命令通道 / 升级 ---- */
+    /* ---- 5. 蓝牙：按生命周期出场，不是常驻 ----
+     * 蓝牙控制器常驻要吃 **35KB 内部 RAM**，而 Wi-Fi 起来之后内部 RAM 只剩 71KB，
+     * 里面还得塞 I2S 的 DMA 描述符（必须落在 DMA 可达区）和 voice / photo 的
+     * 8~12KB **连续**栈。三样一起要就必然有人倒下 —— 实测症状是：
+     *   E i2s_common: i2s_alloc_dma_desc: allocate DMA buffer failed
+     *   E app_core:   event=task_fail name=voice stack=8192
+     * 错误码分别是 -301 / -2，两个都指不到内存，很容易误判成 codec 坏或蓝牙抢
+     * CPU。所以不能让他们共存，而要让它们**分时**存在。
+     *
+     * 分界点是「这台机器设置好没有」：配网/配对完成之前蓝牙是必需品，完成之后
+     * 它一点用都没有（换 Wi-Fi、换账号都从「解除绑定」重来，那时设备已经重启
+     * 回未绑定态，蓝牙自然又开了）。已绑定的机器因此把 35KB 整块还给麦克风与
+     * 语音，而且稳态下少一路射频，Wi-Fi 的 coex 抖动也一起消失。
+     *
+     * 仍然「排在 pair 之后」：广播名要用 SN（prov_ap_ssid 从它派生），状态回执
+     * 要订阅 EV_PAIR_BOUND / EV_PAIR_PROGRESS —— 订阅者先到位才不会漏掉「插电
+     * 那一刻就配对成功」这种极快路径。
+     * 失败不阻断：没有蓝牙时配网走 AP 老路，其余功能完全不受影响。 */
+    const bool need_ble = (net_err == APP_ERR_INVALID_STATE) || !net_is_paired();
+    s_ble_boot = need_ble;
+    if (need_ble) {
+        stage("ble", ble_init());
+        /* 订阅「配对成功 → 重启」：注册点必须在 ble_init 之前后都可以，但**不晚于
+         * 用户能配对**。放在这里是因为 s_ble_boot 刚好在这行赋值完毕。 */
+        if (app_event_subscribe(EV_PAIR_BOUND, on_pair_bound, NULL) != APP_OK) {
+            APP_LOGW(TAG, "subscribe_fail", "event=pair_bound hint=ble_will_stay");
+        }
+    } else {
+        APP_LOGI(TAG, "stage_skip", "name=ble reason=configured(状态：蓝牙已关闭，35KB 还给了麦克风)");
+    }
+
+    /* ---- 6. 音频 / 语音 / 照片 ----
+     * 语音（AFE + WakeNet）要一块 32KB 的内部 RAM，而这台机器开机只有 171KB，
+     * Wi-Fi 占 78KB、I2S 的 DMA 约 22KB、photo 栈 12KB —— 全加完只剩 5.5KB，
+     * 实测会直接 Load access fault 崩在 photo_init 前后。这不是调参能绕过去的：
+     * Wi-Fi 的 RX 缓冲已经是 STATIC_RX=2 / RX_BA_WIN=2 的极简配置了，剩下的都是
+     * 驱动固定开销。
+     *
+     * 所以 v1 不开语音：「用嘴找照片」这条入口改为只用文字。要恢复时把下面
+     * VOICE_ENABLED 改 1，并且**同时**把 BLE 或 Wi-Fi 缓冲预算腾出 32KB。
+     * 注意这不是退步 —— 加蓝牙之前 voice 就一直报 task_fail err=-2（8KB 连续栈
+     * 都拿不到），它从来没有真正跑起来过。 */
+#define VOICE_ENABLED 0
+
+    stage("audio", audio_init());
+#if VOICE_ENABLED
+    stage("voice", voice_start());
+#else
+    APP_LOGI(TAG, "stage_skip", "name=voice reason=内部RAM预算不足(-32KB)，见 app_main 注释");
+#endif
     stage("photo", photo_init());
+
+    /* ---- 7. 命令通道 / 升级 ---- */
     stage("mqtt", mqtt_start());
     stage("ota", ota_init());
 
     APP_LOGI(TAG, "assembly_done", "uptime_ms=%u", app_core_uptime_ms());
 
-    /* ---- 5. 首屏落在哪一页 ----
+    /* ---- 8. 首屏落在哪一页 ----
      * ui_model_init 把场景置成 BOOT，而「谁负责离开 BOOT」一直没有接上：已绑定的
      * 设备会永远停在启动页，屏幕上看起来就是开机卡住（此前被 OTA 的故障页误打误撞
      * 顶掉了，改成后台失败不上屏之后这个洞才露出来）。

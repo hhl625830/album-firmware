@@ -40,6 +40,10 @@ typedef enum {
     APP_TASK_PAIR,         /* 配对：6 位码输入 → claim → 凭据。配对成功后自行退出 */
     APP_TASK_TELEMETRY,    /* 60s 遥测摘要 */
     APP_TASK_OTA,          /* 双槽升级（最低优先级，任何前台工作都能抢占） */
+    /* 配对成功后延时重启：NimBLE 无法运行时卸载，只能重启把 35KB 内部 RAM 还给
+     * 语音/麦克风。一次性任务，跑完即 esp_restart()，不常驻。
+     * 优先级 1 排在 ota(2) 之后：此刻用户已在等开机，没有任何前台工作需要抢占。 */
+    APP_TASK_PAIR_REBOOT,
     APP_TASK_MAX
 } app_task_id_t;
 
