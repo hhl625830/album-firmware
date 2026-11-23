@@ -124,6 +124,9 @@ run t_voice_sm  "$HERE/t_voice_sm.c"  "$VOICE/voice_sm.c"
 # 降混（采集层）+ carry（语音层）：两者在流水线上相邻，一起测才不会漏掉接缝。
 # 320→512 的重排错一个样本就是"词尾被吃掉一个字"，只能靠逐样本对账
 run t_voice_pcm "$HERE/t_voice_pcm.c" "$VOICE/voice_pcm.c" "$AUDIO/audio_pcm.c"
+# feed 失败决策器：真机 FEED 环死锁的回归测试。数学（t_voice_pcm）全绿也漏掉的控制流 bug，
+# 靠注入 [-302,-302,OK] 验证「失败不 consume carry + 连续失败 reset + 成功清零」。
+run t_voice_feed "$HERE/t_voice_feed.c" "$VOICE/voice_feed.c"
 # WAV 头 44 字节逐字节：后端 parseWav() 严格校验，头里错一个字节就是 400，设备侧只看到"没听清"
 run t_voice_rec "$HERE/t_voice_rec.c" "$VOICE/voice_rec.c"
 # 上行响应分类：设计 §2.10b 的 12 行映射表决定"用户看到哪句话"。

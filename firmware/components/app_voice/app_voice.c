@@ -36,6 +36,7 @@
 #include "app_net.h"
 
 #include "afe_port.h"
+#include "voice_feed.h"
 #include "voice_pcm.h"
 #include "voice_query.h"
 #include "voice_rec.h"
@@ -70,6 +71,8 @@ static size_t   s_rec_cap;
 static vsm_t         s_sm;
 static voice_rec_t   s_rec;
 static voice_carry_t s_carry;
+/** feed 失败决策器（feed 返回值注入的纯逻辑，见 voice_feed.h 的真机 bug 说明） */
+static voice_feed_gate_t s_feed_gate;
 
 /* 热路径缓冲：内部 RAM（PSRAM 的 cache 抖动经不起 20ms 节拍放大）。
  * 只需要单声道这一块 —— 2 路交织的临时缓冲在 app_audio 里（audio_read_frame_mono），
@@ -354,7 +357,34 @@ static void on_afe_frame(const afe_out_t *out, uint32_t now_ms)
     }
 }
 
-/** 一帧单声道 → carry → AFE → （每 chunk）fetch → on_afe_frame */
+/**
+ * 一帧单声道 → carry → AFE → （按配比）fetch → on_afe_frame。
+ *
+ * 【真机死锁修复，2026-11-20】原实现是 `if (feed() != OK) break;`，feed 失败时
+ * 连 fetch 一起跳过。而 AFE 的 FEED ringbuffer 只能由 fetch() 排空（esp-sr 报错
+ * 原文坐实），于是「偶发 feed -302 → break → 不 fetch → 环永久满 → feed 永久失败」
+ * 死锁，唤醒一次都不触发，carry 卡死在满值。
+ *
+ * 修复三条（决策在 voice_feed.c，纯逻辑可 host 测）：
+ *   1. 每轮都**尝试** fetch（无论 feed 成败），fetch 成功的帧一律消化 —— 这是打破
+ *      死锁的关键。但「尝试」不等于「真的调 AFE」：`afe_port_fetch()` 内部有
+ *      pending 门控，攒够一个 fetch_chunk(512) 才真正取一帧（见 afe_port.c 第 7 轮）。
+ *      早期版本没有门控、把 feed:fetch 绑成 1:1，环里永远只有 chunk(160) 个样本，
+ *      fetch 一次都取不到（真机 fetch_ok=0 / empty 刷屏）。
+ *   2. feed 失败 **不 consume carry** —— 音频留在 carry 里下一轮重试，绝不静默丢；
+ *      不 break 整个循环，而是让出 1ms 后重试同一帧；
+ *   3. 连续失败达阈值 → reset FEED 环 + 清 carry + 本帧止步（最后手段，避免冲掉
+ *      正在识别的唤醒词；到这一步说明 AFE 确实卡死，reset 是唯一恢复路径）。
+ *
+ * fetch 返回值与退出条件的关系（真机复核 2026-11-20）：
+ *   - fetch 返回值 `got` 每轮都判断，只决定「这一轮要不要 on_afe_frame 消化」，
+ *     不参与 reset 判定 —— 消化不到数据是结果，不是 AFE 卡死的可靠信号。
+ *     门控返回 TIMEOUT 是「还没攒够一帧」的正常语义，不是错误。
+ *   - 退出条件只看 feed 连续失败：feed 是生产者，feed 被 AFE 拒（-302）才是环满/
+ *     卡死的直接证据。因此「feed 失败 + fetch TIMEOUT」这个最坏组合由 fail_streak
+ *     完整覆盖：无论 got 真假，feed 失败都走 VFD_HOLD 累加，8 次后必 reset，
+ *     不会在无进展的空转里无限循环。
+ */
 static void feed_audio(const int16_t *mono, uint32_t now_ms)
 {
     const size_t chunk = afe_port_chunk_samples();
@@ -364,16 +394,32 @@ static void feed_audio(const int16_t *mono, uint32_t now_ms)
 
     size_t ready = voice_carry_push(&s_carry, mono, APP_AUDIO_MONO_SAMPLES, chunk);
     while (ready > 0U) {
-        if (afe_port_feed(voice_carry_head(&s_carry)) != APP_OK) {
-            break;
-        }
-        voice_carry_consume(&s_carry, chunk);
+        const app_err_t feed_ret = afe_port_feed(voice_carry_head(&s_carry));
 
         afe_out_t out = { .data = NULL, .n = 0U, .speech = false, .wake = false };
-        if (afe_port_fetch(&out) == APP_OK) {
+        const bool got = (afe_port_fetch(&out) == APP_OK); /* 每轮必 fetch：排空 FEED 环 */
+        /* feed 与 fetch 解耦：fetch 吐出的是 AFE 已处理好的真实帧（此前成功 feed 进去的），
+         * 无论本轮 feed 成败都要消化 —— 否则 feed 失败期间那帧里的唤醒/音频就被丢了。 */
+        if (got) {
             on_afe_frame(&out, now_ms);
         }
-        ready--;
+
+        const voice_feed_decision_t decision = voice_feed_on_attempt(&s_feed_gate, feed_ret);
+        if (decision == VFD_CONSUME) {
+            /* feed 成功，音频确已进 AFE，这时才能从 carry 移除 */
+            voice_carry_consume(&s_carry, chunk);
+            ready--;
+        } else if (decision == VFD_HOLD) {
+            /* feed 失败：不 consume、不 ready--，同一帧下一轮重试。
+             * 让出 1 tick，给 AFE 的 DSP 时间把刚 fetch 出来的积压处理完。 */
+            vTaskDelay(1);
+        } else { /* VFD_RESET_ABORT */
+            APP_LOGW(TAG, "feed_reset", "streak>=%u carry=%u",
+                     (unsigned)VOICE_FEED_RESET_THRESHOLD, (unsigned)s_carry.n);
+            afe_port_reset_buffer();
+            voice_carry_reset(&s_carry);
+            ready = 0U; /* 丢弃本帧剩余 ready：carry 已清，head 无意义 */
+        }
     }
 }
 
@@ -584,6 +630,7 @@ app_err_t voice_start(void)
 
     vsm_init(&s_sm, app_core_uptime_ms());
     voice_carry_reset(&s_carry);
+    voice_feed_gate_init(&s_feed_gate);
     preroll_reset();
     (void)voice_rec_begin(&s_rec, s_rec_buf, s_rec_cap);
 

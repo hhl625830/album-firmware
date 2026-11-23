@@ -72,8 +72,21 @@
 
 #include "app_core.h"
 #include "app_voice.h" /* APP_VOICE_CARRY_SAMPLES：喂帧长度必须装得进 carry */
+#include "voice_feed.h" /* afe_feed_ret_to_err()：feed 原始返回值 → app_err_t 的唯一翻译 */
 
 static const char *TAG = "afe_port";
+
+/* ===== TEMP DEBUG（真机验证通过后删除）：链路统计 =====
+ * 每 200 次 feed 打一条：feed / fetch_ok / fetch_skip（门控拦下）/ fetch_empty /
+ * pending（环里已攒未取样本）/ raw_last。tag=afe_diag 便于 grep。 */
+static const char *s_diag_tag         = "afe_diag";
+static uint32_t    s_diag_feed_total  = 0U;
+static uint32_t    s_diag_fetch_ok    = 0U;
+static uint32_t    s_diag_fetch_skip  = 0U;
+static uint32_t    s_diag_fetch_empty = 0U;
+static int         s_diag_raw_last    = 0;
+#define AFE_DIAG_FEED_EVERY 200U
+/* ===== /TEMP DEBUG ===== */
 
 /** esp-sr 的模型分区名（partitions.csv 里 `model` 那一行，由 esp-sr 的 CMake 打包烧写） */
 #define AFE_MODEL_PARTITION "model"
@@ -90,11 +103,30 @@ static const char *TAG = "afe_port";
 #define AFE_PREFERRED_PRIORITY 19
 
 /**
- * fetch 的有界等待。正常情况 feed 之后立刻就有结果（<1ms），这里给 100ms 是为了：
- * ① 万一 DSP 流水线比预期深，多等几帧也不会掉数据；
- * ② 绝不无限期阻塞 —— 实时域禁止 portMAX_DELAY（门禁第 3 条），voice 任务还要喂看门狗。
+ * fetch 的有界等待，**只在「已攒够一帧」时才用得上**。
+ *
+ * 【真机第 6 / 7 轮，2026-11-20】feed 与 fetch 跑在**同一个** voice 任务里。
+ * 官方 `ESP-SR User Guide §2.1.5` 的示例是 **feed_task + fetch_task 两个独立任务**，
+ * fetch 用阻塞式 `fetch()`（内部 2000ms）等结果，feed 任务同时持续写环 —— 两个
+ * 生产者/消费者互不阻塞。单任务里不能照搬阻塞 fetch，否则生产者被自己卡死。
+ *
+ * 第 6 轮：旧实现 `fetch_with_delay(pdMS_TO_TICKS(100))` 且 **每 feed 一次就 fetch
+ * 一次（1:1）**，而 AFE 一次 fetch 要消费 `fetch_chunk=512` samples、一次 feed 只写
+ * `chunk=160` samples → 环里永远凑不够 512 → 每次 fetch 都空等满 100ms，真机
+ * 200 次 feed 花了 23.5s（117ms/帧，AFE 要 10ms/帧），"Ringbuffer of AFE is empty"
+ * 刷屏。改成 0 tick 后节奏恢复 10ms/帧，但 `fetch_ok=0` —— **0 tick 不是主因，
+ * 1:1 配比才是**：环里始终只有 160 samples，fetch 没数据可取。
+ *
+ * 第 7 轮修法：在封装层维护 `s_pending`（已喂进 AFE、尚未被 fetch 消费的样本数）。
+ * 每次 feed 成功 += chunk；`afe_port_fetch()` 在 `s_pending < fetch_chunk` 时直接
+ * 返回 APP_ERR_TIMEOUT，**不打扰 AFE**；攒够才真正调一次 fetch，成功则 -= fetch_chunk。
+ * 于是稳态 feed:fetch ≈ 512/160 = 3.2:1，与 AFE 的消费速率严格对齐，环既不空也不满。
+ *
+ * 等待值取 20ms 的理由：门控保证调用时数据一定够，实测 AFE 内部 NS/VAD/WakeNet
+ * 处理约 4ms 即返回；20ms 只是防御上限（万一内部流水线比预期深），绝不会像
+ * 100ms 那样每次耗尽。**有界且不是 portMAX_DELAY**，满足实时域门禁第 3 条。
  */
-#define AFE_FETCH_TIMEOUT_MS 100U
+#define AFE_FETCH_WAIT_MS 20U
 
 /**
  * VAD 的 min_noise：故意设得比产品判停阈值（1200ms）小一个数量级。
@@ -112,7 +144,9 @@ static const esp_afe_sr_iface_t *s_handle;
 static esp_afe_sr_data_t        *s_afe;
 static afe_config_t             *s_cfg;
 static srmodel_list_t           *s_models;
-static uint32_t                  s_chunk;
+static uint32_t                  s_chunk;       /**< get_feed_chunksize()，真机 160 */
+static uint32_t                  s_fetch_chunk; /**< get_fetch_chunksize()，真机 512 */
+static uint32_t                  s_pending;     /**< 已 feed 成功、尚未被 fetch 消费的样本数 */
 static bool                      s_wakenet_on;
 
 app_err_t afe_port_init(void)
@@ -176,10 +210,15 @@ app_err_t afe_port_init(void)
 
     /* check 会按冲突规则改参数（例如「两通道时 se 优先于 ns」）。必须先 check 再
      * 取 iface —— `esp_afe_handle_from_config` 是按 pcm_config.mic_num 选实现的 */
+    const int ringbuf_size_before = cfg->afe_ringbuf_size;
     s_cfg = afe_config_check(cfg);
     if (s_cfg == NULL) {
         s_cfg = cfg;
     }
+    APP_LOGI(TAG, "config_check",
+             "afe_ringbuf_size_before=%d afe_ringbuf_size_after=%d reduced=%d",
+             ringbuf_size_before, s_cfg->afe_ringbuf_size,
+             (s_cfg->afe_ringbuf_size < ringbuf_size_before) ? 1 : 0);
 
     s_handle = esp_afe_handle_from_config(s_cfg);
     if (s_handle == NULL) {
@@ -203,21 +242,26 @@ app_err_t afe_port_init(void)
         return APP_ERR_AFE;
     }
 
-    s_chunk      = (uint32_t)s_handle->get_feed_chunksize(s_afe);
-    s_wakenet_on = true; /* afe_config_init 默认已启用 */
+    s_chunk       = (uint32_t)s_handle->get_feed_chunksize(s_afe);
+    s_fetch_chunk = (uint32_t)s_handle->get_fetch_chunksize(s_afe);
+    s_pending     = 0U;
+    s_wakenet_on  = true; /* afe_config_init 默认已启用 */
 
     /* 这一条是给「喂进来的路数」兜底的硬断言：carry 只准备了单声道，
      * 万一 esp-sr 把 "M" 解析成多通道，feed 会直接读越界。宁可现在就失败。 */
     const int ch = s_handle->get_feed_channel_num(s_afe);
-    if (ch != 1 || s_chunk == 0U || s_chunk > APP_VOICE_CARRY_SAMPLES) {
-        APP_LOGE(TAG, "feed_shape_bad", "format=%s ch=%d chunk=%u carry=%u", AFE_INPUT_FORMAT, ch,
-                 (unsigned)s_chunk, (unsigned)APP_VOICE_CARRY_SAMPLES);
+    if (ch != 1 || s_chunk == 0U || s_fetch_chunk == 0U || s_chunk > APP_VOICE_CARRY_SAMPLES) {
+        APP_LOGE(TAG, "feed_shape_bad", "format=%s ch=%d chunk=%u fetch_chunk=%u carry=%u",
+                 AFE_INPUT_FORMAT, ch, (unsigned)s_chunk, (unsigned)s_fetch_chunk,
+                 (unsigned)APP_VOICE_CARRY_SAMPLES);
         afe_port_deinit();
         return APP_ERR_AFE;
     }
 
-    APP_LOGI(TAG, "ready", "format=%s ch=%d chunk=%u rate=%d wakenet=%s vad_ns=%d aec=%d se=%d",
-             AFE_INPUT_FORMAT, ch, (unsigned)s_chunk, (int)s_handle->get_samp_rate(s_afe), wn_name,
+    /* chunk 与 fetch_chunk 一并打印：feed:fetch 配比是判断 AFE 是否会挨饿的第一手证据 */
+    APP_LOGI(TAG, "ready", "format=%s ch=%d chunk=%u fetch_chunk=%u rate=%d wakenet=%s vad_ns=%d aec=%d se=%d",
+             AFE_INPUT_FORMAT, ch, (unsigned)s_chunk, (unsigned)s_fetch_chunk,
+             (int)s_handle->get_samp_rate(s_afe), wn_name,
              (int)(s_cfg->vad_min_noise_ms), (int)(s_cfg->aec_init), (int)(s_cfg->se_init));
     return APP_OK;
 }
@@ -235,7 +279,32 @@ app_err_t afe_port_feed(const int16_t *pcm)
     if (pcm == NULL) {
         return APP_ERR_INVALID_ARG;
     }
-    return (s_handle->feed(s_afe, pcm) == 0) ? APP_OK : APP_ERR_AFE;
+
+    /* feed() 成功返回写入的字节数（正数），不是 0 —— 见 voice_feed.h 的根因说明。
+     * 真机实测 raw=320（chunk=160 samples × 2 bytes）。原始返回值统一交给纯函数
+     * 翻译，host 可对同一份逻辑注入 raw 做契约测试。 */
+    const int raw = s_handle->feed(s_afe, pcm);
+    const app_err_t err = afe_feed_ret_to_err(raw, s_chunk);
+
+    /* 只有真的写进 AFE 才累计 pending —— 门控据此判断「够不够取一帧」。 */
+    if (err == APP_OK) {
+        s_pending += s_chunk;
+    }
+
+    /* ===== TEMP DEBUG（真机验证通过后删除）===== */
+    s_diag_feed_total++;
+    s_diag_raw_last = raw;
+    if ((s_diag_feed_total % AFE_DIAG_FEED_EVERY) == 0U) {
+        APP_LOGI(s_diag_tag, "link",
+                 "feed_total=%u fetch_ok=%u fetch_skip=%u fetch_empty=%u pending=%u raw_last=%d chunk=%u fetch_chunk=%u",
+                 (unsigned)s_diag_feed_total, (unsigned)s_diag_fetch_ok,
+                 (unsigned)s_diag_fetch_skip, (unsigned)s_diag_fetch_empty,
+                 (unsigned)s_pending, s_diag_raw_last, (unsigned)s_chunk,
+                 (unsigned)s_fetch_chunk);
+    }
+    /* ===== /TEMP DEBUG ===== */
+
+    return err;
 }
 
 app_err_t afe_port_fetch(afe_out_t *out)
@@ -247,10 +316,28 @@ app_err_t afe_port_fetch(afe_out_t *out)
         return APP_ERR_INVALID_ARG;
     }
 
-    afe_fetch_result_t *res = s_handle->fetch_with_delay(s_afe, pdMS_TO_TICKS(AFE_FETCH_TIMEOUT_MS));
-    if (res == NULL || res->data == NULL || res->data_size <= 0) {
+    /* ===== 配比门控（第 7 轮根因修复）=====
+     * AFE 一次 fetch 消费 fetch_chunk(512) 个样本，一次 feed 只写 chunk(160)。
+     * 没攒够就直接返回 TIMEOUT，不调 fetch —— 否则 AFE 发现 FEED 环不足会报
+     * "Ringbuffer of AFE is empty" 并空等，把唯一生产者（本任务）拖死。
+     * APP_ERR_TIMEOUT 在这里是「这一轮没有结果」的正常语义，调用方按 got 判断消化。 */
+    if (s_fetch_chunk == 0U || s_pending < s_fetch_chunk) {
+        /* ===== TEMP DEBUG ===== */
+        s_diag_fetch_skip++;
+        /* ===== /TEMP DEBUG ===== */
         return APP_ERR_TIMEOUT;
     }
+
+    afe_fetch_result_t *res = s_handle->fetch_with_delay(s_afe, pdMS_TO_TICKS(AFE_FETCH_WAIT_MS));
+
+    /* ===== TEMP DEBUG（真机验证通过后删除）===== */
+    if (res == NULL || res->data == NULL || res->data_size <= 0) {
+        s_diag_fetch_empty++;
+        return APP_ERR_TIMEOUT; /* 不减 pending：下一轮用同一批数据重试 */
+    }
+    s_diag_fetch_ok++;
+    s_pending -= s_fetch_chunk;
+    /* ===== /TEMP DEBUG ===== */
 
     out->data   = res->data;
     out->n      = (size_t)res->data_size / sizeof(int16_t);
@@ -271,13 +358,23 @@ void afe_port_wakenet(bool on)
 
     if (on) {
         /* 先扔掉上一轮残留：从「录音结束」到「重新监听」之间，环形缓冲里可能压着
-         * 几十毫秒自己刚说的话，拿它去算唤醒等于用过期数据下判断 */
-        (void)s_handle->reset_buffer(s_afe);
+         * 几十毫秒自己刚说的话，拿它去算唤醒等于用过期数据下判断。
+         * 必须走 afe_port_reset_buffer()：它会同步清 s_pending，否则门控会拿
+         * 「已经不存在的环数据」去凑一帧。 */
+        afe_port_reset_buffer();
         (void)s_handle->enable_wakenet(s_afe);
     } else {
         (void)s_handle->disable_wakenet(s_afe);
     }
     s_wakenet_on = on;
+}
+
+void afe_port_reset_buffer(void)
+{
+    if (s_afe != NULL && s_handle != NULL) {
+        (void)s_handle->reset_buffer(s_afe);
+    }
+    s_pending = 0U; /* AFE 内部环已空，配比账本必须同步归零 */
 }
 
 void afe_port_deinit(void)
@@ -300,7 +397,9 @@ void afe_port_deinit(void)
         esp_srmodel_deinit(s_models);
         s_models = NULL;
     }
-    s_handle     = NULL;
-    s_chunk      = 0U;
-    s_wakenet_on = false;
+    s_handle      = NULL;
+    s_chunk       = 0U;
+    s_fetch_chunk = 0U;
+    s_pending     = 0U;
+    s_wakenet_on  = false;
 }

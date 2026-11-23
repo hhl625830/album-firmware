@@ -2,18 +2,30 @@
  * t_voice_pcm.c — 降混（采集层）与 carry 累加器（语音层）的 host 单测
  *
  * 一个用例文件覆盖两个组件的纯逻辑，因为它们本来就是一条流水线上的相邻两段：
- *   采集帧 2×320 → audio_pcm_downmix() → 单声道 320 → voice_carry_push() → AFE 512。
+ *   采集帧 2×320 → audio_pcm_downmix() → 单声道 320 → voice_carry_push() → AFE chunk。
  * 分开写会各自漏掉「接缝处」的问题（降混后样本数不对 / carry 按错误的帧长重排）。
  *
  * 为什么这两个东西必须 host 测：
  *   - 降混选错一路的表现是「能唤醒但远场差」，真机上只能靠人站着换个位置试，不可复现；
  *   - carry 算错的表现是「每 160ms 丢 40ms 音频」，听感上是「词尾被吃掉一个字」，
  *     而用例能把 1000 帧 × 320 样本逐样本对账，一眼看出是丢帧还是错位。
+ *
+ * 【chunk 参数化，2026-11-20】稳定的守恒测试必须对任意合法 chunk 都成立，而不是写死一个值：
+ *   - 真机实测 chunk=160（见真机启动日志 `afe_port: event=ready ... chunk=160`）；
+ *   - 老设计文档写 512，当年据此推导「lcm(320,512)=2560 → 8 帧进 5 帧出」。
+ *   两者的闭合关系完全不同（160 时 lcm(320,160)=320 → 2 帧进 1 帧出）。
+ *   过去只测 512 = 测了个真机不存在的配置，真机 FEED 环死锁才从这道缝漏过去。
+ *   现在两个值都跑，守恒律若只在某个 chunk 下成立就是 bug。
  */
 #include "t.h"
 
 #include "app_audio.h"
 #include "voice_pcm.h"
+
+/** 真机 esp-sr 2.6.x / wn9_hilexin 实测喂帧长度（16k mono × 10ms） */
+#define AFE_CHUNK_REAL 160U
+/** 老设计文档假设的喂帧长度（16k mono × 32ms），留住防回归 */
+#define AFE_CHUNK_DOC 512U
 
 /** 造一个可复算的序列：既能查「值对不对」（序列守恒），也能查「数量对不对」（样本守恒） */
 static int16_t seq_at(size_t idx)
@@ -95,13 +107,21 @@ static void test_rms(void)
     t_true(r >= 32767U && r <= 32768U, "满幅 rms 接近 32768（uint64 累加不溢出）");
 }
 
-static void test_carry_steady(void)
+/**
+ * carry 稳态守恒，对给定 chunk 参数化。
+ *
+ * 采集 320 样本/帧、chunk 样本/帧，lcm 决定闭合周期；但「每次 push 吐几帧」取决于
+ * chunk 与 320 的大小关系，不能写死：
+ *   - chunk=512 > 320：稳态每次最多攒够 1 帧（pushes_with_2 恒 0），lcm=2560；
+ *   - chunk=160 | 320：每次 push 稳定吐 320/160=2 帧（pushes_with_2 = 999），lcm=320。
+ * 两者都必须样本守恒、序列守恒、结束无残留。
+ */
+static void test_carry_steady_for_chunk(size_t chunk)
 {
-    t_begin("voice_pcm / carry 稳态");
+    char name[96];
+    snprintf(name, sizeof(name), "carry 稳态 chunk=%u", (unsigned)chunk);
+    t_begin(name);
 
-    /* chunk = 512（16k mono 的 AFE 帧长），采集帧 320（20ms）。
-     * 320 与 512 的最小公倍数是 2560：8 帧进、5 帧出，160ms 恰好闭合。 */
-    const size_t chunk = 512U;
     voice_carry_t c;
     voice_carry_reset(&c);
 
@@ -133,10 +153,28 @@ static void test_carry_steady(void)
         }
     }
 
-    t_eq_int((long)bad, 0, "序列守恒：喂出去的 625 帧逐样本等于输入序列");
+    char buf[128];
+    snprintf(buf, sizeof(buf), "序列守恒：喂出去的 %u 帧逐样本等于输入序列",
+             (unsigned)(1000U * 320U / chunk));
+    t_eq_int((long)bad, 0, buf);
     t_eq_int((long)produced, 1000L * 320L, "样本守恒：1000×320 全部喂出，零丢零重");
-    t_eq_int((long)c.n, 0, "结束时无残留（320000 = 625×512 整除）");
-    t_eq_int((long)pushes_with_2, 0, "稳态每次最多攒够 1 帧（不会一次吐出 2 帧）");
+    snprintf(buf, sizeof(buf), "结束时无残留（320000 %% %u = 0）", (unsigned)chunk);
+    t_eq_int((long)c.n, 0, buf);
+
+    /* 「每次吐几帧」按 chunk 与 320 的关系推导，不写死某个配置的行为 */
+    if (chunk > 320U) {
+        t_eq_int((long)pushes_with_2, 0, "chunk>320：稳态每次最多攒够 1 帧");
+    } else {
+        /* chunk≤320 时每次 push 至少吐 320/chunk 帧，pushes_with_2 必然 >0 */
+        t_true(pushes_with_2 > 0U, "chunk≤320：每次 push 会一次吐出 ≥2 帧");
+    }
+}
+
+static void test_carry_steady(void)
+{
+    /* 真机配置（160）与老文档配置（512）都跑 —— 守恒律不该依赖具体 chunk */
+    test_carry_steady_for_chunk(AFE_CHUNK_REAL);
+    test_carry_steady_for_chunk(AFE_CHUNK_DOC);
 }
 
 static void test_carry_edges(void)
@@ -157,6 +195,16 @@ static void test_carry_edges(void)
     t_eq_int((long)c.n, 640, "push 后 carry 记 640");
     voice_carry_consume(&c, 512U);
     t_eq_int((long)c.n, 128, "consume 后剩 128");
+
+    /* 真机 chunk=160：320 是它的整数倍，一帧 push 就该吐 2 帧。
+     * 这条正是老测试（只测 512）遗漏的真机路径。 */
+    voice_carry_reset(&c);
+    t_eq_int((long)voice_carry_push(&c, frame, 320U, AFE_CHUNK_REAL), 2,
+             "真机 chunk=160：一帧 push 320 → 吐 2 帧");
+    t_eq_int((long)c.n, 320, "push 只入栈不消费，carry 记 320");
+    voice_carry_consume(&c, AFE_CHUNK_REAL);
+    voice_carry_consume(&c, AFE_CHUNK_REAL);
+    t_eq_int((long)c.n, 0, "吐 2 帧后无残留（320=2×160）");
 
     /* 小 chunk 一次吐出多帧：256 时 640 样本 → 2 帧 */
     voice_carry_reset(&c);

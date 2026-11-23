@@ -70,6 +70,18 @@ app_err_t afe_port_fetch(afe_out_t *out);
  */
 void afe_port_wakenet(bool on);
 
+/**
+ * 只清 AFE 内部的 FEED ringbuffer，不动 wakenet 开关。
+ *
+ * 为什么不能靠 afe_port_wakenet(true) 代劳：那个函数开头有
+ * `if (on == s_wakenet_on) return;`，而 feed 死锁发生在 IDLE（wakenet 本就 on），
+ * 重复调它会被这个短路挡住、reset_buffer 根本执行不到。
+ *
+ * 用途：feed 连续失败达阈值时的兜底恢复（见 voice_feed.h）。调用方随后必须
+ * voice_carry_reset() 丢掉已过期的 carry，从下一帧新音频重新开始。
+ */
+void afe_port_reset_buffer(void);
+
 /** 销毁实例并释放模型表。只在关机/重初始化路径调用 */
 void afe_port_deinit(void);
 

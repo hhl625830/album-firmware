@@ -8,6 +8,7 @@ idf_component_register(
         "app_voice.c"
         "afe_port.c"
         "voice_pcm.c"
+        "voice_feed.c"
         "voice_sm.c"
         "voice_rec.c"
         "voice_query.c"
