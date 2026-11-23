@@ -67,3 +67,41 @@ CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
 # 面板是 RGB565，LVGL 的颜色深度必须跟着走：深度不一致时 flush 会按错误的字节数
 # 送数据，表现是画面整体错位而不是报错。
 CONFIG_LV_COLOR_DEPTH_16=y
+
+# ---- 蓝牙（BLE 配网 + 配对码通道，见 components/app_ble）----
+# 只要从机（peripheral）与广播（broadcaster）：相框不做主动扫描，
+# 关掉 central/observer 省下的 RAM 正好抵掉 NimBLE 在内部 RAM 里的占用。
+
+CONFIG_BT_ENABLED=y
+CONFIG_BT_NIMBLE_ENABLED=y
+# CONFIG_BT_BLUEDROID_ENABLED is not set
+# CONFIG_BT_CONTROLLER_ONLY is not set
+CONFIG_BT_CONTROLLER_ENABLED=y
+# CONFIG_BT_CONTROLLER_DISABLED is not set
+CONFIG_BT_NIMBLE_ROLE_PERIPHERAL=y
+CONFIG_BT_NIMBLE_ROLE_BROADCASTER=y
+# CONFIG_BT_NIMBLE_ROLE_CENTRAL is not set
+# CONFIG_BT_NIMBLE_ROLE_OBSERVER is not set
+CONFIG_BT_NIMBLE_NVS_PERSIST=y
+
+# 内部 RAM 只剩 15KB：BLE 控制器 + NimBLE 把语音/照片任务挤成了 NO_MEM。
+# 两个方向一起腾 —— 蓝牙 host 的堆挪到 PSRAM，Wi-Fi/LWIP 的缓冲也允许落 PSRAM。
+# 16MB PSRAM 空着 13.9MB，没有理由让内部 RAM 成为瓶颈。
+CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
+# CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_INTERNAL is not set
+
+# ---- BLE 内存瘦身（内部 RAM 是这台机器的硬瓶颈）----
+# 相框只需"明文 GATT + 单连接"：不做配对、不做加密、不存 bond。
+# 关掉 SMP 之后整整一组密钥表、配对状态机、SC 加密算法都不再参与链接。
+# CONFIG_BT_NIMBLE_SECURITY_ENABLE is not set
+# CONFIG_BT_NIMBLE_SM_LEGACY is not set
+# CONFIG_BT_NIMBLE_SM_SC is not set
+# CONFIG_BT_NIMBLE_ENABLE_CONN_REATTEMPT is not set
+# 只要一条连接、一个 CCCD、64 字节 MTU：微信一次写 20 字节，
+# 256 的 MTU 会为每条连接多留几 KB 的 mbuf，而这里永远用不到。
+CONFIG_BT_NIMBLE_MAX_CONNECTIONS=1
+CONFIG_BT_NIMBLE_MAX_CCCDS=1
+CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=64
+CONFIG_BT_NIMBLE_MAX_BONDS=0
+CONFIG_BT_NIMBLE_WHITELIST_SIZE=0
+CONFIG_LV_USE_FONT_COMPRESSED=y

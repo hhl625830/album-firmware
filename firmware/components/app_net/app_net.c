@@ -72,6 +72,15 @@ static SemaphoreHandle_t s_lock;
 static volatile bool     s_online;
 static net_backoff_t     s_reconnect;
 
+/**
+ * NVS 里有没有 Wi-Fi 凭据（热路径用的缓存，权威值仍以 net_status() 读 NVS 为准）。
+ *
+ * 存在的理由：配对任务每 200ms 醒一次，判断「现在能不能提交配对码」；
+ * 走 net_status() 就是每 200ms 一次 nvs_open + nvs_get_str，白烧 flash 且会
+ * 和 net 任务抢 NVS 锁。这个标志只在三个真正的写点翻：开机读凭据、写入、清除。
+ */
+static volatile bool     s_has_wifi;
+
 /* SoftAP 配网：httpd 回调只写这两个字段 + notify，真正的 AP→STA 切换在 net 任务里做。
  * 不能在 httpd 回调里停 httpd（会自己把自己停掉），这是这条边界的唯一理由。 */
 static prov_creds_t      s_prov_creds;
@@ -147,6 +156,16 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
         const wifi_event_sta_disconnected_t *d = (const wifi_event_sta_disconnected_t *)data;
         const bool was = s_online;
         s_online = false;
+        /* 必须把运行态写回 false：disp_policy 判「要不要点亮断网角标」读的是
+         * app_state.net_up，不是 EV_NET_DOWN 事件。早先只投事件不回写，结果是
+         * 掉线后屏幕上一点变化都没有 —— 用户以为网还在，实际所有请求都在超时。 */
+        {
+            app_state_t st;
+            if (app_state_get(&st) == APP_OK && st.net_up) {
+                st.net_up = false;
+                (void)app_state_set(&st);
+            }
+        }
         if (was) {
             app_event_t ev = { .id = EV_NET_DOWN };
             (void)app_event_post(&ev);
@@ -182,6 +201,9 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
         app_state_t st;
         if (app_state_get(&st) == APP_OK) {
             st.net_up = true;
+            /* 记下「本次开机连上过」：断网角标只在这之后才允许点亮，
+             * 否则开机那 1~4 秒的「还没连上」会被画成「断网」 */
+            st.net_ever_up = true;
             st.rssi = rssi;
             (void)app_state_set(&st);
         }
@@ -306,6 +328,10 @@ app_err_t net_init(void)
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
 
+    /* 开机就把缓存置对：配对任务在 net_init 之后立刻启动，它会先读这个标志
+     * 决定「要不要把 6 位码键盘放上屏」，晚一拍就会先闪一下键盘再被收回 */
+    s_has_wifi = (ssid[0] != '\0');
+
     /* net 任务无论有无凭据都要建：有凭据时它做时间同步；
      * 无凭据时它承载配网提交后的 AP→STA 切换（回调不能在 httpd 线程停自己）。 */
     const app_err_t terr = app_task_create(APP_TASK_NET, net_worker, NULL);
@@ -345,6 +371,42 @@ static bool on_prov_creds(const prov_creds_t *creds, void *user)
     s_prov_done = true;
     (void)app_task_notify(APP_TASK_NET);
     return true;
+}
+
+/**
+ * BLE 收到的凭据：与 AP 配网走**同一条**切换路径（prov_apply_and_switch）。
+ *
+ * 为什么不在 BLE 回调里直接连：切网要停 httpd、改 Wi-Fi 模式、connect，
+ * 这些必须在 net 任务里做（回调里做会和它自己的状态机抢）。复用同一个标志位，
+ * 两条通道就不可能出现「AP 配网能连、蓝牙配网连不上」这种分叉。
+ */
+app_err_t net_apply_wifi(const char *ssid, const char *psk)
+{
+    if (ssid == NULL || ssid[0] == '\0' || strlen(ssid) > PROV_SSID_MAX) {
+        return APP_ERR_INVALID_ARG;
+    }
+    const size_t psk_len = (psk == NULL) ? 0U : strlen(psk);
+    if (psk_len != 0U && (psk_len < PROV_PSK_MIN || psk_len > PROV_PSK_MAX)) {
+        return APP_ERR_INVALID_ARG;
+    }
+
+    /* 与 on_prov_creds 竞争：AP 配网与 BLE 配网可能同时到（用户一边连热点一边写蓝牙）。
+     * 用互斥量而不是临界区：s_lock 是信号量，临界区会编译不过，也会在持锁时禁中断。 */
+    if (s_lock != NULL) {
+        (void)xSemaphoreTake(s_lock, portMAX_DELAY);
+    }
+    memset(&s_prov_creds, 0, sizeof(s_prov_creds));
+    snprintf(s_prov_creds.ssid, sizeof(s_prov_creds.ssid), "%s", ssid);
+    snprintf(s_prov_creds.psk, sizeof(s_prov_creds.psk), "%s", (psk != NULL) ? psk : "");
+    if (s_lock != NULL) {
+        (void)xSemaphoreGive(s_lock);
+    }
+
+    s_prov_done = true;
+    (void)app_task_notify(APP_TASK_NET);
+    APP_LOGI(TAG, "wifi_apply_ble", "ssid_len=%u psk_len=%u",
+             (unsigned)strlen(ssid), (unsigned)psk_len);
+    return APP_OK;
 }
 
 app_err_t net_provision_start(void)
@@ -421,6 +483,11 @@ bool net_is_online(void)
     return s_online;
 }
 
+bool net_has_wifi(void)
+{
+    return s_has_wifi;
+}
+
 bool net_time_valid(void)
 {
     const time_t now = time(NULL);
@@ -485,6 +552,7 @@ app_err_t net_set_wifi(const char *ssid, const char *psk)
         APP_LOGE(TAG, "wifi_store_fail", "err=%d", (int)err);
         return APP_ERR_IO;
     }
+    s_has_wifi = true; /* 配网完成：配对任务下一次轮询就会把键盘页放出来 */
     APP_LOGI(TAG, "wifi_stored", "ssid_len=%u psk_len=%u",
              (unsigned)ssid_len, (unsigned)psk_len);
     return APP_OK;
@@ -504,6 +572,9 @@ app_err_t net_clear_wifi(void)
         err = nvs_commit(h);
     }
     nvs_close(h);
+    if (err == ESP_OK || err == ESP_ERR_NVS_NOT_FOUND) {
+        s_has_wifi = false; /* 凭据没了：键盘页立刻失去意义（提交必失败） */
+    }
     APP_LOGI(TAG, "wifi_cleared", "err=%d", (int)err);
     return (err == ESP_OK || err == ESP_ERR_NVS_NOT_FOUND) ? APP_OK : APP_ERR_IO;
 }
@@ -876,6 +947,42 @@ app_err_t net_claim(const char *code, const char *name, pair_result_t *out_resul
     http_resp_free(&rs);
     return out;
 }
+
+app_err_t net_self_unbind(void)
+{
+    if (!net_is_paired()) {
+        return APP_ERR_INVALID_STATE; /* 没绑过就没有可解除的东西 */
+    }
+    if (!s_online) {
+        /* 离线时不必等 TCP 超时：解绑本身必须能在没网时完成，
+         * 这里只是「顺手让服务端也知道一声」的尽力而为 */
+        APP_LOGW(TAG, "self_unbind", "skip=offline");
+        return APP_ERR_INVALID_STATE;
+    }
+
+    char url[URL_MAX];
+    snprintf(url, sizeof(url), "%s/v1/devices/self-unbind", s_base_url);
+
+    /* 空对象而不是空 body：后端 reqString 之类的解析器拿到空 body 会 400，
+     * 而 400 会被误当成「服务端拒绝解绑」记进日志，掩盖真实原因（通常是没网） */
+    static const char kEmptyJson[] = "{}";
+    app_http_req_t rq = {
+        .method = "POST",
+        .url = url,
+        .auth_scheme = "Device",
+        .content_type = "application/json",
+        .body = (const uint8_t *)kEmptyJson,
+        .body_len = sizeof(kEmptyJson) - 1U,
+        .timeout_ms = 3000, /* 用户正在等重启，不能等满默认超时 */
+    };
+
+    app_http_resp_t rs = {0};
+    const app_err_t err = http_request_once(&rq, &rs);
+    APP_LOGI(TAG, "self_unbind", "err=%d status=%d", (int)err, rs.status);
+    http_resp_free(&rs);
+    return err;
+}
+
 
 /* --------------------------------------------------------------- HTTP */
 

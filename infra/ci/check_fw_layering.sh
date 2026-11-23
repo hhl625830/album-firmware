@@ -30,6 +30,7 @@ app_photo app_core app_storage app_net
 app_audio app_core
 app_voice app_core app_audio app_net
 app_net app_core
+app_ble app_core app_net
 app_mqtt app_core app_net
 app_ota app_core app_net
 app_console app_core app_audio app_net app_touch app_voice
@@ -40,7 +41,7 @@ TABLE
 GENERATED_DIRS="gen_bmgr_codes"
 
 # 非 app_* 依赖白名单：ESP-IDF 基础组件、官方驱动、BSP 与第三方库统一前缀放行
-PLATFORM_RE='^(esp_[a-z0-9_]+|freertos|log|heap|nvs_flash|soc|hal|driver|spi_flash|bootloader_support|app_update|fatfs|sdmmc|vfs|lwip|mbedtls|tcpip_adapter|newlib|pthread|picolibc|protobuf-c|json|cbor|mqtt|mdns|console|efuse|touch_element|lvgl__[a-z0-9_]+|espressif__[a-z0-9_-]+|esp_common)$'
+PLATFORM_RE='^(esp_[a-z0-9_]+|freertos|log|heap|nvs_flash|soc|hal|driver|spi_flash|bootloader_support|app_update|fatfs|sdmmc|vfs|lwip|mbedtls|tcpip_adapter|newlib|pthread|picolibc|protobuf-c|json|cbor|mqtt|mdns|console|efuse|touch_element|bt|lvgl__[a-z0-9_]+|espressif__[a-z0-9_-]+|esp_common)$'
 
 fail=0
 

@@ -31,6 +31,15 @@ static pair_flow_t s_flow;
 static portMUX_TYPE s_lock = portMUX_INITIALIZER_UNLOCKED;
 static volatile int8_t s_key = -1; /* -1 = 无按键；否则 0~9 / KP_KEY_DEL */
 
+/**
+ * BLE 写进来的整串码（EV_PAIR_CODE）。与按键分开存：
+ * 按键是"编辑动作"，这里是"一次给全"，混在一个槽里会让「触屏按了 2 位、
+ * 手机又写来 6 位」变成不可推理的中间态。
+ * 单槽够用：手机只会在一次配对里写一次码。
+ */
+static char s_ble_code[PAIR_CODE_LEN + 1];
+static bool s_have_ble_code;
+
 /* 提交闸门：传输失败后不要立刻重试。
  *
  * 真机实测（没配网）：输满 6 位 → claim 立即返回 -203 → on_result 把状态退回可提交、
@@ -41,25 +50,53 @@ static volatile int8_t s_key = -1; /* -1 = 无按键；否则 0~9 / KP_KEY_DEL *
 static uint32_t s_retry_at_ms;
 static uint32_t s_retry_delay_ms;
 
-/** 把当前状态播报给界面。一条事件带全 state/len/result —— 分开发会因到达顺序不同拼错界面 */
+/** 上一次看到的配网状态：翻转时才知道该把键盘页放出来还是收回去 */
+static bool s_wifi_seen;
+
+/** 把当前状态播报给界面。一条事件带全 state/len/result + 已输入字符 ——
+ * 分开发会因到达顺序不同拼错界面 */
 static void post_progress(void)
 {
+    /* 没有 Wi-Fi 凭据时**一个字都不发**：屏上就不该出现键盘页。
+     *
+     * 真机实测过的坑：新机开机停在配对页，手机给的 6 位码敲进去 → claim 连不上
+     * 后端 → 屏上「网络不通，请重试」。用户唯一的结论是"这机器连不上网"，
+     * 而真正该做的是先配网 —— 那一步的引导（EV_NET_PROV_NEEDED，带热点名）
+     * 早就在开机时发过了，只是被这条配对进度顶掉了。
+     *
+     * 所以顺序反过来：未配网 → 让引导页占屏（配网比输码更前置）；配网成功
+     * （s_has_wifi 翻转）后由任务循环补发一次，键盘页这时才出现。
+     * 上层（app_ui_model）的 set_scene 为配对页留的独占闸门也同步放宽到配网页。 */
+    if (!net_has_wifi()) {
+        return;
+    }
+
     uint8_t st;
     uint8_t len;
     uint8_t rs;
+    char    code[PAIR_CODE_LEN + 1];
 
     taskENTER_CRITICAL(&s_lock);
     st = s_flow.state;
     len = s_flow.len;
     rs = s_flow.last_result;
+    /* 码字符一起拷：渲染层要逐格显示数字，只能靠这条事件带过去 */
+    memcpy(code, s_flow.code, sizeof(code));
     taskEXIT_CRITICAL(&s_lock);
+
+    if (len > PAIR_CODE_LEN) {
+        len = PAIR_CODE_LEN;
+    }
 
     app_event_t ev = {0};
     ev.id = EV_PAIR_PROGRESS;
-    ev.len = 3;
+    ev.len = (uint16_t)(3 + len);
     ev.p.raw[0] = st;
     ev.p.raw[1] = len;
     ev.p.raw[2] = rs;
+    for (uint8_t i = 0; i < len; i++) {
+        ev.p.raw[3 + i] = (uint8_t)code[i];
+    }
     (void)app_event_post(&ev);
 }
 
@@ -78,6 +115,21 @@ static void on_key(const app_event_t *ev, void *ctx)
     (void)app_task_notify(APP_TASK_PAIR);
 }
 
+/** BLE 通道：手机把 6 位码一次写全（EV_PAIR_CODE）。 */
+static void on_code(const app_event_t *ev, void *ctx)
+{
+    (void)ctx;
+    if (ev == NULL || ev->id != EV_PAIR_CODE || ev->len < PAIR_CODE_LEN) {
+        return;
+    }
+    taskENTER_CRITICAL(&s_lock);
+    memcpy(s_ble_code, ev->p.raw, PAIR_CODE_LEN);
+    s_ble_code[PAIR_CODE_LEN] = '\0';
+    s_have_ble_code = true;
+    taskEXIT_CRITICAL(&s_lock);
+    (void)app_task_notify(APP_TASK_PAIR);
+}
+
 static void pair_task(void *arg)
 {
     (void)arg;
@@ -85,10 +137,32 @@ static void pair_task(void *arg)
     taskENTER_CRITICAL(&s_lock);
     pair_flow_init(&s_flow);
     taskEXIT_CRITICAL(&s_lock);
-    post_progress(); /* 未配对 → 屏幕直接进配对场景，不必等第一次按键 */
+
+    s_wifi_seen = net_has_wifi();
+    /* 未配对 → 屏幕直接进配对场景，不必等第一次按键；
+     * 但没配网时 post_progress 会自己吞掉这条（见函数内注释），屏上留配网引导 */
+    post_progress();
+    APP_LOGI(TAG, "task_ready", "has_wifi=%d", (int)s_wifi_seen);
 
     for (;;) {
         const uint32_t now = app_core_uptime_ms();
+
+        /* ---- 0. 配网状态翻转：键盘页的存在与否完全由它决定 ---- */
+        const bool has_wifi = net_has_wifi();
+        if (has_wifi != s_wifi_seen) {
+            s_wifi_seen = has_wifi;
+            if (has_wifi) {
+                APP_LOGI(TAG, "wifi_ready", "stage=show_keypad");
+                post_progress(); /* 配网完成：现在提交才有意义 */
+            } else {
+                /* 凭据被清（解绑 / 换网）：把屏退回配网引导。热点名由后续的
+                 * net_provision_start 补发，这里只需表达"需要配网" */
+                APP_LOGW(TAG, "wifi_gone", "stage=hide_keypad");
+                app_event_t ev = {0};
+                ev.id = EV_NET_PROV_NEEDED;
+                (void)app_event_post(&ev);
+            }
+        }
 
         /* ---- 1. 消费按键 ---- */
         const int8_t k = __atomic_exchange_n(&s_key, -1, __ATOMIC_ACQ_REL);
@@ -114,6 +188,25 @@ static void pair_task(void *arg)
                 s_retry_delay_ms = 0U;
             }
             if (changed) {
+                post_progress();
+            }
+        }
+
+        /* ---- 1b. 消费 BLE 写来的整串码 ---- */
+        if (__atomic_load_n(&s_have_ble_code, __ATOMIC_ACQUIRE)) {
+            char code[PAIR_CODE_LEN + 1];
+            taskENTER_CRITICAL(&s_lock);
+            memcpy(code, s_ble_code, sizeof(code));
+            s_have_ble_code = false;
+            const bool ok = pair_flow_set_code(&s_flow, code, now);
+            taskEXIT_CRITICAL(&s_lock);
+
+            /* 与触屏输满同一条后续路径：只要进了 READY，下面第 3 段就会自动提交。
+             * 手机侧不需要额外"确认配对"的动作 —— 写码就等于按下了最后一位。 */
+            APP_LOGI(TAG, "ble_code", "ok=%d", (int)ok);
+            if (ok) {
+                s_retry_at_ms    = 0U;
+                s_retry_delay_ms = 0U;
                 post_progress();
             }
         }
@@ -207,6 +300,10 @@ app_err_t net_pair_start(void)
     if (err != APP_OK) {
         APP_LOGE(TAG, "subscribe_fail", "err=%d", (int)err);
         return err;
+    }
+    if (app_event_subscribe(EV_PAIR_CODE, on_code, NULL) != APP_OK) {
+        APP_LOGE(TAG, "subscribe_fail", "event=pair_code");
+        return APP_ERR_IO;
     }
     if (app_task_create(APP_TASK_PAIR, pair_task, NULL) != APP_OK) {
         APP_LOGE(TAG, "task_fail", "stage=create");

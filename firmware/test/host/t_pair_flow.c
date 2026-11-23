@@ -223,5 +223,96 @@ int main(void)
         t_true(pair_flow_tick(&g, 1000 + (PAIR_IDLE_CLEAR_MS - 200)), "15.2 回绕后到阈值清空");
     }
 
+    /* ---------- 16. 整串写码（蓝牙通道） ----------
+     * 触屏是逐位敲，蓝牙是一次给整串。两条路必须收敛到同一个状态机 ——
+     * 所以这里验的不是"能存下 6 个字符"，而是"非法输入一律整串拒绝、不做静默修正"，
+     * 以及"在途/已锁定时不许覆盖"。上游（小程序/固件 GATT）都可能拼错，
+     * 静默修正会让一个拼错的码变成另一个合法码，用户看到的是"配对成功但绑错设备"。 */
+    {
+        pair_flow_t g;
+        pair_flow_init(&g);
+
+        t_true(pair_flow_set_code(&g, "123456", 100), "16.1 合法整串接受");
+        t_eq_int(g.state, PAIR_STATE_READY, "16.2 直接进可提交态");
+        t_eq_int(pair_flow_entered(&g), PAIR_CODE_LEN, "16.3 位数已满");
+        t_eq_str(pair_flow_code(&g), "123456", "16.4 存的码与写入的一致");
+        t_true(pair_flow_can_edit(&g, 100), "16.5 满码仍可编辑（用户可以改）");
+
+        t_eq_int(pair_flow_can_submit(&g, 100, NULL), PAIR_SUBMIT_OK, "16.6 满码可提交");
+    }
+
+    {
+        pair_flow_t g;
+        pair_flow_init(&g);
+
+        /* 长度：短一位、长一位都拒绝。长度不对是最常见的"上游拼错" */
+        t_true(!pair_flow_set_code(&g, "12345", 100), "16.7 5 位拒绝");
+        t_true(!pair_flow_set_code(&g, "1234567", 100), "16.8 7 位拒绝");
+        t_true(!pair_flow_set_code(&g, "", 100), "16.9 空串拒绝");
+        t_eq_int(g.state, PAIR_STATE_IDLE, "16.10 被拒后状态不被污染");
+        t_eq_int(pair_flow_entered(&g), 0, "16.11 被拒后一位都没存");
+
+        /* 字符集：非数字整串拒绝，不跳过、不替换 */
+        t_true(!pair_flow_set_code(&g, "12a456", 100), "16.12 含字母拒绝");
+        t_true(!pair_flow_set_code(&g, "12 456", 100), "16.13 含空格拒绝");
+        t_true(!pair_flow_set_code(&g, "-12345", 100), "16.14 含负号拒绝");
+        t_true(!pair_flow_set_code(&g, "12345\n", 100), "16.15 含换行拒绝（BLE 分片常带）");
+        t_eq_int(pair_flow_entered(&g), 0, "16.16 全被拒后仍未存任何字符");
+
+        /* 全角数字：中文输入法下极易发生，截断成单字节后既不是 ASCII 数字也不合法 */
+        t_true(!pair_flow_set_code(&g, "１２３４５６", 100), "16.17 全角数字拒绝");
+    }
+
+    {
+        /* 空指针不该崩：GATT 层拼包失败时可能传进来 */
+        pair_flow_t g;
+        pair_flow_init(&g);
+        t_true(!pair_flow_set_code(NULL, "123456", 100), "16.18 f 为 NULL 返回 false");
+        t_true(!pair_flow_set_code(&g, NULL, 100), "16.19 code 为 NULL 返回 false");
+    }
+
+    {
+        /* 在途 / 已绑定 / 锁定：一律不许覆盖。overwrite 会让"回来的结果对不上发出去的码" */
+        pair_flow_t g;
+        pair_flow_init(&g);
+        t_true(pair_flow_set_code(&g, "111111", 100), "16.20 先写一个合法码");
+        pair_flow_mark_claiming(&g, 100);
+        t_eq_int(g.state, PAIR_STATE_CLAIMING, "16.21 进入在途");
+        t_true(!pair_flow_set_code(&g, "222222", 200), "16.22 在途拒绝覆盖");
+        t_eq_str(pair_flow_code(&g), "111111", "16.23 码仍是发出去那一串");
+
+        pair_flow_t h;
+        pair_flow_init(&h);
+        (void)pair_flow_set_code(&h, "111111", 100);
+        pair_flow_mark_claiming(&h, 100);
+        pair_flow_on_result(&h, PAIR_RESULT_OK, 200);
+        t_eq_int(h.state, PAIR_STATE_BOUND, "16.24 已绑定");
+        t_true(!pair_flow_set_code(&h, "222222", 300), "16.25 已绑定拒绝覆盖（换设备得先解绑）");
+    }
+
+    {
+        /* 锁定期内整串写码同样要被挡住：否则蓝牙成了绕过失败次数的后门 */
+        pair_flow_t g;
+        pair_flow_init(&g);
+        (void)pair_flow_set_code(&g, "111111", 100);
+        pair_flow_mark_claiming(&g, 100);
+        pair_flow_on_result(&g, PAIR_RESULT_RATE_LIMITED, 200);
+        t_eq_int(g.state, PAIR_STATE_LOCKED, "16.26 触发锁定");
+        t_true(!pair_flow_set_code(&g, "222222", 300), "16.27 锁定期内拒绝写码");
+        t_true(pair_flow_set_code(&g, "222222", 200 + 60001), "16.28 锁定到期后可以写");
+        t_eq_str(pair_flow_code(&g), "222222", "16.29 到期后存的是新码");
+    }
+
+    {
+        /* 逐位敲到一半再整串覆盖：蓝牙补全应该能直接顶掉半截输入 */
+        pair_flow_t g;
+        pair_flow_init(&g);
+        type_str(&g, "12", 100);
+        t_eq_int(g.state, PAIR_STATE_TYPING, "16.30 逐位敲了 2 位");
+        t_true(pair_flow_set_code(&g, "654321", 200), "16.31 整串覆盖半截输入");
+        t_eq_str(pair_flow_code(&g), "654321", "16.32 整串生效");
+        t_eq_int(g.state, PAIR_STATE_READY, "16.33 直接可提交");
+    }
+
     return t_summary();
 }

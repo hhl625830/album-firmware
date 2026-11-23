@@ -73,6 +73,16 @@ app_err_t net_init(void);
 app_err_t net_provision_start(void);
 bool      net_is_online(void);
 
+/**
+ * NVS 里是否已有 Wi-Fi 凭据（缓存值，不读 flash）。
+ *
+ * 与 net_is_online() 的区别是**用户要做的动作不一样**：没有凭据 → 让用户去配网；
+ * 有凭据但没拿到 IP → 用户只能等（或去检查路由器）。配对流程靠前者决定
+ * 「现在到底该不该让人输 6 位码」—— 没有 Wi-Fi 的相框提交必然失败，
+ * 先把键盘摆出来只会让用户白敲一遍再收到「网络不通」。
+ */
+bool      net_has_wifi(void);
+
 /** 系统时间是否可信（SNTP 已同步）。时间不可信时令牌有效期只能靠 401 兜底 */
 bool net_time_valid(void);
 
@@ -130,6 +140,18 @@ app_err_t   net_set_base_url(const char *url);
 app_err_t net_set_wifi(const char *ssid, const char *psk);
 
 /**
+ * BLE 配网提交：写凭据并切网（立即返回，切换在 net 任务里做）。
+ *
+ * 与 net_set_wifi 的区别：后者只落 NVS、等下次开机才生效；本函数走的是
+ * AP 配网那条**已经跑通**的切换路径（停 httpd → 退回纯 STA → set_config → connect），
+ * 所以手机写完密码后几秒内就能看到「已联网」。
+ *
+ * 校验口径与 prov_parse 一致：SSID 1~32 字节；PSK 为空表示开放网络，
+ * 非空则必须 8~63 字节（WPA2-PSK 的合法长度）。
+ */
+app_err_t net_apply_wifi(const char *ssid, const char *psk);
+
+/**
  * 只清 Wi-Fi 凭据（SSID/密码），**保留**配对凭据与 base_url。
  * 用于让设备重启后进入 SoftAP 配网模式重新选网 —— 与 net_clear_credentials（解绑）
  * 是两件事：换网不该丢掉家庭绑定。重启后生效。
@@ -142,6 +164,18 @@ app_err_t net_clear_wifi(void);
  * 调用后设备回到未配对状态，需要重启才能重新进配对页。
  */
 app_err_t net_clear_credentials(void);
+
+/**
+ * 设备端自助解绑：让服务端把这条绑定标记为已解除（设备令牌鉴权，幂等）。
+ *
+ * 与 net_clear_credentials 的分工：**本函数只通知服务端，不动本地任何状态**。
+ *   - 先通知再清本地：反过来做就没有令牌了，服务端那台设备会永远留在家里的
+ *     「我的相框」列表里（幽灵设备），而原主人点它下发命令永远没人执行；
+ *   - 失败也允许继续：设备是用户买回家的实物，服务端连不上不能成为解不了绑的理由。
+ *
+ * 调用方（app_photo 的解绑流程）负责清理顺序：通知 → 清缓存 → 弃凭据 → 重启。
+ */
+app_err_t net_self_unbind(void);
 
 /** 一次性状态快照，给控制台/遥测用（不在别处做多字段拼装） */
 typedef struct {

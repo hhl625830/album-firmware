@@ -142,6 +142,35 @@ void pair_flow_clear(pair_flow_t *f)
     settle_input_state(f);
 }
 
+bool pair_flow_set_code(pair_flow_t *f, const char *code, uint32_t now_ms)
+{
+    if (f == NULL || code == NULL) {
+        return false;
+    }
+    for (size_t i = 0; i < PAIR_CODE_LEN; i++) {
+        if (!is_digit(code[i])) {
+            return false; /* 非数字整串拒绝：与 digit 同一口径，不做静默修正 */
+        }
+    }
+    if (code[PAIR_CODE_LEN] != '\0') {
+        return false; /* 长度必须**正好** 6 位：多一位就是上游拼错了 */
+    }
+
+    unlock_if_due(f, now_ms);
+    if (f->state == PAIR_STATE_CLAIMING || f->state == PAIR_STATE_BOUND ||
+        f->state == PAIR_STATE_LOCKED) {
+        return false;
+    }
+
+    memcpy(f->code, code, PAIR_CODE_LEN);
+    f->code[PAIR_CODE_LEN] = '\0';
+    f->len = (uint8_t)PAIR_CODE_LEN;
+    f->last_input_ms = now_ms;
+    f->last_result = PAIR_RESULT_OK;
+    f->state = PAIR_STATE_READY;
+    return true;
+}
+
 const char *pair_flow_code(const pair_flow_t *f)
 {
     if (f == NULL || f->len < PAIR_CODE_LEN) {

@@ -85,9 +85,20 @@ void pair_flow_init(pair_flow_t *f);
 bool pair_flow_digit(pair_flow_t *f, char ch, uint32_t now_ms);
 
 bool pair_flow_backspace(pair_flow_t *f, uint32_t now_ms);
-
 /** 清空输入但不动失败计数与锁定（用户主动重输） */
 void pair_flow_clear(pair_flow_t *f);
+
+/**
+ * 一次性写入整串 6 位码（BLE 配网通道）。
+ *
+ * 为什么不复用 pair_flow_digit 逐位喂：按键通道是**单槽**的（on_key 只存最后一次按键），
+ * 从蓝牙连发 6 个事件必然丢位。整串写入把「6 位码」当成一个原子输入，
+ * 与触屏"一位一位按"得到的状态完全一致（READY）。
+ *
+ * 合法性口径与 digit 相同：非数字一律拒绝整串（不猜、不修正）。
+ * 在途 / 已绑定 / 冷却期拒绝：那时屏幕上的码已经不是"正在编辑"的码了。
+ */
+bool pair_flow_set_code(pair_flow_t *f, const char *code, uint32_t now_ms);
 
 /** 输满才返回码，否则 NULL */
 const char *pair_flow_code(const pair_flow_t *f);

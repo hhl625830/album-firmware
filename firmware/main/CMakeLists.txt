@@ -14,6 +14,7 @@ idf_component_register(
         app_ui_model
         app_display
         app_net
+        app_ble
         app_audio
         app_voice
         app_photo
