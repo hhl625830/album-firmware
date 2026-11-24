@@ -92,7 +92,7 @@
 
 ### 4.2 真模式
 
-1. **开关**：后端 `SEARCH_ENGINE=hybrid`（默认仍 `stub-recent`/mock）、`INDEX_MODE=real`；ai-service `SEARCH_PROVIDER=mock|openai_compat`（默认 `mock`）。
+1. **开关**：后端 `SEARCH_ENGINE=hybrid`、`INDEX_MODE=real`（默认分别是 `mock-lexical` / `mock`；`stub-recent` 只是 `mock-lexical` 的旧别名，归一后打 WARN，不进响应）；ai-service `SEARCH_PROVIDER=mock|openai_compat`（默认 `mock`）。
 2. **通道**：后端通过内部 `POST /search/query`（携带 `household_id` 仅用于计量/白名单）调 ai-service；ai-service 内 `app/search/` 经 `model_gateway` 出网，沿用 `build_providers()` + 超时 2500ms / 连接错误重试 1 次 / 超时不重试 / 熔断 / 按 household 计量的既有纪律。
 3. **供应商**：未定时用 `openai_compat`（embedding 兼容接口），不写死厂商与维度；代码零改动切换，配置错误启动即失败。
 4. **索引**：异步管线从 **L0 去标识化高清副本**生成 caption/tags/embedding（技术方案 §5.2）；只喂 L1 会放大细粒度缺陷；embedding 维度默认 512（与技术方案 `asset_index` 一致）。
