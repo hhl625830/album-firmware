@@ -12,6 +12,7 @@
  * 构造阶段调 resolveSearchConfig() 做启动自检（配置矛盾 → DI 失败 → 进程起不来）。
  */
 import { Injectable, Logger } from '@nestjs/common'
+import { isProduction } from '../common/config'
 import { Db } from '../common/db'
 import { StorageService } from '../common/storage'
 import { EmbeddingClient } from './embedding-client'
@@ -41,6 +42,17 @@ interface Candidate extends RankedHit {}
 export class SearchService {
   private readonly logger = new Logger('search')
   private readonly config: SearchConfig
+  /**
+   * 演示词表（`demoTextFor`）只在非生产环境启用，这是 INDEX_MODE 最容易被忽略的一条：
+   *
+   * 它按 `content_sha256` 取模从 12 条固定文案里挑一条当 search_text。于是「找海边」
+   * 会命中大约 1/12 的照片 —— **与照片内容毫无关系**。在 e2e 里这很好（确定性、可断言），
+   * 但在真实用户手里，它是「检索看起来能用，其实在骗你」，比搜不到恶劣得多：
+   * 搜不到用户会去补标签，搜出错的东西用户会以为照片被换了。
+   *
+   * 生产环境下宁可返回 not_found（诚实的「没标注过」），也不许凭空造标签。
+   */
+  private readonly allowDemoVocab = !isProduction()
 
   constructor(
     private readonly db: Db,
@@ -90,8 +102,8 @@ export class SearchService {
     const lexicalRows: LexicalRow[] = rows.map((r) => ({
       id: String(r.id),
       created_at: r.created_at,
-      // 种子文本优先；未注入资产按 content_sha256 确定性兜底（不落库）
-      search_text: r.search_text || demoTextFor(r.content_sha256)
+      // 真实标签优先；未标注资产只在非生产环境按 sha 确定性兜底
+      search_text: this.textOf(r)
     }))
     const candidates = rank(tokens, lexicalRows, k)
     const items = await this.toHits(householdId, candidates)
@@ -128,10 +140,18 @@ export class SearchService {
       }
     }
 
+    /*
+     * LEFT JOIN 而不是 JOIN：`INDEX_MODE` 从 mock 切到 real 的瞬间，存量资产里必然有一批
+     * 「index_status=ready 但还没有向量」（mock 档 confirm 直接置 ready，且不写 embedding）。
+     * 用 INNER JOIN 它们会从候选集里**凭空消失**，既不能被向量命中、也不能进词面兜底 ——
+     * 用户看到的是「照片还在，但一张都搜不到」，而且这种状态没有任何报错。
+     * 改成 LEFT JOIN 后：没有向量的行 cosine 恒 0（自然被过滤），但只要它有真实标签，
+     * 词面兜底仍然能命中；等 indexer 补齐向量后自动进入 hybrid。
+     */
     const rows = await this.db.query<any>(
       `SELECT a.id, a.created_at, a.content_sha256, ai.search_text, ai.embedding
          FROM assets a
-         JOIN asset_index ai
+         LEFT JOIN asset_index ai
            ON ai.asset_id = a.id AND ai.household_id = a.household_id
         WHERE a.household_id = $1 AND a.deleted_at IS NULL
           AND a.upload_status = 'verified' AND a.index_status = 'ready'
@@ -171,7 +191,7 @@ export class SearchService {
     const lexicalRows: LexicalRow[] = rows.map((r) => ({
       id: String(r.id),
       created_at: r.created_at,
-      search_text: r.search_text || demoTextFor(r.content_sha256)
+      search_text: this.textOf(r)
     }))
     const keywordHits = rank(tokens, lexicalRows, k)
 
@@ -233,6 +253,17 @@ export class SearchService {
       })
     }
     return items
+  }
+
+  /**
+   * 候选行的可检索文本。真实标签优先；没有标签时：
+   *   - 非生产 → 按 sha 确定性兜底（保证 e2e 里「上传一张就能搜到」可复现）；
+   *   - 生产   → 空串（rank 会自然剔除）。宁可 not_found，也不许凭空造标签。
+   */
+  private textOf(row: { search_text?: string | null; content_sha256?: string | null }): string {
+    const seeded = String(row.search_text || '').trim()
+    if (seeded) return seeded
+    return this.allowDemoVocab ? demoTextFor(row.content_sha256) : ''
   }
 
   private logDegraded(engine: Engine, householdId: string, requestId: string): void {

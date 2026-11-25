@@ -124,8 +124,13 @@ export class LabelWorker {
       await this.writeBack(h, assetId, label)
       await this.jobs.finish(job.id, h, null)
 
+      // ai-service 自报的 name 是 'openai-compat'（连字符），此前白名单只写了
+      // 'openai_compat'（下划线），于是真接上供应商后日志仍记成 provider=unknown，
+      // 反而比 mock 更难判断。两种写法都接受，且不重写原值。
       const provider =
-        result.provider === 'mock' || result.provider === 'openai_compat'
+        result.provider === 'mock' ||
+        result.provider === 'openai-compat' ||
+        result.provider === 'openai_compat'
           ? result.provider
           : 'unknown'
       this.logger.log(

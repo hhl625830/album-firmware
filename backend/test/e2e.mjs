@@ -214,6 +214,11 @@ async function run() {
   eq(hh1.body.devices.length, 1, '4.11 家庭下有 1 台设备（重放没有产生第二台）')
   eq(hh1.body.devices[0].online, false, '4.12 设备尚未心跳 → 离线')
   eq(hh1.body.devices[0].name, '客厅相框', '4.13 设备名来自绑定请求')
+  /*
+   * 4.14 摘要必须带 SN：绑定页只有拿到它，才能确认「云端这台」=「手上这台」。
+   * 之前漏查这一列，导致已绑定自己账号的相框被误判成「绑了别的账号」，且不可重试。
+   */
+  eq(hh1.body.devices[0].sn, 'SN-E2E-1', '4.14 摘要返回设备 SN')
 
   /* ---------- 5. 票据 → 三层 PUT → confirm ---------- */
   const L0 = fakeImage('L0', 3000)
@@ -898,6 +903,12 @@ const server = spawn(process.execPath, ['dist/main.js'], {
     // 显式钉死 mock：默认值也是 mock，但默认值一改（比如上线前改成 http），
     // 这条 e2e 就会因为「连不上 ai-service」整段红掉，而不是给出一个可读的差异
     ASR_MODE: 'mock',
+    // 显式置空，挡住 .env 里的 OTA_ADMIN_TOKEN 被 dotenv 带进来：
+    // 一旦带上，/dev/ota/releases 会要求 x-admin-token，这一整段 OTA 用例全变 401。
+    OTA_ADMIN_TOKEN: '',
+    // e2e 所有请求都来自 127.0.0.1，配对反例会共享一个限流桶。
+    // 放到 50 是为了「日后加反例不至于莫名 429」；限流本身由 claim-throttle.mjs 专测。
+    CLAIM_MAX_FAILS: '50',
     NODE_ENV: 'test'
   },
   stdio: ['ignore', 'pipe', 'pipe']

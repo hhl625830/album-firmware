@@ -12,7 +12,9 @@ export class ApiError extends Error {
     readonly status: number,
     readonly code: string,
     message: string,
-    readonly details?: unknown
+    readonly details?: unknown,
+    /** 额外响应头（如 429 的 Retry-After）。由 ApiExceptionFilter 统一写回 */
+    readonly headers?: Record<string, string>
   ) {
     super(message)
   }
@@ -24,8 +26,26 @@ export const unauthorized = (code = 'UNAUTHENTICATED', msg = '未登录或会话
 export const forbidden = (code = 'FORBIDDEN', msg = '无权访问该资源') => new ApiError(403, code, msg)
 export const notFound = (code: string, msg: string) => new ApiError(404, code, msg)
 export const conflict = (code: string, msg: string) => new ApiError(409, code, msg)
-export const tooMany = (code = 'RATE_LIMITED', msg = '操作过于频繁，请稍后再试') =>
-  new ApiError(429, code, msg)
+/**
+ * 429。带 `retryAfterS` 时回 `Retry-After`：设备侧据此决定等多久再试，
+ * 客户端也就不会拿固定 1s 的退避去撞墙。
+ */
+export const tooMany = (code = 'RATE_LIMITED', msg = '操作过于频繁，请稍后再试', retryAfterS?: number) =>
+  new ApiError(429, code, msg, undefined, retryAfterS ? { 'Retry-After': String(Math.max(1, Math.ceil(retryAfterS))) } : undefined)
+
+/**
+ * 取客户端 IP（限流键）。
+ *
+ * 只信 express 的 `req.ip`：它是否采纳 `x-forwarded-for` 取决于 `trust proxy`，
+ * 而那个开关是运维显式打开的（见 main.ts 的 TRUST_PROXY）。直接读 XFF 头等于让
+ * 攻击者自己填 IP，限流就成了一张纸。
+ */
+export function requestIp(req: Request): string {
+  const raw = String(req.ip || (req.socket && req.socket.remoteAddress) || '')
+  // 双栈监听下 IPv4 会以 ::ffff:127.0.0.1 形式出现，归一化后再当键用
+  const ip = raw.startsWith('::ffff:') ? raw.slice(7) : raw
+  return ip || 'unknown'
+}
 
 /** trace 中间件：每个请求一个 id，回写响应头，便于把小程序报错和后端日志对上 */
 export function traceMiddleware(req: Request & { traceId?: string }, res: Response, next: NextFunction) {
@@ -67,6 +87,10 @@ export class ApiExceptionFilter implements ExceptionFilter {
     }
 
     if (status >= 500) this.logger.error(`[${traceId}] ${code} ${req.method} ${req.url} ${message}`)
+
+    if (exception instanceof ApiError && exception.headers) {
+      for (const [k, v] of Object.entries(exception.headers)) res.setHeader(k, v)
+    }
 
     res.status(status).json(
       details === undefined

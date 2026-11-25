@@ -11,6 +11,7 @@
  */
 import { Injectable, Logger } from '@nestjs/common'
 import { CommandService } from '../command/command.service'
+import { providerModes } from '../common/config'
 import { Db } from '../common/db'
 import { badRequest, notFound } from '../common/http'
 import { LAYERS, Layer, StorageService, isLayer } from '../common/storage'
@@ -146,8 +147,8 @@ export class AssetService {
           assetId,
           JSON.stringify(stored),
           totalBytes,
-          // 没有 ai-service 时先给 ready，否则列表永远停在「索引中」，界面无法自证链路通
-          String(process.env.INDEX_MODE || 'mock') === 'mock' ? 'ready' : 'queued',
+          // mock 档只有词面检索（不需要向量）→ 直接 ready；real 档交给 indexer 排队
+          providerModes().index === 'mock' ? 'ready' : 'queued',
           householdId
         ]
       )

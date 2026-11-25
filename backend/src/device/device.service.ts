@@ -13,6 +13,7 @@ import { createHash, randomBytes, randomInt, randomUUID, timingSafeEqual } from 
 import { Db } from '../common/db'
 import { conflict, notFound, unauthorized } from '../common/http'
 import { signDevice } from '../common/tokens'
+import { ClaimThrottle, isGuessFailure } from './claim-throttle'
 
 const CLAIM_TTL_S = Number(process.env.CLAIM_CODE_TTL_S || 600)
 
@@ -36,10 +37,25 @@ function secretMatches(secret: string, storedHex: string): boolean {
 
 @Injectable()
 export class DeviceService {
+  private readonly throttle = new ClaimThrottle()
+
   constructor(private readonly db: Db) {}
 
-  /** 6 位配对码：家庭侧生成，设备侧输入。TTL 10min，一次性 */
+  /**
+   * 6 位配对码：家庭侧生成，设备侧输入。TTL 10min，一次性。
+   *
+   * 生成新码时把本户**未使用且未过期**的旧码一起作废：每多一个存活码，
+   * 猜解面就多一份（n 个有效码 = 命中概率 n/1e6）。一个家庭同一时刻只该有
+   * 一个码在等输入，用户重新生成就是「上一个不要了」。
+   * 已 used_at 的码不动 —— 那是设备重放路径的凭据（同码同 SN 才放行）。
+   */
   async createClaimCode(householdId: string) {
+    await this.db.query(
+      `UPDATE claim_codes SET expires_at = now() - interval '1 second'
+        WHERE household_id = $1 AND used_at IS NULL AND expires_at > now()`,
+      [householdId]
+    )
+
     for (let attempt = 0; attempt < 5; attempt++) {
       const code = String(randomInt(0, 1_000_000)).padStart(6, '0')
       const row = await this.db.one<{ code: string; expires_at: Date }>(
@@ -57,6 +73,25 @@ export class DeviceService {
   }
 
   /**
+   * 设备凭码绑定（入口带猜解限流）。
+   *
+   * 这里先过闸门再进事务：被挡下的请求连「这条码存不存在」都问不到，
+   * 否则限流只挡住写入、猜解者仍能靠 404/409 的差异把 1e6 空间筛一遍。
+   * 结算口径见 ClaimThrottle：只有 404/409 算一次猜错，成功与服务端故障都退还额度。
+   */
+  async claim(body: { code: string; sn?: string | null; fw?: string | null; name?: string | null }, ip = '') {
+    this.throttle.begin(ip)
+    try {
+      const out = await this.claimOnce(body)
+      this.throttle.settle(ip, false)
+      return out
+    } catch (e) {
+      this.throttle.settle(ip, isGuessFailure(e))
+      throw e
+    }
+  }
+
+  /**
    * 设备凭码绑定：同 SN 已绑过则视为换户重绑，不新建第二台设备。
    *
    * `device_secret` 只在这一次响应里出现，服务端从此只有它的 sha256。
@@ -66,7 +101,7 @@ export class DeviceService {
    * 但「同码 + 同 SN」证明是同一台设备，重新下发新凭据并置 `replayed: true`；
    * 旧 secret 反正没送达，直接作废。不同 SN 一律 `CLAIM_CODE_USED`。
    */
-  async claim(body: { code: string; sn?: string | null; fw?: string | null; name?: string | null }) {
+  private async claimOnce(body: { code: string; sn?: string | null; fw?: string | null; name?: string | null }) {
     const secret = newSecret()
     const secretHash = hashSecret(secret)
     let replayed = false

@@ -16,6 +16,12 @@ const GET_TTL_S = Number(process.env.GET_TTL_S || 900)
 
 export interface DeviceSummary {
   device_id: string
+  /**
+   * 设备硬件序列号（BLE INFO 里上报的同一个值）。
+   * 绑定页必须靠它确认「云端这台」就是「手上这台」：只按数量判断时，
+   * 家庭已有旧相框会让第二台在 claim 完成前就被误判成绑定成功。
+   */
+  sn: string | null
   name: string
   online: boolean
   fw: string | null
@@ -41,7 +47,7 @@ export class HouseholdService {
     )
 
     const devices = await this.db.query<any>(
-      `SELECT id, name, fw, cache_count, cache_bytes, last_seen_at
+      `SELECT id, sn, name, fw, cache_count, cache_bytes, last_seen_at
          FROM devices WHERE household_id = $1 AND unbound_at IS NULL
         ORDER BY bound_at`,
       [householdId]
@@ -60,6 +66,7 @@ export class HouseholdService {
         const seen = d.last_seen_at ? new Date(d.last_seen_at).getTime() : 0
         return {
           device_id: d.id,
+          sn: d.sn ?? null,
           name: d.name,
           online: !!seen && now - seen <= ONLINE_WINDOW_S * 1000,
           fw: d.fw,

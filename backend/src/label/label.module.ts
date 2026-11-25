@@ -9,6 +9,7 @@
  * Nest DI 失败、进程退出，绝不静默退化成「默认值继续跑」。
  */
 import { Logger, Module, OnModuleDestroy, OnModuleInit } from '@nestjs/common'
+import { lastAttestation } from '../common/ai-attest'
 import { CaptionClient } from './caption-client'
 import { LabelController } from './label.controller'
 import { LabelJobService } from './label-job.service'
@@ -28,7 +29,9 @@ export class LabelModule implements OnModuleInit, OnModuleDestroy {
 
   onModuleInit(): void {
     const cfg = resolveLabelConfig()
-    const provider = String(process.env.VLM_PROVIDER || 'mock').trim().toLowerCase() || 'mock'
+    // 后端自身没有 VLM_PROVIDER 这个变量（它属于 ai-service），此前读 process.env 永远
+    // 得到 'mock'，运维看到这行会误判成「没接真供应商」。真实值取启动期 attest 的结果。
+    const provider = lastAttestation()?.actual.caption ?? 'unknown'
     // 日志契约（§4.1）：只记计数/枚举，不含 caption / tags / household_id。
     this.logger.log(
       `label_ready enabled=${cfg.enabled} scan_ms=${cfg.scan_ms} provider=${provider} index_mode=${cfg.index_mode}`

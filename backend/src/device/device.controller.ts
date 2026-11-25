@@ -1,6 +1,6 @@
 import { Body, Controller, HttpCode, Param, Post, Req, UseGuards } from '@nestjs/common'
 import { CtxRequest, DeviceGuard, SessionGuard, ctxOf } from '../common/auth'
-import { asObject, optString, reqString, reqUuid } from '../common/http'
+import { asObject, optString, reqString, reqUuid, requestIp } from '../common/http'
 import { DeviceService } from './device.service'
 
 @Controller('v1/devices')
@@ -17,14 +17,18 @@ export class DeviceController {
   /** 设备凭码绑定（设备侧，无令牌）。响应含一次性 device_secret */
   @Post('claim')
   @HttpCode(200)
-  claim(@Body() body: unknown) {
+  claim(@Req() req: CtxRequest, @Body() body: unknown) {
     const b = asObject(body)
-    return this.devices.claim({
-      code: reqString(b, 'code', 16),
-      sn: optString(b, 'sn', 64),
-      fw: optString(b, 'fw', 32),
-      name: optString(b, 'name', 32)
-    })
+    return this.devices.claim(
+      {
+        code: reqString(b, 'code', 16),
+        sn: optString(b, 'sn', 64),
+        fw: optString(b, 'fw', 32),
+        name: optString(b, 'name', 32)
+      },
+      // 限流键：public 接口没有身份，只能按来源 IP 计数（TRUST_PROXY 时取真实客户端）
+      requestIp(req)
+    )
   }
 
   /**

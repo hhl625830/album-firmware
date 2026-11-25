@@ -16,9 +16,10 @@
  *   - `Idempotency-Key`：每轮一个，重试复用同一个（重放由全局
  *     IdempotencyInterceptor 处理，返回首次响应，不会重复计费 ASR）。
  */
-import { Controller, HttpCode, Post, Req, UseGuards } from '@nestjs/common'
+import { Controller, HttpCode, Logger, Post, Req, UseGuards } from '@nestjs/common'
 import { randomUUID } from 'node:crypto'
 import { CtxRequest, DeviceGuard, ctxOf } from '../common/auth'
+import { isProduction } from '../common/config'
 import { badRequest } from '../common/http'
 import { AsrClient } from './asr-client'
 import { VoiceService, VoiceQueryResponse } from './voice.service'
@@ -29,6 +30,8 @@ const WAV_CONTENT_TYPES = ['audio/wav', 'audio/x-wav', 'audio/wave', 'applicatio
 @Controller('v1/devices/voice')
 @UseGuards(DeviceGuard)
 export class VoiceController {
+  private readonly logger = new Logger('voice')
+
   constructor(private readonly voice: VoiceService, private readonly asr: AsrClient) {}
 
   /**
@@ -68,14 +71,21 @@ export class VoiceController {
      * 若生产环境也认这个头，任何拿到设备令牌的人都能伪造识别结果，
      * 把「检索」变成「按我说的字搜」—— 那就不是 ASR 了。
      *
+     * 两道条件缺一不可：`ASR_MODE=mock` **且** 非 production。
+     * 只判前者不够 —— 演示档（ALLOW_MOCK_PROVIDERS=true）本身就是「生产上跑桩」，
+     * 恰恰是最容易被外部调到的地方；只有 dev/test 这种跑在自己电脑上的进程才需要
+     * 这个头（e2e 靠它把「喊一声 → 出图」跑成确定性用例）。
+     *
      * 值按**百分号编码的 UTF-8** 解读：HTTP 头的值域是 ByteString（0-255），
      * 中文直接塞进去会在客户端就抛 `Cannot convert argument to a ByteString`。
      * 所以 `%E6%89%BE…` → '找…'。空串（`''`）是合法输入，表示「用户没说话」。
      */
     const mockHeader = req.header('x-mock-transcript')
     let mockText: string | undefined
-    if (this.asr.isMock() && mockHeader !== undefined) {
+    if (this.asr.isMock() && !isProduction() && mockHeader !== undefined) {
       mockText = decodeMockTranscript(mockHeader)
+      /* 留痕：这条路径等于「客户端指定检索词」，事后追查「为什么搜出这张」必须看得到 */
+      this.logger.warn(`mock_transcript_applied device=${ctx.deviceId} chars=${mockText.length}`)
     }
 
     const key = req.header('idempotency-key')

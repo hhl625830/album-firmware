@@ -40,7 +40,21 @@ export function storageEnabled(): boolean {
     String(process.env.DISABLE_DEV_STORAGE) !== 'true'
 }
 
-const secret = () => process.env.STORAGE_SECRET || process.env.JWT_SECRET || 'dev-secret-change-me'
+/**
+ * 对象 URL 的签名密钥。
+ *
+ * 生产环境**不允许**回退到 JWT_SECRET：那把密钥同时签会话令牌，一次会话密钥泄露
+ * 就等于全量照片可读可覆盖、固件包可被替换。启动期 config.ts 已经拦了这条，
+ * 这里再抛一次是为了防止有人绕过体检单独 new StorageService（测试、脚本）。
+ */
+const secret = () => {
+  const own = process.env.STORAGE_SECRET
+  if (own) return own
+  if (process.env.NODE_ENV === 'production') {
+    throw new Error('STORAGE_SECRET 未配置：生产环境不允许回退到 JWT_SECRET 签对象 URL')
+  }
+  return process.env.JWT_SECRET || 'dev-secret-change-me'
+}
 const publicBase = () => (process.env.PUBLIC_BASE || `http://127.0.0.1:${process.env.PORT || 8000}`).replace(/\/$/, '')
 const ttlDefault = () => Number(process.env.PUT_TTL_S || 900)
 

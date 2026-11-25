@@ -24,6 +24,11 @@ export class IndexerModule implements OnModuleInit, OnModuleDestroy {
 
   onModuleInit(): void {
     if (String(process.env.INDEX_MODE || 'mock').trim().toLowerCase() !== 'real') return
+    /*
+     * 起定时器之前先对账一次：mock → real 切档后的首批存量资产就靠这一步回到 queued，
+     * 而不是等 5 分钟后第一轮对账。失败不阻断启动（对账本身是可重入的）。
+     */
+    void this.indexer.reconcile()
     const raw = Number(process.env.INDEX_SCAN_MS || DEFAULT_SCAN_MS)
     const ms = Number.isFinite(raw) && raw > 0 ? raw : DEFAULT_SCAN_MS
     this.logger.log(`indexer_started interval_ms=${ms}`)
