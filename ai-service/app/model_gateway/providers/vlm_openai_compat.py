@@ -52,6 +52,12 @@ def _parse_content(content: str) -> tuple[str, list[str]]:
             tags = [t.strip() for t in tgs if t.strip()]
             return cap.strip(), tags[:_MAX_TAGS]
 
+    # 截断的 JSON 绝不进兜底：以 { 或 [ 开头却解析失败，说明是 max_tokens
+    # 截断/模型吐了半个对象。放行会把 `{"caption":"...` 原文当 caption 落库，
+    # 搜索_text 从此带着 JSON 噪声，且 label_source=vlm 看起来像真标签。
+    if text.startswith(("{", "[")):
+        raise VlmError("server", "模型返回 JSON 无法解析（疑似截断）")
+
     # 兜底：逐行 `caption: ...` / `tags: a, b, c`；没有前缀时首行当 caption
     caption = ""
     tags: list[str] = []
@@ -100,7 +106,10 @@ class OpenAICompatVlmProvider:
                     ],
                 },
             ],
-            "max_tokens": 200,
+            # 中文 JSON（caption + 最多 12 个标签）在 200 token 处偶发被截断，
+            # 截断串会被 _parse_content 的逐行兜底当成 caption 写库（真实踩过）。
+            # 1024 是上限不是实耗，正常输出仍在 100~200；提高只为消除尾部截断。
+            "max_tokens": 1024,
             "temperature": 0,
         }
         headers = {"authorization": f"Bearer {self._api_key}"}

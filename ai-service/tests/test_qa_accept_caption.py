@@ -41,6 +41,18 @@ def test_pure_json_response_is_parsed():
     assert tags == ["海边", "落日", "海边"]
 
 
+def test_truncated_json_response_is_rejected():
+    """被 max_tokens 截断的半个 JSON 绝不进兜底，否则原文会当 caption 落库。"""
+    for broken in (
+        '{"caption":"粉色水彩花朵的花瓣中隐现婴儿人脸。","',
+        '{"caption":"花园", "tags":["花',
+        '[{"caption":"未完成',
+    ):
+        with pytest.raises(VlmError) as err:
+            _parse_content(broken)
+        assert err.value.kind == "server"
+
+
 def test_caption_tags_text_response_is_parsed():
     """模型没听提示词、吐了 caption:/tags: 逐行文本时的兜底解析。"""
     content = "caption: 孩子的周岁宴\ntags: 周岁, 生日蛋糕、家人 亲友"
