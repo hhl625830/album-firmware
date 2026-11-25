@@ -57,8 +57,25 @@ export class AssetController {
       },
       // tags 原样透传（unknown）：类型校验只有 label-text.ts 一处，这里再判一次就会分叉
       caption: optString(b, 'caption', CAPTION_RAW_MAX),
-      tags: b.tags
+      tags: b.tags,
+      // A02：不传就保留票据阶段的值；格式校验在 asset.service（唯一口径）
+      media_type: optString(b, 'media_type', 80),
+      perceptual_hash: optString(b, 'perceptual_hash', 16)
     })
+  }
+
+  /**
+   * 收藏状态的唯一写者。body 只接受显式 boolean：
+   * 漏传 / 传字符串都报 400，避免 undefined 被 SQL 写成 null 破坏 NOT NULL 契约。
+   */
+  @Post(':assetId/favorite')
+  @UseGuards(SessionGuard)
+  favorite(@Req() req: CtxRequest, @Param('assetId') assetId: string, @Body() body: unknown) {
+    const b = asObject(body)
+    if (typeof b.favorite !== 'boolean') {
+      throw badRequest('INVALID_ARGUMENT', 'favorite 必须是 boolean')
+    }
+    return this.assets.favorite(ctxOf(req).householdId, assetId, b.favorite)
   }
 
   /** 重排索引：failed/ready → queued，交 IndexerService 重跑（真模式用） */

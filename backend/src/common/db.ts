@@ -114,6 +114,27 @@ export class Db implements OnApplicationShutdown {
   }
 
   /**
+   * 新表（album_prefs）RLS 的唯一 household_id 注入点。
+   *
+   * 在事务里用 set_config(..., true) 等价于 `SET LOCAL app.household_id = $1`：
+   * pg / pglite 都支持参数化调用，且事务结束后自动失效，不会把租户上下文泄漏给
+   * 同一连接池的下一个请求。既有 query()/tx() 的行为完全不变 —— 只有显式调用
+   * 本方法的事务才带租户上下文。
+   *
+   * 调用方传入的 householdId 必须来自鉴权会话（ctxOf(req).householdId），
+   * 绝不能取请求体 / query / path。
+   */
+  async withHousehold<T>(householdId: string, fn: (q: QueryFn) => Promise<T>): Promise<T> {
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(householdId || '')) {
+      throw new Error('withHousehold: household_id 必须是 uuid（只能由鉴权会话派生）')
+    }
+    return this.tx(async (q) => {
+      await q("SELECT set_config('app.household_id', $1, true)", [householdId])
+      return fn(q)
+    })
+  }
+
+  /**
    * 关库。**必须幂等**：AppModule 关闭与测试里的 app.close() 可能同时走到这里，
    * 第二次 close 一个已关的 pglite 会抛，反而把优雅退出变成非零退出。
    */
@@ -237,4 +258,12 @@ export async function migrate(db: Db, log: (msg: string) => void = () => {}): Pr
     log(`applied ${file}`)
   }
   return applied
+}
+
+/**
+ * 函数式入口：与 `db.withHousehold(hh, fn)` 完全等价，给不方便持有 Db 实例的调用方用。
+ * 只有一层转发，租户注入逻辑仍只有 Db.withHousehold 一处。
+ */
+export function withHousehold<T>(db: Db, householdId: string, fn: (q: QueryFn) => Promise<T>): Promise<T> {
+  return db.withHousehold<T>(householdId, fn)
 }

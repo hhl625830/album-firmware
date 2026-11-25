@@ -35,7 +35,10 @@ export class UploadController {
       content_sha256: reqString(b, 'content_sha256', 64),
       bytes,
       captured_at: optString(b, 'captured_at', 40),
-      layers: parseLayers(b.layers)
+      layers: parseLayers(b.layers),
+      // A02 可选元数据：不传就不加键/不写列，既有票据请求体逐字节不变
+      media_type: optString(b, 'media_type', 80),
+      perceptual_hash: optString(b, 'perceptual_hash', 16)
     })
   }
 }

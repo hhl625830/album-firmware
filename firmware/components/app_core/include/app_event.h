@@ -184,6 +184,29 @@ app_err_t app_event_wait(app_event_t *out, uint32_t timeout_ms);
 uint32_t app_event_dropped_count(void);
 uint32_t app_event_queue_depth(void);
 
+/* ---------------------------------------------------------------------------
+ * v1.3 键位语义（T01 只追加契约，不含实现；实现归 T04 的 app_key.c）
+ *
+ * 四个 ADC 键已在 BSP 上存在，枚举值是稳定 ABI，T04 不得重排。
+ * app_key 层把电压采样归一成「键 + 手势」，再 post 既有值事件；
+ * 本文件不新增事件 ID —— EV_ID_MAX 之前的 ABI 冻结，避免 host 单测基线漂移。
+ *
+ * 手势 → 既有事件语义（消费方各自订阅，app_key 只表达「按了什么」）：
+ *   VOL_UP / VOL_DOWN 单击：EV_PAIR_KEY 的数字位导航 / 候选翻页（由当前场景解释）
+ *   MODE   单击：EV_UI_SELECT（候选条选择）；双击：场景切换请求（T04 定义）
+ *   SET    单击：EV_VOICE_MUTE_TOGGLE；双击：EV_PAIR_CODE 入口；
+ *          长按：EV_UI_UNBIND_HOLD → EV_UI_UNBIND_ASK → EV_UI_UNBIND_CHOICE
+ *          取消（松手 / 移开）必须发 EV_UI_UNBIND_HOLD(0)，且**不清除任何数据**。
+ * 长按进度只送事件、不做阻塞 IO；二次确认前不执行任何不可撤销动作。
+ * ------------------------------------------------------------------------- */
+typedef enum {
+    APP_KEY_VOL_UP = 0,
+    APP_KEY_VOL_DOWN,
+    APP_KEY_MODE,
+    APP_KEY_SET,
+    APP_KEY_ID_MAX
+} app_key_id_t;
+
 #ifdef __cplusplus
 }
 #endif

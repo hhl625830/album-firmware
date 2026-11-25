@@ -8,6 +8,7 @@
  */
 import { Injectable } from '@nestjs/common'
 import { randomUUID } from 'node:crypto'
+import { checkMediaType, checkPhash } from '../asset/asset.service'
 import { Db } from '../common/db'
 import { badRequest, forbidden } from '../common/http'
 import { LAYERS, Layer, StorageService, isLayer } from '../common/storage'
@@ -25,6 +26,10 @@ export interface TicketInput {
   bytes: number
   captured_at: string | null
   layers: { layer: Layer; width: number; height: number }[]
+  /** A02 可选格式标注：只有归一后产物的 MIME，不影响 L0/L1/L2 定义 */
+  media_type?: string | null
+  /** A02 可选 64bit dHash（16 位 hex），由手机端对归一后的 L0 计算 */
+  perceptual_hash?: string | null
 }
 
 @Injectable()
@@ -35,6 +40,9 @@ export class UploadService {
     if (!/^[0-9a-f]{64}$/i.test(input.content_sha256)) {
       throw badRequest('INVALID_ARGUMENT', 'content_sha256 必须是 64 位十六进制')
     }
+    // A02 元数据与 confirm 共用 asset.service 的校验口径（纯函数，不产生模块循环依赖）
+    const mediaType = checkMediaType(input.media_type)
+    const phash = checkPhash(input.perceptual_hash)
     const got = new Set(input.layers.map((l) => l.layer))
     for (const layer of LAYERS) {
       if (!got.has(layer)) throw badRequest('INVALID_ARGUMENT', `缺少 ${layer} 层`)
@@ -69,10 +77,23 @@ export class UploadService {
 
     const assetId = pending?.id ?? randomUUID()
     if (!pending) {
+      /*
+       * 新列在发票阶段就写进 assets（与 captured_at 同一载体）——
+       * uploads 表保持零结构变更，续传也不需要新字段来搬运这两项元数据。
+       * confirm 再用 COALESCE 回写可选覆盖值；不传时这里的值原样保留。
+       */
       await this.db.query(
-        `INSERT INTO assets (id, household_id, content_sha256, bytes, captured_at)
-         VALUES ($1, $2, $3, $4, $5)`,
-        [assetId, householdId, sha, input.bytes, input.captured_at]
+        `INSERT INTO assets (id, household_id, content_sha256, bytes, captured_at, media_type, perceptual_hash)
+         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+        [assetId, householdId, sha, input.bytes, input.captured_at, mediaType, phash]
+      )
+    } else if (mediaType || phash) {
+      // 换票续传：只刷新新传入的元数据，不碰 upload_status / layers 等既有状态
+      await this.db.query(
+        `UPDATE assets SET media_type = COALESCE($3, media_type),
+                           perceptual_hash = COALESCE($4, perceptual_hash)
+          WHERE id = $1 AND household_id = $2`,
+        [assetId, householdId, mediaType, phash]
       )
     }
 

@@ -13,6 +13,12 @@ export class NoHouseholdIdGuard implements CanActivate {
     const req = context.switchToHttp().getRequest<Request>()
     assertNoHouseholdId(req.body)
     assertNoHouseholdId(req.query)
+    /*
+     * 新端点 favorite 走 `/v1/assets/:assetId/favorite`，归属字段没有理由出现在
+     * path 参数里；全局守卫补扫 params，避免将来有人加 `:household_id` 路由时漏网。
+     * header 不扫：Authorization / X-Trace-Id 等是正常字段，自有鉴权链负责。
+     */
+    assertNoHouseholdId(req.params)
     return true
   }
 }

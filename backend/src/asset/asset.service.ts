@@ -30,10 +30,30 @@ export interface ConfirmInput {
    */
   caption?: string | null
   tags?: unknown
+  /** A02 可选格式标注；不传时保留票据阶段写入的值，绝不用默认值覆盖 */
+  media_type?: string | null
+  /** A02 可选 64bit dHash（16 位 hex）；不传时保留原值 */
+  perceptual_hash?: string | null
 }
 
 function normalizeEtag(v: string): string {
   return String(v || '').replace(/^W\//, '').replace(/"/g, '').toLowerCase()
+}
+
+const MEDIA_TYPE_RE = /^image\/(jpeg|png|heic)$/
+const PHASH_RE = /^[0-9a-f]{16}$/i
+
+/** A02 元数据校验：upload.service 与 confirm 共用这一处口径，避免两处正则漂移 */
+export function checkMediaType(value: string | null | undefined): string | null {
+  if (value === null || value === undefined) return null
+  if (!MEDIA_TYPE_RE.test(value)) throw badRequest('INVALID_ARGUMENT', 'media_type 必须是 image/jpeg、image/png 或 image/heic')
+  return value
+}
+
+export function checkPhash(value: string | null | undefined): string | null {
+  if (value === null || value === undefined) return null
+  if (!PHASH_RE.test(value)) throw badRequest('INVALID_ARGUMENT', 'perceptual_hash 必须是 16 位 hex（64bit dHash）')
+  return value.toLowerCase()
 }
 
 @Injectable()
@@ -58,7 +78,7 @@ export class AssetService {
     params.push(limit + 1)
 
     const rows = await this.db.query<any>(
-      `SELECT id, layers, upload_status, index_status, created_at
+      `SELECT id, layers, upload_status, index_status, created_at, captured_at, favorite, media_type
          FROM assets WHERE ${where}
         ORDER BY created_at DESC, id DESC
         LIMIT $${params.length}`,
@@ -79,7 +99,13 @@ export class AssetService {
         preview_url: this.previewOf(r.layers),
         upload_status: r.upload_status,
         index_status: r.index_status,
-        created_at: new Date(r.created_at).toISOString()
+        created_at: new Date(r.created_at).toISOString(),
+        /** 拍摄时间缺失就是 null：绝不用 created_at（上传时间）兜底 */
+        capture_time: r.captured_at ? new Date(r.captured_at).toISOString() : null,
+        /** 上传时间：created_at 的对外别名，不新增 DB 列 */
+        upload_time: new Date(r.created_at).toISOString(),
+        favorite: r.favorite === true,
+        media_type: r.media_type ?? null
       })),
       next_cursor: rows.length > limit ? this.encodeCursor(last.created_at, last.id) : null
     }
@@ -140,7 +166,9 @@ export class AssetService {
       await q('UPDATE uploads SET confirmed_at = now() WHERE id = $1', [upload.id])
       const rows = await q<any>(
         `UPDATE assets
-            SET layers = $2, bytes = $3, upload_status = 'verified', index_status = $4
+            SET layers = $2, bytes = $3, upload_status = 'verified', index_status = $4,
+                media_type = COALESCE($6::text, media_type),
+                perceptual_hash = COALESCE($7::text, perceptual_hash)
           WHERE id = $1 AND household_id = $5 AND deleted_at IS NULL
           RETURNING id, upload_status, index_status`,
         [
@@ -149,7 +177,9 @@ export class AssetService {
           totalBytes,
           // mock 档只有词面检索（不需要向量）→ 直接 ready；real 档交给 indexer 排队
           providerModes().index === 'mock' ? 'ready' : 'queued',
-          householdId
+          householdId,
+          checkMediaType(input.media_type),
+          checkPhash(input.perceptual_hash)
         ]
       )
       if (!rows.length) throw notFound('ASSET_NOT_FOUND', '资产不存在')
@@ -251,6 +281,24 @@ export class AssetService {
       this.logger.warn(`对象删除失败，留待 GC：${key}`)
     }
     return { asset_id: assetId, deleted: true, purged: removed }
+  }
+
+  /**
+   * 收藏状态（A02）的**唯一写者**。
+   *
+   * confirm / remove / reindex 都不碰 favorite 列；A03 收藏模板与 A05 排序只读。
+   * UPDATE 的 WHERE 带 household_id + deleted_at，跨户或已删资产一律 404，
+   * 不泄露「这张资产存在但不属于你」这一信息。
+   */
+  async favorite(householdId: string, assetId: string, favorite: boolean) {
+    const rows = await this.db.query<{ id: string; favorite: boolean }>(
+      `UPDATE assets SET favorite = $3
+        WHERE id = $1 AND household_id = $2 AND deleted_at IS NULL
+        RETURNING id, favorite`,
+      [assetId, householdId, favorite]
+    )
+    if (!rows.length) throw notFound('ASSET_NOT_FOUND', '资产不存在')
+    return { asset_id: assetId, favorite: rows[0].favorite === true }
   }
 
   /**
