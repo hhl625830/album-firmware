@@ -21,6 +21,8 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from .asr.router import router as asr_router
+from .caption.config import caption_settings  # import 期校验：拼错 provider 服务起不来
+from .caption.router import router as caption_router
 from .config import search_settings, settings
 from .errors import ApiError
 from .search.router import router as search_router
@@ -53,6 +55,15 @@ async def lifespan(_: FastAPI) -> AsyncIterator[None]:
     )
     if search_settings.provider == "mock":
         logger.warning("search_mock_mode 生产环境必须设置 SEARCH_PROVIDER=openai_compat")
+    logger.info(
+        "caption_ready provider=%s fallback=%s timeout_ms=%d model=%s",
+        caption_settings.provider,
+        caption_settings.fallback_provider or "-",
+        caption_settings.timeout_ms,
+        caption_settings.model if caption_settings.provider == "openai_compat" else "hash-mock",
+    )
+    if caption_settings.provider == "mock":
+        logger.warning("caption_mock_mode 生产环境必须设置 VLM_PROVIDER=openai_compat")
     yield
 
 
@@ -60,6 +71,7 @@ app = FastAPI(title="album ai-service", version="0.2.0", lifespan=lifespan)
 
 app.include_router(asr_router)
 app.include_router(search_router)
+app.include_router(caption_router)
 
 
 @app.exception_handler(ApiError)
@@ -84,4 +96,5 @@ async def healthz() -> dict[str, object]:
         "timeout_ms": settings.timeout_ms,
         "search_provider": search_settings.provider,
         "embed_dim": search_settings.embed_dim,
+        "caption_provider": caption_settings.provider,
     }

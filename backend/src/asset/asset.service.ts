@@ -14,6 +14,7 @@ import { CommandService } from '../command/command.service'
 import { Db } from '../common/db'
 import { badRequest, notFound } from '../common/http'
 import { LAYERS, Layer, StorageService, isLayer } from '../common/storage'
+import { LabelJobService } from '../label/label-job.service'
 import { buildSearchText } from '../search/label-text'
 
 const GET_TTL_S = Number(process.env.GET_TTL_S || 900)
@@ -41,7 +42,8 @@ export class AssetService {
   constructor(
     private readonly db: Db,
     private readonly storage: StorageService,
-    private readonly commands: CommandService
+    private readonly commands: CommandService,
+    private readonly jobs: LabelJobService
   ) {}
 
   async list(householdId: string, limit: number, cursor: string | null) {
@@ -153,21 +155,35 @@ export class AssetService {
 
       const label = buildSearchText(input.caption, input.tags)
       if (label) {
+        /*
+         * 用户手填 = label_source='user'（锁定态）。source 仍是 'pipeline'：
+         * 它只标写入通道，不标作者，也不加 vlm 枚举（设计 §0.1）。
+         * WHERE asset_index.household_id=$2 是第二道跨户锁。
+         */
         await q(
           `INSERT INTO asset_index
-             (asset_id, household_id, search_text, source, index_version, updated_at)
-           VALUES ($1, $2, $3, 'pipeline', 'v1', now())
+             (asset_id, household_id, search_text, source, label_source, index_version, updated_at)
+           VALUES ($1, $2, $3, 'pipeline', 'user', 'v1', now())
            ON CONFLICT (asset_id) DO UPDATE SET
              household_id  = EXCLUDED.household_id,
              search_text   = EXCLUDED.search_text,
              source        = 'pipeline',
+             label_source  = 'user',
              index_version = 'v1',
-             updated_at    = now()`,
+             updated_at    = now()
+           WHERE asset_index.household_id = $2`,
           [assetId, householdId, label.text]
         )
         labelChars = label.text.length
         labelTagCount = label.tags.length
       }
+
+      /*
+       * 入队排在标签 upsert 之后、且共用同一个事务：worker 看不见未提交的任务，
+       * 回写 SQL 再带 label_source CASE 守卫做第二道锁 —— 两道保证下用户永远赢。
+       * 未填描述也要入队：VLM 正是给「没写字的照片」补标签的。
+       */
+      await this.jobs.enqueueInTx(q, assetId, householdId)
       return rows[0]
     })
 

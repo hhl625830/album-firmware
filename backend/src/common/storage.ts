@@ -114,6 +114,20 @@ export class StorageService {
     return fs.readFileSync(file)
   }
 
+  /**
+   * 服务端内部直读对象字节（**免签名**），只供 label worker 读 L0 去标识化副本。
+   *
+   * 外部一律走 presignGet + read(key, exp, sig)：那道签名是公网边界。
+   * 这里不签名是因为调用方是同进程、且 key 来自数据库 `layers.L0.key`
+   * （服务端自己写入的确定性键），localPath 仍会挡 `../` 穿越。
+   * 绝不用它去读 L1/L2 或任何原图路径 —— worker 的 claim SQL 只取 L0.key。
+   */
+  readByKey(key: string): Buffer {
+    const file = this.localPath(key)
+    if (!fs.existsSync(file)) throw notFound('OBJECT_NOT_FOUND', '对象不存在')
+    return fs.readFileSync(file)
+  }
+
   head(key: string): ObjectMeta {
     const file = this.localPath(key)
     if (!fs.existsSync(file)) return { exists: false, etag: null, bytes: 0 }

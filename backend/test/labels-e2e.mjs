@@ -423,7 +423,7 @@ test('脚本：归属不符的资产按 skipped 计数，计数闭合且不崩',
     })
     const r = runLabelScript(['--household', randomUUID(), '--file', file], env)
     assert.equal(r.status, 0, `脚本应正常退出：${r.stdout || ''}${r.stderr || ''}`)
-    assert.match(r.stdout, /upserted=0 requeued=0 skipped=1 invalid=0 total=1/, r.stdout)
+    assert.match(r.stdout, /upserted=0 requeued=0 skipped=1 invalid=0 locked=0 total=1/, r.stdout)
     // WARN 走 stderr（console.warn）：不静默跳过是脚本的硬纪律，必须能被看见
     assert.match(r.stderr, /资产不属于户/, r.stderr)
   } finally {
@@ -474,12 +474,12 @@ test('脚本：真实跑批把 search_text/source 写进 asset_index，且不动
     const r = runLabelScript(['--household', hh, '--file', file], env)
     assert.equal(r.status, 0, `脚本应正常退出：${r.stdout || ''}${r.stderr || ''}`)
     // mock 模式不重新入队（requeued=0），real 模式的行为由 real 重算专项验证覆盖
-    assert.match(r.stdout, /upserted=2 requeued=0 skipped=1 invalid=0 total=3/, r.stdout)
+    assert.match(r.stdout, /upserted=2 requeued=0 skipped=1 invalid=0 locked=0 total=3/, r.stdout)
 
     const check = new PGlite(dbDir)
     try {
       const rows = await check.query(
-        `SELECT asset_id, search_text, source, index_version, embedding
+        `SELECT asset_id, search_text, source, label_source, index_version, embedding
            FROM asset_index ORDER BY asset_id`
       )
       const byId = new Map(rows.rows.map((row) => [String(row.asset_id), row]))
@@ -489,12 +489,14 @@ test('脚本：真实跑批把 search_text/source 写进 asset_index，且不动
       const inserted = byId.get(aNew)
       assert.equal(inserted.search_text, '海边 落日 度假', 'caption + 去重后的 tags')
       assert.equal(inserted.source, 'pipeline', '来源必须标 pipeline，评测可信度靠它')
+      assert.equal(inserted.label_source, 'manual', '存量脚本写的是人工标签（锁定态）')
       assert.equal(inserted.index_version, 'v1')
       assert.equal(inserted.embedding, null, '脚本不产向量，embedding 必须留空')
 
       const updated = byId.get(aSeed)
       assert.equal(updated.search_text, '灯塔 礁石 海岸', 'seed 行被覆盖')
       assert.equal(updated.source, 'pipeline', '覆盖后来源要改成 pipeline')
+      assert.equal(updated.label_source, 'manual', 'auto 行可被人工脚本覆盖并锁定')
       assert.deepEqual(
         Array.from(updated.embedding || []),
         [0.5, 0.5],
@@ -529,6 +531,68 @@ test('脚本：--dry-run 不连库、不写库，错误数据按 invalid 计数'
     assert.match(r.stdout, /将写 1 \/ 非法 3 \/ 共 4/, r.stdout)
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
+test('脚本：user / manual 与 user_label 任务一律计入 locked，文字不动', async () => {
+  const { dbDir, env } = prepareScriptDb()
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'album-label-json-'))
+  const { PGlite } = await import('@electric-sql/pglite')
+  const hh = randomUUID()
+  const aUser = randomUUID()
+  const aJob = randomUUID()
+  try {
+    const seed = new PGlite(dbDir)
+    await seed.query('INSERT INTO households (id, name) VALUES ($1, $2)', [hh, '锁定测试户'])
+    for (const id of [aUser, aJob]) {
+      await seed.query(
+        `INSERT INTO assets (id, household_id, content_sha256, upload_status, index_status)
+         VALUES ($1, $2, $3, 'verified', 'ready')`,
+        [id, hh, createHash('sha256').update(id).digest('hex')]
+      )
+    }
+    await seed.query(
+      `INSERT INTO asset_index (asset_id, household_id, search_text, source, label_source, index_version)
+       VALUES ($1, $2, '用户手写的周岁宴', 'pipeline', 'user', 'v1')`,
+      [aUser, hh]
+    )
+    await seed.query(
+      `INSERT INTO asset_index (asset_id, household_id, search_text, source, label_source, index_version)
+       VALUES ($1, $2, '机器打的旧标签', 'pipeline', 'vlm', 'v1')`,
+      [aJob, hh]
+    )
+    await seed.query(
+      `INSERT INTO label_jobs (id, asset_id, household_id, status, skipped_reason)
+       VALUES ($1, $2, $3, 'succeeded', 'user_label')`,
+      [randomUUID(), aJob, hh]
+    )
+    await seed.close()
+
+    const file = writeJson(tmp, 'plan.json', {
+      assets: [
+        { asset_id: aUser, caption: '不该覆盖的机器标签' },
+        { asset_id: aJob, caption: '也不该覆盖' }
+      ]
+    })
+    const r = runLabelScript(['--household', hh, '--file', file], env)
+    assert.equal(r.status, 0, `脚本应正常退出：${r.stdout || ''}${r.stderr || ''}`)
+    assert.match(r.stdout, /upserted=0 requeued=0 skipped=0 invalid=0 locked=2 total=2/, r.stdout)
+    assert.match(r.stderr, /锁定态/, r.stderr)
+
+    const check = new PGlite(dbDir)
+    try {
+      const rows = await check.query('SELECT asset_id, search_text, label_source FROM asset_index')
+      const byId = new Map(rows.rows.map((row) => [String(row.asset_id), row]))
+      assert.equal(byId.get(aUser).search_text, '用户手写的周岁宴')
+      assert.equal(byId.get(aUser).label_source, 'user')
+      assert.equal(byId.get(aJob).search_text, '机器打的旧标签')
+      assert.equal(byId.get(aJob).label_source, 'vlm')
+    } finally {
+      await check.close()
+    }
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true })
+    fs.rmSync(dbDir, { recursive: true, force: true })
   }
 })
 

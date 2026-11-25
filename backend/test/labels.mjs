@@ -186,3 +186,14 @@ test('同一输入两次调用结果完全一致（纯函数，无时钟/无随�
   const b = buildSearchText('海边 日落', ['度假', '夏日'])
   assert.deepEqual(a, b)
 })
+
+test('label_source 无关性：唯一装配点只感知 caption/tags，不感知文字作者', () => {
+  // auto / vlm / user / manual 四种来源都由调用方在 SQL 侧决定；
+  // buildSearchText 的签名与输出里都不该出现来源字段，否则两处口径会分叉。
+  for (const source of ['auto', 'vlm', 'user', 'manual']) {
+    const out = buildSearchText('孩子的周岁宴', ['家庭', '纪念日'])
+    assert.deepEqual(out, { text: '孩子的周岁宴 家庭 纪念日', tags: ['家庭', '纪念日'] })
+    assert.equal(Object.keys(out).includes('label_source'), false, `${source} 不该影响装配结果`)
+    assert.equal(Object.keys(out).includes('source'), false, `${source} 不该影响装配结果`)
+  }
+})

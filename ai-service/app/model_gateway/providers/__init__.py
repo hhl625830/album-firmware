@@ -81,3 +81,35 @@ class EmbeddingProvider(Protocol):
 
     async def embed(self, text: str, timeout_s: float) -> EmbeddingResult:
         ...  # pragma: no cover - Protocol
+
+
+# ==================== VLM 图片描述（本次新增）====================
+# 与 ASR / Embedding 平行的第三套协议/结果类型，**上面任何定义一行不动**。
+# 复用 ProviderError 的 kind 语义（timeout/server/client/network），
+# 单独取一个别名 VlmError，让图片描述侧的报错一眼可辨来源。
+# VlmGateway 只持有 CircuitBreaker，**不实例化 Metering**。
+
+
+@dataclass(frozen=True)
+class CaptionResult:
+    """一次成功描述的结果（字段与 `CaptionResponse` 同形）。"""
+
+    caption: str
+    tags: list[str]
+    provider: str
+    ms: int
+
+
+class VlmError(ProviderError):
+    """VLM 供应商调用失败。kind 语义完全复用 ``ProviderError``。"""
+
+    pass
+
+
+class VlmProvider(Protocol):
+    """图片描述供应商接口：mock（默认，确定性）与 openai_compat（生产）。"""
+
+    name: str
+
+    async def describe(self, image_bytes: bytes, timeout_s: float) -> CaptionResult:
+        ...  # pragma: no cover - Protocol

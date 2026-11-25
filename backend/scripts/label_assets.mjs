@@ -12,10 +12,12 @@
  * 输入 JSON：
  *   { "assets": [ { "asset_id": "uuid", "caption": "...", "tags": ["...", "..."] } ] }
  *
- * 落库口径与 confirm 完全一致：只写 search_text / source='pipeline' / index_version='v1' /
- * updated_at，**不碰** embedding 与 assets.index_status（那是 indexer 与 /reindex 的地盘）。
+ * 落库口径：只写 search_text / source='pipeline' / label_source='manual' /
+ * index_version='v1' / updated_at，**mock 档不碰** embedding 与 assets.index_status
+ * （那是 indexer 与 /reindex 的地盘；real 档按既有口径清向量 + requeue）。
+ * user/manual 锁定态一律跳过，计入 locked。
  *
- * 计数闭合：total === upserted + skipped + invalid，不闭合就 exit(1)。
+ * 计数闭合：total === upserted + skipped + invalid + locked，不闭合就 exit(1)。
  * 「安静地少写几张」比脚本崩掉更危险：评测集少一张，相关性结论就悄悄失真。
  */
 import { createRequire } from 'node:module'
@@ -75,16 +77,29 @@ function readEntries(file) {
   return entries
 }
 
-/** 与 confirm 同一条 upsert；source 固定 'pipeline'（真实链路产出，区别于 seed / demo-vocab） */
+/**
+ * 与 confirm 同形的守卫式 upsert（设计 §4.4）：
+ *   - source 固定 'pipeline'（写入通道），label_source 固定 'manual'（文字作者）；
+ *   - 与 VLM 回写完全一致的 CASE 守卫：user/manual 锁定态绝不覆盖，auto/vlm 可覆盖；
+ *   - WHERE asset_index.household_id = $2 是第二道跨户锁。
+ * 命中锁定的条目在 JS 侧先计 locked 并跳过（见主循环），SQL 守卫是第二道保险。
+ */
 const UPSERT_SQL = `INSERT INTO asset_index
-   (asset_id, household_id, search_text, source, index_version, updated_at)
- VALUES ($1, $2, $3, 'pipeline', 'v1', now())
+   (asset_id, household_id, search_text, source, label_source, index_version, updated_at)
+ VALUES ($1, $2, $3, 'pipeline', 'manual', 'v1', now())
  ON CONFLICT (asset_id) DO UPDATE SET
-   household_id  = EXCLUDED.household_id,
-   search_text   = EXCLUDED.search_text,
-   source        = 'pipeline',
-   index_version = 'v1',
-   updated_at    = now()`
+   search_text  = CASE WHEN asset_index.label_source IN ('auto','vlm') THEN EXCLUDED.search_text ELSE asset_index.search_text END,
+   source       = CASE WHEN asset_index.label_source IN ('auto','vlm') THEN 'pipeline' ELSE asset_index.source END,
+   label_source = CASE WHEN asset_index.label_source IN ('auto','vlm') THEN 'manual' ELSE asset_index.label_source END,
+   updated_at   = CASE WHEN asset_index.label_source IN ('auto','vlm') THEN now() ELSE asset_index.updated_at END
+ WHERE asset_index.household_id = $2`
+
+/** 归属 + 锁定态一次查清：资产必须同户未删；用户/人工标签进 locked 不被动。 */
+const OWNER_SQL = `SELECT ai.label_source, j.skipped_reason
+   FROM assets a
+   LEFT JOIN asset_index ai ON ai.asset_id = a.id AND ai.household_id = a.household_id
+   LEFT JOIN label_jobs j ON j.asset_id = a.id AND j.household_id = a.household_id
+  WHERE a.id = $1 AND a.household_id = $2 AND a.deleted_at IS NULL`
 
 /*
  * real 模式必须把资产重新入队，否则向量停留在旧文本：
@@ -95,7 +110,7 @@ const UPSERT_SQL = `INSERT INTO asset_index
 const REQUEUE_ASSET_SQL = `UPDATE assets SET index_status = 'queued'
   WHERE id = $1 AND household_id = $2 AND deleted_at IS NULL AND index_status IN ('ready', 'failed')`
 const CLEAR_EMBEDDING_SQL = `UPDATE asset_index SET embedding = NULL, updated_at = now()
-  WHERE asset_id = $1 AND household_id = $2`
+  WHERE asset_id = $1 AND household_id = $2 AND label_source = 'manual'`
 
 async function main() {
   const args = parseArgs(process.argv.slice(2))
@@ -162,6 +177,7 @@ async function main() {
   const indexMode = String(process.env.INDEX_MODE || 'mock').trim().toLowerCase()
   let upserted = 0
   let requeued = 0
+  let locked = 0
   try {
     for (const p of planned) {
       /*
@@ -169,12 +185,23 @@ async function main() {
        * 不校验就直接 upsert，等于给了脚本一个把 A 户标签写进 B 户索引的入口（串户）。
        * deleted_at IS NULL 同理：已删资产不该再出现在检索里。
        */
-      const asset = await db.one('SELECT household_id FROM assets WHERE id = $1 AND deleted_at IS NULL', [
-        p.assetId
-      ])
-      if (!asset || String(asset.household_id).toLowerCase() !== args.household.toLowerCase()) {
+      const owner = await db.one(OWNER_SQL, [p.assetId, args.household])
+      if (!owner) {
         console.warn(`[label] ⚠ 资产不属于户 ${args.household}（或已删除），跳过：${p.assetId}`)
         skipped++
+        continue
+      }
+      /*
+       * 用户手填 / 人工补的文字绝不被动：label_jobs.skipped_reason='user_label'
+       * 说明 worker 曾因用户标签跳过这条；asset_index.label_source 是锁定态同理。
+       */
+      if (
+        owner.skipped_reason === 'user_label' ||
+        owner.label_source === 'user' ||
+        owner.label_source === 'manual'
+      ) {
+        console.warn(`[label] ⚠ ${p.assetId} 用户/人工标签为锁定态，跳过`)
+        locked++
         continue
       }
       await db.query(UPSERT_SQL, [p.assetId, args.household, p.label.text])
@@ -195,9 +222,9 @@ async function main() {
   }
 
   console.log(
-    `[label] 完成：upserted=${upserted} requeued=${requeued} skipped=${skipped} invalid=${invalid} total=${entries.length}`
+    `[label] 完成：upserted=${upserted} requeued=${requeued} skipped=${skipped} invalid=${invalid} locked=${locked} total=${entries.length}`
   )
-  if (upserted + skipped + invalid !== entries.length) {
+  if (upserted + skipped + invalid + locked !== entries.length) {
     console.error('[label] 计数不闭合，请检查输入文件（有条目没有被归入任何一类）')
     process.exit(1)
   }
