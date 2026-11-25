@@ -1,0 +1,196 @@
+classDiagram
+    class LabelJob {
+        +string id
+        +string asset_id
+        +string household_id
+        +string status
+        +int attempts
+        +int max_attempts
+        +Date next_run_at
+        +string last_error_code
+        +string skipped_reason
+        +Date created_at
+        +Date updated_at
+    }
+
+    class AssetIndex {
+        +string asset_id
+        +string household_id
+        +string search_text
+        +number[] embedding
+        +string source
+        +string label_source
+        +string index_version
+        +string model
+    }
+
+    class BuiltLabel {
+        +string text
+        +string[] tags
+    }
+
+    class CaptionResult {
+        +string caption
+        +string[] tags
+        +string provider
+        +int ms
+    }
+
+    class LabelConfig {
+        +boolean enabled
+        +int scan_ms
+        +int max_attempts
+        +int caption_timeout_ms
+        +string ai_service_url
+    }
+
+    class Db {
+        +DbDriver driver
+        +open() Db
+        +query(sql, params) Promise~Row[]~
+        +one(sql, params) Promise~Row~
+        +tx(fn) Promise~T~
+    }
+
+    class StorageService {
+        +keyOf(h, a, layer) string
+        +head(key) ObjectMeta
+        +readByKey(key) Buffer
+        +digest(key) Digest
+    }
+
+    class BuildSearchText {
+        << pure function >>
+        +buildSearchText(caption, tags) BuiltLabel
+    }
+
+    class AssetController {
+        +confirm(req, assetId, body) ConfirmResult
+    }
+
+    class AssetService {
+        +confirm(h, assetId, input) ConfirmResult
+        -upsertUserLabel(q, h, assetId, label) void
+    }
+
+    class LabelJobService {
+        +enqueueInTx(q, assetId, householdId) void
+        +claimOne(limit) LabelJob
+        +finish(id, householdId, skippedReason) void
+        +fail(id, householdId, code, nextRunAt) void
+        +retry(assetId, householdId) LabelJob
+        +statusOf(assetId, householdId) LabelJob
+    }
+
+    class CaptionClient {
+        -string baseUrl
+        -int timeoutMs
+        -CircuitState breaker
+        +caption(bytes, householdId, requestId) CaptionResult
+        -allow() boolean
+        -recordFailure() void
+    }
+
+    class LabelWorker {
+        -boolean running
+        +scanOnce() int
+        -processRow(job) void
+        -writeBack(h, assetId, label, source) void
+        -guardL0(layers) void
+    }
+
+    class LabelController {
+        +status(req, assetId) LabelStatusView
+        +retry(req, assetId) LabelStatusView
+    }
+
+    class CaptionRequest {
+        +string image_b64
+        +string household_id
+        +string request_id
+    }
+
+    class CaptionResponse {
+        +string caption
+        +string[] tags
+        +string provider
+        +int ms
+    }
+
+    class CaptionRouter {
+        +post_caption(req) CaptionResponse
+    }
+
+    class CaptionService {
+        +describe(req) CaptionResponse
+        -validateImage(b64) bytes
+    }
+
+    class CaptionSettings {
+        +string provider
+        +string fallback_provider
+        +string base_url
+        +string api_key
+        +string model
+        +int timeout_ms
+        +int max_attempts
+        +providers() string[]
+    }
+
+    class CircuitBreaker {
+        +int fail_threshold
+        +int window_ms
+        +int open_ms
+        +allow(now_ms) boolean
+        +on_success() void
+        +on_failure(now_ms) void
+    }
+
+    class VlmGateway {
+        -VlmProvider[] providers
+        -CircuitBreaker breaker
+        +describe(image_bytes, timeout_s) CaptionResult
+        +build_gateway(settings) VlmGateway
+    }
+
+    class VlmProvider {
+        <<interface>>
+        +string name
+        +describe(image_bytes, timeout_s) CaptionResult
+    }
+
+    class MockVlmProvider {
+        +string name
+        +describe(image_bytes, timeout_s) CaptionResult
+    }
+
+    class OpenAIVlmProvider {
+        +string name
+        +string base_url
+        +string api_key
+        +string model
+        +describe(image_bytes, timeout_s) CaptionResult
+    }
+
+    AssetController --> AssetService : confirm()
+    AssetService --> BuildSearchText : user caption/tags
+    AssetService --> LabelJobService : enqueueInTx() same tx
+    LabelWorker --> LabelJobService : claimOne/finish/fail
+    LabelWorker --> StorageService : readByKey(L0)
+    LabelWorker --> CaptionClient : caption(bytes,h,rid)
+    LabelWorker --> BuildSearchText : vlm caption/tags
+    BuildSearchText ..> BuiltLabel : returns null if empty
+    LabelWorker --> Db : guarded upsert search_text
+    LabelController --> LabelJobService : status/retry
+    CaptionClient --> CaptionRouter : HTTP POST /caption
+    CaptionRouter --> CaptionService : describe()
+    CaptionService --> VlmGateway : describe()
+    CaptionSettings --> VlmGateway : build_gateway()
+    VlmGateway --> CircuitBreaker : uses (no Metering)
+    VlmGateway --> VlmProvider : dispatch
+    MockVlmProvider ..|> VlmProvider
+    OpenAIVlmProvider ..|> VlmProvider
+    LabelConfig --> LabelWorker : enabled/scan_ms
+    LabelJob "1" --> "1" AssetIndex : same asset guarded write
+    CaptionRequest ..> CaptionService : inbound
+    CaptionService ..> CaptionResponse : outbound

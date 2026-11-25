@@ -1,0 +1,80 @@
+sequenceDiagram
+    autonumber
+    participant MP as 小程序 uploader.js
+    participant AC as AssetController
+    participant AS as AssetService
+    participant DB as Db (pg / pglite)
+    participant LJS as LabelJobService
+    participant LW as LabelWorker (定时器)
+    participant ST as StorageService
+    participant CC as CaptionClient
+    participant CR as CaptionRouter
+    participant CS as CaptionService
+    participant VG as VlmGateway
+    participant VP as VlmProvider (mock|real)
+    participant SR as SearchService
+
+    Note over AS,LJS: 启动：resolveLabelConfig() 非法值抛错 → Nest DI 失败 → 进程退出；LabelModule 起 setInterval(scan_ms)
+    MP->>AC: POST /v1/assets/:id/confirm {upload_id,etags,[caption,tags]}
+    AC->>AS: confirm(ctx.householdId, assetId, input)
+    AS->>DB: tx: UPDATE uploads / UPDATE assets (WHERE household_id)
+    AS->>AS: buildSearchText(caption,tags) 唯一装配点
+    alt 用户填了有效描述
+        AS->>DB: upsert asset_index (source=pipeline, label_source=user)
+    else 未填 / 全空
+        Note over AS,DB: 不写 asset_index，保留 seed/demo-vocab 兜底
+    end
+    AS->>LJS: enqueueInTx(q, assetId, householdId) 同事务
+    LJS->>DB: INSERT label_jobs ... ON CONFLICT(asset_id) DO NOTHING
+    AS-->>MP: confirm 结果（不等打标；响应体字段不变）
+
+    loop 每 scan_ms 一轮
+        LW->>LJS: claimOne(20)
+        LJS->>DB: SELECT job ⋈ assets(household_id) + UPDATE status=processing RETURNING
+        alt label_source IN (user,manual) 锁定态
+            LW->>LJS: finish(id,h,'user_label') 不调 VLM、不出网
+        else 可打标
+            LW->>ST: readByKey(layers.L0.key) 仅 L0
+            LW->>LW: guardL0: max(width,height)<=1024，否则 fail(L0_TOO_LARGE)
+            LW->>CC: caption(l0Bytes, householdId, requestId)
+            CC->>CR: POST /caption {image_b64, household_id, request_id}
+            CR->>CS: describe(req)
+            CS->>VG: describe(l0Bytes, household_id)
+            VG->>VG: breaker.allow()；未知 provider 已在启动期失败
+            alt mock 或 real 成功
+                VG->>VP: describe(l0Bytes, timeout_s)
+                VP-->>VG: {caption, tags, provider, ms}
+                VG-->>CS: CaptionResult（超时不重试；5xx/网络重试 1 次）
+                CS-->>CR: CaptionResponse
+                CR-->>CC: {caption,tags,provider,ms}
+                CC-->>LW: CaptionResult
+                LW->>LW: buildSearchText(caption,tags)
+                alt 装配为 null
+                    LW->>LJS: finish(id,h,'empty_label') 不写 asset_index
+                else 有效标签
+                    LW->>DB: 守卫式 upsert search_text/source=pipeline/label_source=vlm（WHERE household_id）
+                    opt INDEX_MODE=real
+                        LW->>DB: 清 embedding + index_status=queued（同 SQL 口径，守卫 label_source=vlm）
+                    end
+                    LW->>LJS: finish(id,h,null)
+                end
+            else 超时 / 5xx / 熔断
+                VP-->>VG: VlmError(timeout|server|client|network)
+                VG-->>CS: ApiError 504/502
+                CS-->>CR: {code,message}
+                CR-->>CC: 4xx/5xx
+                CC-->>LW: ApiError（日志仅 code/attempts）
+                LW->>LJS: fail(id,h,code,nextRunAt) attempts+1；达上限置 failed
+            end
+        end
+    end
+
+    MP->>SR: query 文本 / 相框语音（VOICE_ENABLED 不变）
+    SR->>DB: 按 search_text 命中（household_id 隔离, deleted_at IS NULL）
+    DB-->>SR: 本户命中
+    SR-->>MP: 照片结果
+
+    opt 运维重试
+        MP->>AC: POST /v1/assets/:id/label-job/retry
+        AC->>LJS: retry(assetId, ctx.householdId) failed→queued, attempts=0
+    end
