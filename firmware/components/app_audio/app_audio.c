@@ -15,10 +15,13 @@
  */
 #include "app_audio.h"
 
+#include <inttypes.h>
 #include <math.h>
 #include <string.h>
 
+#include "audio_deadline.h"
 #include "esp_task_wdt.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -44,10 +47,36 @@ static SemaphoreHandle_t      s_frame_sem;
 
 /* 环形缓冲放内部 RAM：PSRAM 走 cache，突发访问抖动可达数十微秒，
  * 20ms 帧的余量经不起把这种抖动放大到读端。10KB 静态占用可接受。 */
+/* 【热路径 IRAM 裁定，2026-11-26】数据（本环）已在内部 RAM，数据访问无 cache miss。
+ * 代码段（ring_push / audio_in_task）**刻意不做 IRAM_ATTR**：
+ *   - 这段代码很短且是热循环，flash cache 命中率极高，一次 miss 几微秒相对 20ms
+ *     帧周期是 <0.1% 量级，不构成抖动源；
+ *   - IRAM 容量紧张（语音就因 32KB 内部 RAM 不够而 VOICE_ENABLED=0），再往 IRAM 塞
+ *     代码会挤占 I2S DMA 描述符与实时域大栈的连续内存；
+ *   - 真正的抖动源是 esp_codec_dev_read 的 DMA 等待与硬件节拍，那是 BSP 库、动不了。
+ * 结论：代码段 cache miss 不是本链路抖动主因，不 IRAM 化。最坏执行时间（WCET）留待
+ * 真机用逻辑分析仪实测（M0 验收），不在此凭估计标注。 */
 static int16_t      s_ring[APP_AUDIO_RING_FRAMES][AUDIO_FRAME_SAMPLES];
 static uint32_t     s_head;
 static uint32_t     s_count;
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
+
+/* ---- 帧节拍期限看门狗 ----
+ * TWDT（10s）证明任务「还活着」，这个证明帧「没迟到」。I2S 每 20ms 出一帧，若抖动
+ * 超 ±2ms 但任务没卡死，看门狗抓不到，用户却已经听到断音。判定逻辑在 audio_deadline.c
+ * （纯 libc，host 可测），这里只喂 esp_timer 时间戳。
+ * 阈值：连续 5 帧（100ms）违规才降级，避免单帧毛刺误报；连续 50 帧（1s）正常才解除，
+ * 避免恢复期反复翻转。降级动作目前只有日志 + 计数进遥测 —— AFE 重载等动作等语音启用
+ * 后再接（VOICE_ENABLED=0 时没有可降级的目标）。 */
+static const audio_deadline_cfg_t s_deadline_cfg = {
+    APP_AUDIO_FRAME_MS * 1000U, /* expect_us = 20000 */
+    2000U,                      /* tol_us = ±2ms */
+    2U,                         /* warmup_frames：开麦起振前 2 帧不判 */
+    5U,                         /* degrade_after：连续 5 帧违规降级 */
+    50U,                        /* recover_after：连续 50 帧正常恢复 */
+};
+static audio_deadline_t s_deadline;
+static bool             s_deadline_degraded; /* observe 返回值的镜像，用于捕捉「翻转」 */
 
 static void ring_reset(void)
 {
@@ -111,6 +140,9 @@ static void audio_in_task(void *arg)
         const esp_err_t err = esp_codec_dev_read(s_dev, frame, sizeof(frame));
         if (err != ESP_CODEC_DEV_OK) {
             fails++;
+            /* I2S 失败打乱节拍：重同步掉基准，否则恢复后的第一帧会把「失败停掉的
+             * 这段时间」误判成一次迟到（见 audio_deadline.h resync） */
+            audio_deadline_resync(&s_deadline);
             /* 只打第 1 次与每 50 次：I2S 失败往往持续，逐帧打会把串口淹掉，
              * 反而看不见第一次失败的时间点 */
             if (fails == 1U || (fails % 50U) == 0U) {
@@ -120,6 +152,18 @@ static void audio_in_task(void *arg)
             continue;
         }
         fails = 0;
+
+        /* 帧节拍判定：只在这条「帧确实到了」的路径上喂时间戳 */
+        const bool degraded = audio_deadline_observe(&s_deadline, (uint64_t)esp_timer_get_time());
+        if (degraded != s_deadline_degraded) {
+            s_deadline_degraded = degraded;
+            if (degraded) {
+                APP_LOGW(TAG, "deadline_degraded", "viol=%" PRIu32 " late=%" PRIu32 " early=%" PRIu32,
+                         s_deadline.violations, s_deadline.late_count, s_deadline.early_count);
+            } else {
+                APP_LOGI(TAG, "deadline_recovered", "viol=%" PRIu32, s_deadline.violations);
+            }
+        }
 
         if (ring_push(frame)) {
             /* 溢出是「读端太慢」的唯一直接证据，只在发生的那一帧报一次 */
@@ -156,6 +200,9 @@ app_err_t audio_init(void)
         s_dev = NULL;
         return APP_ERR_NO_MEM;
     }
+
+    audio_deadline_init(&s_deadline, &s_deadline_cfg);
+    s_deadline_degraded = false;
 
     /* 任务建在这里而不是 app_main：采集任务是否存在只取决于 codec 可不可用，
      * 让 app_main 记住「audio 成功后再建任务」等于把装配规则散到两个文件 */
@@ -200,6 +247,9 @@ app_err_t audio_mic_enable(bool enable)
             APP_LOGW(TAG, "gain_fail", "err=%d gain_db=%d", (int)err, AUDIO_IN_GAIN_DB);
         }
         ring_reset();
+        /* 开麦重新起振：重同步期限看门狗，避免把「停读这段时间」算进下一次节拍 */
+        audio_deadline_resync(&s_deadline);
+        s_deadline_degraded = false;
         s_mic_on = true;
         APP_LOGI(TAG, "mic_on", "rate=%u ch=%u bits=16", (unsigned)APP_AUDIO_RATE_HZ,
                  (unsigned)APP_AUDIO_CHANNELS);
@@ -219,6 +269,32 @@ app_err_t audio_mic_enable(bool enable)
 bool audio_mic_enabled(void)
 {
     return s_mic_on;
+}
+
+uint32_t audio_ring_depth(void)
+{
+    uint32_t depth;
+    taskENTER_CRITICAL(&s_mux);
+    depth = s_count;
+    taskEXIT_CRITICAL(&s_mux);
+    return depth;
+}
+
+void audio_deadline_stats(uint32_t *violations, uint32_t *late_count, uint32_t *early_count,
+                          bool *degraded)
+{
+    if (violations != NULL) {
+        *violations = s_deadline.violations;
+    }
+    if (late_count != NULL) {
+        *late_count = s_deadline.late_count;
+    }
+    if (early_count != NULL) {
+        *early_count = s_deadline.early_count;
+    }
+    if (degraded != NULL) {
+        *degraded = s_deadline_degraded;
+    }
 }
 
 app_err_t audio_read_frame(int16_t *buf, size_t cap_samples, size_t *got_samples, uint32_t timeout_ms)
@@ -327,6 +403,8 @@ static void mic_restore_mono(bool reopen)
     if (esp_codec_dev_open(s_dev, &mono) == ESP_CODEC_DEV_OK) {
         (void)esp_codec_dev_set_in_gain(s_dev, AUDIO_IN_GAIN_DB);
         ring_reset();
+        audio_deadline_resync(&s_deadline);
+        s_deadline_degraded = false;
         s_mic_on = true;
     } else {
         APP_LOGW(TAG, "restore_fail", "keep_muted=1");

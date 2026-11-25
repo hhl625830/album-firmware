@@ -96,6 +96,18 @@ app_err_t audio_mic_enable(bool enable);
 app_err_t audio_set_volume(uint8_t percent);
 bool      audio_mic_enabled(void);
 
+/** 采集环缓冲当前帧数（0~APP_AUDIO_RING_FRAMES）。只读，供遥测读稳态水位 */
+uint32_t audio_ring_depth(void);
+
+/**
+ * 帧节拍期限看门狗的遥测快照（供 telemetry 读）。任一指针可传 NULL 表示不取。
+ *
+ * 无锁读：这些字段由 audio_in 任务（CPU1）单写，本函数在 CPU0 遥测任务里读。
+ * 32 位对齐读在 RV32 上是原子的，不会撕裂；值可能滞后一帧，遥测场景可接受。
+ */
+void audio_deadline_stats(uint32_t *violations, uint32_t *late_count, uint32_t *early_count,
+                          bool *degraded);
+
 /**
  * 多通道自检（调试入口，不参与业务链路）。
  *

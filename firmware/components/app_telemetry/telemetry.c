@@ -1,0 +1,67 @@
+/**
+ * telemetry.c — 60s 遥测摘要任务
+ *
+ * 每 60s 汇总一组「实时性 + 稳定性」指标：
+ *   - 栈水位：app_task_stack_report()（打印全部任务剩余，返回最小剩余字节）
+ *   - 堆碎片：内部 RAM / PSRAM 剩余（长期下降 = 泄漏或碎片化）
+ *   - 事件总线：队列深度 / 累计丢弃（丢弃 = 控制面背压，丢的是状态变化不是数据）
+ *   - 音频流水线：环缓冲水位（读端跟不上会涨满，即 EV_AUDIO_OVERFLOW 的温床）
+ *   - 期限看门狗：违规 / 迟到 / 早到 / 降级态（TWDT 抓不到的「迟到的帧」）
+ *
+ * 为什么 60s 而不是 10s：这些指标是慢变量，10s 一次只会刷屏不增量。60s 也正好是
+ * 云端遥测的常规上送节拍。为什么允许丢一拍：遥测不是主链，丢了下一拍补上即可。
+ *
+ * 分层：本组件是「汇总消费方」，只依赖各域的只读快照接口，反向无依赖（app_audio /
+ * app_core 都不依赖本组件），不引入环。
+ */
+#include "telemetry.h"
+
+#include "app_audio.h"
+#include "app_core.h"
+
+#include "esp_heap_caps.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+
+static const char *TAG = "telemetry";
+
+#define TELEMETRY_PERIOD_MS 60000U
+
+static void telemetry_task(void *arg)
+{
+    (void)arg;
+
+    for (;;) {
+        vTaskDelay(pdMS_TO_TICKS(TELEMETRY_PERIOD_MS));
+
+        /* 打印全部任务栈水位，返回剩余最少那个任务的剩余字节（§4.2 栈预算下限的
+         * 运行期证据，长期低于阈值就是栈即将顶穿的前兆） */
+        const size_t min_stack_free = app_task_stack_report();
+
+        uint32_t violations = 0U, late = 0U, early = 0U;
+        bool     degraded = false;
+        audio_deadline_stats(&violations, &late, &early, &degraded);
+
+        APP_LOGI(TAG, "snapshot",
+                 "min_stack=%u heap_int=%u heap_psram=%u evt_depth=%u evt_drop=%u "
+                 "ring=%u dl_viol=%u dl_late=%u dl_early=%u dl_degraded=%d",
+                 (unsigned)min_stack_free,
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
+                 (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
+                 (unsigned)app_event_queue_depth(),
+                 (unsigned)app_event_dropped_count(),
+                 (unsigned)audio_ring_depth(),
+                 (unsigned)violations, (unsigned)late, (unsigned)early, (int)degraded);
+    }
+}
+
+app_err_t telemetry_start(void)
+{
+    const app_err_t err = app_task_create(APP_TASK_TELEMETRY, telemetry_task, NULL);
+    if (err != APP_OK) {
+        APP_LOGW(TAG, "task_fail", "err=%d", (int)err);
+        return err;
+    }
+    APP_LOGI(TAG, "started", "period_ms=%u", (unsigned)TELEMETRY_PERIOD_MS);
+    return APP_OK;
+}

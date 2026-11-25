@@ -124,6 +124,8 @@ run t_voice_sm  "$HERE/t_voice_sm.c"  "$VOICE/voice_sm.c"
 # 降混（采集层）+ carry（语音层）：两者在流水线上相邻，一起测才不会漏掉接缝。
 # 320→512 的重排错一个样本就是"词尾被吃掉一个字"，只能靠逐样本对账
 run t_voice_pcm "$HERE/t_voice_pcm.c" "$VOICE/voice_pcm.c" "$AUDIO/audio_pcm.c"
+# 帧节拍期限看门狗：TWDT 只抓「卡死」抓不到「迟到」，±2ms 抖动只能靠假时间戳逐帧穷举
+run t_audio_deadline "$HERE/t_audio_deadline.c" "$AUDIO/audio_deadline.c"
 # feed 失败决策器：真机 FEED 环死锁的回归测试。数学（t_voice_pcm）全绿也漏掉的控制流 bug，
 # 靠注入 [-302,-302,OK] 验证「失败不 consume carry + 连续失败 reset + 成功清零」。
 run t_voice_feed "$HERE/t_voice_feed.c" "$VOICE/voice_feed.c"

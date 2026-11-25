@@ -130,6 +130,33 @@ else
     fi
 fi
 
+# ---------- 6. 实时域禁止互斥锁 ----------
+# 实时任务等一把 mutex = 主动放弃期限（优先级反转 / 阻塞）。实时域只许用队列、
+# 计数信号量、临界区（portMUX）。BinaryMutex 虽无持有者，但命名仍属 mutex，一并禁。
+for d in $RT_DIRS; do
+    [[ -d "$FW/components/$d" ]] || continue
+    offenders=$(grep -rn --include='*.c' --include='*.h' --exclude-dir=build \
+                -E '\bxSemaphoreCreate(Mutex|RecursiveMutex|BinaryMutex)[[:space:]]*\(' \
+                "$FW/components/$d" 2>/dev/null | drop_comments || true)
+    if [[ -n "$offenders" ]]; then
+        die "$d 属实时域，禁止互斥锁（优先级反转风险，改用队列/计数信号量/临界区）："
+        echo "$offenders" | while IFS= read -r l; do note "$l"; done
+    fi
+done
+
+# ---------- 7. esp_timer 必须钉在 CPU0 ----------
+# audio_in 是 prio 22，与 esp_timer 同优先级；LVGL tick、语音链路计时都挂在 esp_timer
+# 上。esp_timer 若落到 CPU1，会与 audio_in 同优先级轮转、互相推后 20ms 帧节拍。所以
+# 必须显式钉 CPU0（CONFIG_ESP_TIMER_TASK_AFFINITY_CPU0=y），这条门禁防回退。
+SDKCONFIG="$FW/sdkconfig"
+if [[ -f "$SDKCONFIG" ]]; then
+    if ! grep -q '^CONFIG_ESP_TIMER_TASK_AFFINITY_CPU0=y' "$SDKCONFIG"; then
+        die "esp_timer 必须钉在 CPU0（sdkconfig 需 CONFIG_ESP_TIMER_TASK_AFFINITY_CPU0=y，避免与 audio_in p22 同优先级竞争）"
+    fi
+else
+    die "找不到 sdkconfig，无法校验 esp_timer 亲和性"
+fi
+
 if [[ "$fail" -ne 0 ]]; then
     echo "fw_rt_gate=FAIL"
     exit 1

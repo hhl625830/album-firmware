@@ -34,6 +34,7 @@ app_ble app_core app_net
 app_mqtt app_core app_net
 app_ota app_core app_net
 app_console app_core app_audio app_net app_touch app_voice
+app_telemetry app_core app_audio
 TABLE
 )
 

@@ -6,7 +6,7 @@
 # `cc + ASan` 直接编译它，穷举三种取值 —— 这段是「两路平均会不会相消 / 负峰相加会不会
 # 溢出」唯一能被自动化验证的地方。
 idf_component_register(
-    SRCS "app_audio.c" "audio_pcm.c"
+    SRCS "app_audio.c" "audio_pcm.c" "audio_deadline.c"
     INCLUDE_DIRS "include"
     REQUIRES
         app_core
@@ -14,6 +14,7 @@ idf_component_register(
         espressif__esp_codec_dev
         esp_driver_i2s
         esp_driver_gpio
+        esp_timer
         heap
         freertos
 )

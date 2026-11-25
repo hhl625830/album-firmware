@@ -32,6 +32,8 @@
 #include "app_ui_model.h"
 #include "app_voice.h"
 
+#include "telemetry.h"
+
 static const char *TAG = "app_main";
 
 static void boot_banner(void)
@@ -222,9 +224,13 @@ void app_main(void)
     stage("mqtt", mqtt_start());
     stage("ota", ota_init());
 
+    /* ---- 8. 遥测：60s 汇总实时性/稳定性指标（栈水位/heap/事件队列/音频水位/期限看门狗）
+     * 排在 audio 之后：遥测要读 audio 的环水位与期限看门狗快照。失败只降级，不阻断。 */
+    stage("telemetry", telemetry_start());
+
     APP_LOGI(TAG, "assembly_done", "uptime_ms=%u", app_core_uptime_ms());
 
-    /* ---- 8. 首屏落在哪一页 ----
+    /* ---- 9. 首屏落在哪一页 ----
      * ui_model_init 把场景置成 BOOT，而「谁负责离开 BOOT」一直没有接上：已绑定的
      * 设备会永远停在启动页，屏幕上看起来就是开机卡住（此前被 OTA 的故障页误打误撞
      * 顶掉了，改成后台失败不上屏之后这个洞才露出来）。

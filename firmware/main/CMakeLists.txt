@@ -20,6 +20,7 @@ idf_component_register(
         app_photo
         app_mqtt
         app_ota
+        app_telemetry
         nvs_flash
         esp_timer
         esp_hw_support
