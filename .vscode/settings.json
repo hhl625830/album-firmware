@@ -13,5 +13,6 @@
       "--background-index",
       "--query-driver=**",
       "--compile-commands-dir=/Users/huhonglin/Documents/album_firmware/build"
-    ]
+    ],
+    "python.terminal.useEnvFile": true
 }
