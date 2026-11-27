@@ -16,6 +16,11 @@
  * 颜色只做辅助：任何一条都必须在 led.on == false 时不影响主区域语义。 */
 static const disp_led_t LED_OFF = { false, 0, 0, 0, 0 };
 
+/* 背光等级：与 night_policy 的输出对齐，但本文件不依赖电源组件，保持纯函数。 */
+#define DISP_BACKLIGHT_OFF 0U
+#define DISP_BACKLIGHT_DIM 25U
+#define DISP_BACKLIGHT_FULL 100U
+
 static disp_led_t led_of(app_scene_id_t scene, disp_main_t main)
 {
     if (main == DISP_MAIN_OTA) {
@@ -240,7 +245,7 @@ disp_frame_t disp_policy_resolve(const ui_model_snapshot_t *snap,
 
     /* ---------------- 灯与背光 ---------------- */
     f.led = led_of(scene, f.main);
-    if (env != NULL && !env->led_enabled) {
+    if (env != NULL && (!env->led_enabled || env->led_force_off)) {
         /* 灯全关：只清灯，其余字段不动 —— 语义必须完整落在屏幕上 */
         f.led = LED_OFF;
     }
@@ -248,7 +253,17 @@ disp_frame_t disp_policy_resolve(const ui_model_snapshot_t *snap,
         f.led.on = false; /* 颜色全 0 却声称亮着，驱动侧会当成"亮了但看不见" */
     }
 
-    f.backlight = (env != NULL) && env->panel_ready && env->first_frame;
+    /* 背光是计划的函数，不允许渲染层私自点亮（上电花屏的老问题）。 */
+    if (env == NULL || !env->panel_ready || !env->first_frame) {
+        f.backlight_pct = DISP_BACKLIGHT_OFF;
+    } else if (env->screen_off) {
+        f.backlight_pct = DISP_BACKLIGHT_OFF;
+    } else if (env->night_dim) {
+        f.backlight_pct = DISP_BACKLIGHT_DIM;
+    } else {
+        f.backlight_pct = DISP_BACKLIGHT_FULL;
+    }
+    f.backlight = f.backlight_pct > DISP_BACKLIGHT_OFF;
 
     return f;
 }
@@ -286,5 +301,7 @@ bool disp_frame_equal(const disp_frame_t *a, const disp_frame_t *b)
            a->led.g == b->led.g &&
            a->led.b == b->led.b &&
            a->led.period_ms == b->led.period_ms &&
-           a->backlight == b->backlight;
+           a->backlight == b->backlight &&
+           /* 背光等级变化必须触发一次重绘，否则夜间切档停在上一个亮度计划 */
+           a->backlight_pct == b->backlight_pct;
 }

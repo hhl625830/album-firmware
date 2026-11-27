@@ -153,7 +153,9 @@ typedef struct {
      */
     bool         keypad_enabled;
     disp_led_t   led;
-    bool         backlight;
+    bool         backlight;      /* 兼容旧调用方：等价 backlight_pct > 0 */
+    /** 实际背光等级计划：0=熄屏，25=夜间低亮，100=正常。 */
+    uint8_t      backlight_pct;
     /**
      * 顶部常驻横条（静音 / 麦克风故障）。
      *
@@ -173,8 +175,11 @@ typedef struct {
 typedef struct {
     bool    panel_ready; /* LVGL + RGB 面板已初始化 */
     bool    first_frame; /* 首帧已画完：背光只在之后点亮，避免上电花屏 */
-    bool    led_enabled; /* 辅助灯总开关（夜间/隐私可关） */
-    uint8_t cand_page;   /* app_cand_page() 的现读值；无条时忽略 */
+    bool    led_enabled;    /* 辅助灯总开关（夜间/隐私可关） */
+    bool    led_force_off;  /* 夜间熄屏强制关辅助灯 */
+    bool    screen_off;     /* 夜间熄屏：背光全关（优先于 night_dim） */
+    bool    night_dim;      /* 夜间唤醒低亮，背光 25% */
+    uint8_t cand_page;      /* app_cand_page() 的现读值；无条时忽略 */
     /**
      * 选择态（`app_cand_selecting()` 的现读值）。
      *

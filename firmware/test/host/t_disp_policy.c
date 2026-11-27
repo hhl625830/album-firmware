@@ -349,6 +349,54 @@ int main(void)
         t_true(f.backlight, "面板就绪 + 首帧完成 → 点背光");
     }
 
+    /* ================= 9b. 夜间背光等级与强制关灯 ================= */
+    {
+        const ui_model_snapshot_t s = mk_snap(SCENE_PHOTO);
+        disp_env_t e = mk_env();
+        disp_frame_t f = disp_policy_resolve(&s, &st_photo, &e);
+        t_eq_int(f.backlight_pct, 100, "默认背光全亮");
+
+        e = mk_env();
+        e.night_dim = true;
+        f = disp_policy_resolve(&s, &st_photo, &e);
+        t_eq_int(f.backlight_pct, 25, "夜间低亮 25%");
+        t_true(f.backlight, "低亮仍算背光开启");
+
+        e = mk_env();
+        e.screen_off = true;
+        f = disp_policy_resolve(&s, &st_photo, &e);
+        t_eq_int(f.backlight_pct, 0, "夜间熄屏背光 0%");
+        t_true(!f.backlight, "熄屏时布尔背光同步关闭");
+
+        e = mk_env();
+        e.screen_off = true;
+        e.night_dim = true;
+        f = disp_policy_resolve(&s, &st_photo, &e);
+        t_eq_int(f.backlight_pct, 0, "熄屏优先于低亮");
+
+        e = mk_env();
+        e.first_frame = false;
+        e.night_dim = true;
+        f = disp_policy_resolve(&s, &st_photo, &e);
+        t_eq_int(f.backlight_pct, 0, "首帧未完成强制不点背光");
+
+        const ui_model_snapshot_t ota = mk_snap(SCENE_OTA);
+        e = mk_env();
+        f = disp_policy_resolve(&ota, &st_photo, &e);
+        t_true(f.led.on, "OTA 场景辅助灯默认亮");
+        e.led_force_off = true;
+        f = disp_policy_resolve(&ota, &st_photo, &e);
+        t_true(!f.led.on, "夜间强制关闭辅助灯");
+        t_eq_int(f.backlight_pct, 100, "关辅助灯不影响背光");
+
+        const disp_env_t base = mk_env();
+        const disp_frame_t a = disp_policy_resolve(&s, &st_photo, &base);
+        disp_env_t dim = mk_env();
+        dim.night_dim = true;
+        const disp_frame_t b = disp_policy_resolve(&s, &st_photo, &dim);
+        t_true(!disp_frame_equal(&a, &b), "背光等级变化触发重绘");
+    }
+
     /* ================= 10. 差异比较驱动重绘 ================= */
     {
         const ui_model_snapshot_t s = mk_snap(SCENE_PHOTO);
