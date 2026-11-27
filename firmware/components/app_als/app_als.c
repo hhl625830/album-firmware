@@ -101,10 +101,15 @@ static void als_unlock(void)
 }
 
 /* ---- 寄存器访问 -------------------------------------------------------- */
-static esp_err_t reg_write(uint8_t reg, uint8_t val)
+static esp_err_t reg_write_t(uint8_t reg, uint8_t val, uint32_t timeout_ms)
 {
     uint8_t buf[2] = { (uint8_t)(ALS_CMD_SELECT | reg), val };
-    return i2c_master_transmit(s_dev, buf, sizeof(buf), ALS_I2C_TIMEOUT_MS);
+    return i2c_master_transmit(s_dev, buf, sizeof(buf), timeout_ms);
+}
+
+static esp_err_t reg_write(uint8_t reg, uint8_t val)
+{
+    return reg_write_t(reg, val, ALS_I2C_TIMEOUT_MS);
 }
 
 static esp_err_t reg_read_t(uint8_t reg, uint8_t *val, uint32_t timeout_ms)
@@ -144,14 +149,19 @@ static esp_err_t word_read(uint8_t reg, uint16_t *out)
 }
 
 /** 重新装填积分器：关 AEN 再开，避免连续两次读到同一个旧样本 */
-static esp_err_t als_kick(void)
+static esp_err_t als_kick_t(uint32_t timeout_ms)
 {
-    esp_err_t err = reg_write(ALS_REG_ENABLE, ALS_ENABLE_POWERON);
+    esp_err_t err = reg_write_t(ALS_REG_ENABLE, ALS_ENABLE_POWERON, timeout_ms);
     if (err != ESP_OK) {
         return err;
     }
     vTaskDelay(pdMS_TO_TICKS(ALS_KICK_DELAY_MS));
-    return reg_write(ALS_REG_ENABLE, ALS_ENABLE_POWERON | ALS_ENABLE_AEN);
+    return reg_write_t(ALS_REG_ENABLE, ALS_ENABLE_POWERON | ALS_ENABLE_AEN, timeout_ms);
+}
+
+static esp_err_t als_kick(void)
+{
+    return als_kick_t(ALS_I2C_TIMEOUT_MS);
 }
 
 /** 等 AVALID；预算 = 积分时间 + 100ms，每 10ms 查询一次，绝不无限阻塞 */
@@ -354,7 +364,7 @@ app_err_t als_poll_lux(float *out)
     if (!s_poll_pending) {
         /* 第一拍只发起积分。als_kick 内 2ms 延迟是为了避免读到上一帧的旧样本，
          * 其代价远小于 33ms 帧预算；后续两笔 I2C 也都在 10ms 超时内。 */
-        e = als_kick();
+        e = als_kick_t(ALS_POLL_I2C_TIMEOUT_MS);
         if (e == ESP_OK) {
             s_poll_pending = true;
         }
