@@ -48,6 +48,15 @@ app_err_t als_read(als_sample_t *out);
 /** 只要照度的便捷入口；*out 不可为 NULL */
 app_err_t als_read_lux(float *out);
 
+/**
+ * 非阻塞轮询读数：供实时域的低频节拍使用（例如 display 的 1Hz timer）。
+ *
+ * 第一次调用只发起积分并返回 APP_ERR_BUSY；下一次调用读 AVALID 并换算 lux，
+ * 成功时返回 APP_OK。采样周期为调用周期的两倍。
+ * 整个过程无 vTaskDelay、无互斥等待、I2C 超时被压到 10ms —— 不会吃掉 33ms 帧期限。
+ */
+app_err_t als_poll_lux(float *out);
+
 /** 运行期改增益/积分时间；会写 CONTROL 寄存器并自动等待一个积分周期 */
 app_err_t als_set_config(als_gain_t gain, als_atime_t atime);
 

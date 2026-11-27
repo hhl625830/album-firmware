@@ -53,6 +53,7 @@ static const char *TAG = "app_als";
 #define ALS_KICK_DELAY_MS     2U
 #define ALS_POLL_STEP_MS      10U
 #define ALS_READY_MARGIN_MS   100U
+#define ALS_POLL_I2C_TIMEOUT_MS 10U /* 实时域轮询用：单笔 I2C 最长 10ms */
 
 /* ---- 静态状态（无运行期堆分配） --------------------------------------- */
 static i2c_master_bus_handle_t s_bus;
@@ -62,6 +63,7 @@ static als_gain_t   s_gain  = ALS_GAIN_MED;
 static als_atime_t  s_atime = ALS_ATIME_200MS;
 static SemaphoreHandle_t s_lock;
 static StaticSemaphore_t s_lock_buf;
+static bool s_poll_pending; /* 非阻塞轮询：已发起积分，等下一次调用取数 */
 
 static app_err_t als_map_err(esp_err_t err)
 {
@@ -83,6 +85,14 @@ static app_err_t als_lock(void)
            ? APP_OK : APP_ERR_TIMEOUT;
 }
 
+static app_err_t als_try_lock(void)
+{
+    if (s_lock == NULL) {
+        return APP_ERR_INVALID_STATE;
+    }
+    return (xSemaphoreTake(s_lock, 0) == pdTRUE) ? APP_OK : APP_ERR_BUSY;
+}
+
 static void als_unlock(void)
 {
     if (s_lock != NULL) {
@@ -97,16 +107,21 @@ static esp_err_t reg_write(uint8_t reg, uint8_t val)
     return i2c_master_transmit(s_dev, buf, sizeof(buf), ALS_I2C_TIMEOUT_MS);
 }
 
-static esp_err_t reg_read(uint8_t reg, uint8_t *val)
+static esp_err_t reg_read_t(uint8_t reg, uint8_t *val, uint32_t timeout_ms)
 {
     if (val == NULL) {
         return ESP_ERR_INVALID_ARG;
     }
     const uint8_t cmd = (uint8_t)(ALS_CMD_SELECT | reg);
-    return i2c_master_transmit_receive(s_dev, &cmd, 1U, val, 1U, ALS_I2C_TIMEOUT_MS);
+    return i2c_master_transmit_receive(s_dev, &cmd, 1U, val, 1U, timeout_ms);
 }
 
-static esp_err_t word_read(uint8_t reg, uint16_t *out)
+static esp_err_t reg_read(uint8_t reg, uint8_t *val)
+{
+    return reg_read_t(reg, val, ALS_I2C_TIMEOUT_MS);
+}
+
+static esp_err_t word_read_t(uint8_t reg, uint16_t *out, uint32_t timeout_ms)
 {
     if (out == NULL) {
         return ESP_ERR_INVALID_ARG;
@@ -115,12 +130,17 @@ static esp_err_t word_read(uint8_t reg, uint16_t *out)
     uint8_t rx[2] = { 0, 0 };
 
     const esp_err_t err = i2c_master_transmit_receive(s_dev, &cmd, 1U, rx, sizeof(rx),
-                                                     ALS_I2C_TIMEOUT_MS);
+                                                     timeout_ms);
     if (err != ESP_OK) {
         return err;
     }
     *out = (uint16_t)rx[0] | ((uint16_t)rx[1] << 8);
     return ESP_OK;
+}
+
+static esp_err_t word_read(uint8_t reg, uint16_t *out)
+{
+    return word_read_t(reg, out, ALS_I2C_TIMEOUT_MS);
 }
 
 /** 重新装填积分器：关 AEN 再开，避免连续两次读到同一个旧样本 */
@@ -243,6 +263,7 @@ app_err_t als_init(void)
         }
 
         s_ready = true;
+        s_poll_pending = false;
         APP_LOGI(TAG, "ready", "addr=0x%02x gain=0x%02x atime=%u", (unsigned)ALS_I2C_ADDR,
                  (unsigned)s_gain, (unsigned)als_policy_atime_ms(s_atime));
     } while (0);
@@ -314,6 +335,63 @@ app_err_t als_read_lux(float *out)
     return err;
 }
 
+app_err_t als_poll_lux(float *out)
+{
+    if (out == NULL) {
+        return APP_ERR_INVALID_ARG;
+    }
+
+    const app_err_t lock_err = als_try_lock();
+    if (lock_err != APP_OK) {
+        return lock_err;
+    }
+    if (!s_ready || s_dev == NULL) {
+        als_unlock();
+        return APP_ERR_INVALID_STATE;
+    }
+
+    esp_err_t e;
+    if (!s_poll_pending) {
+        /* 第一拍只发起积分。als_kick 内 2ms 延迟是为了避免读到上一帧的旧样本，
+         * 其代价远小于 33ms 帧预算；后续两笔 I2C 也都在 10ms 超时内。 */
+        e = als_kick();
+        if (e == ESP_OK) {
+            s_poll_pending = true;
+        }
+        als_unlock();
+        return (e == ESP_OK) ? APP_ERR_BUSY : als_map_err(e);
+    }
+
+    uint8_t status = 0;
+    e = reg_read_t(ALS_REG_STATUS, &status, ALS_POLL_I2C_TIMEOUT_MS);
+    if (e != ESP_OK) {
+        als_unlock();
+        return als_map_err(e);
+    }
+    if ((status & ALS_STATUS_AVALID) == 0U) {
+        /* 积分未完成：保持 pending，下一拍再取，不阻塞等待 */
+        als_unlock();
+        return APP_ERR_BUSY;
+    }
+
+    als_sample_t sample = { 0 };
+    e = word_read_t(ALS_REG_C0DATA, &sample.ch0, ALS_POLL_I2C_TIMEOUT_MS);
+    if (e == ESP_OK) {
+        e = word_read_t(ALS_REG_C1DATA, &sample.ch1, ALS_POLL_I2C_TIMEOUT_MS);
+    }
+    s_poll_pending = false;
+
+    if (e == ESP_OK) {
+        sample.saturated = als_policy_saturated(sample.ch0, sample.ch1);
+        sample.lux = als_policy_lux(sample.ch0, sample.ch1, s_gain, s_atime);
+        *out = sample.lux;
+    } else {
+        APP_LOGW(TAG, "poll_read_fail", "err=%d", (int)e);
+    }
+    als_unlock();
+    return als_map_err(e);
+}
+
 app_err_t als_set_config(als_gain_t gain, als_atime_t atime)
 {
     if (!als_config_valid(gain, atime)) {
@@ -331,6 +409,7 @@ app_err_t als_set_config(als_gain_t gain, als_atime_t atime)
 
     s_gain  = gain;
     s_atime = atime;
+    s_poll_pending = false; /* 积分参数已变，旧样本作废 */
 
     esp_err_t e = als_apply_config();
     if (e == ESP_OK) {
@@ -380,6 +459,7 @@ app_err_t als_deinit(void)
     }
     s_bus   = NULL;
     s_ready = false;
+    s_poll_pending = false;
 
     als_unlock();
     return out;
