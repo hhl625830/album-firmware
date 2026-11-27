@@ -23,7 +23,7 @@ fi
 ALLOW_TABLE=$(cat <<'TABLE'
 app_core
 app_storage app_core
-app_display app_core app_ui_model app_storage
+app_display app_core app_ui_model app_storage app_als
 app_ui_model app_core
 app_touch app_core
 app_photo app_core app_storage app_net

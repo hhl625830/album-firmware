@@ -21,6 +21,7 @@ idf_component_register(
         app_mqtt
         app_ota
         app_telemetry
+        app_als
         nvs_flash
         esp_timer
         esp_hw_support

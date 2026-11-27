@@ -21,6 +21,8 @@ idf_component_register(
     REQUIRES
         app_core
         app_ui_model
+        # 1Hz 熄屏节拍用非阻塞 als_poll_lux 取照度；不反向依赖 app_net。
+        app_als
         # photo_view.c 只用 cache_load() 读已落盘的 L1：这是**本地只读**依赖，
         # 不是联网。红线仍是「渲染层不碰 app_net / app_mqtt」，见 check_fw_layering.sh。
         app_storage

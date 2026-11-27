@@ -19,6 +19,7 @@
 
 #include "app_core.h"
 
+#include "app_als.h"
 #include "app_audio.h"
 #include "app_ble.h"
 #include "app_console.h"
@@ -143,6 +144,9 @@ void app_main(void)
      * 顺序反了不是崩溃，是 indev 建不起来（touch 降级、屏照画），但「点了没反应」
      * 这种故障最难查，所以顺序在这里写死并留一句原因。 */
     stage("storage", storage_mount());
+    /* 环境光先于 display：display 的 1Hz 熄屏节拍会在首拍就调用 als_poll_lux。
+     * 传感器不在板上时 als_init 返回 NOT_SUPPORTED，只降级为纯时间基线熄屏。 */
+    stage("als", als_init());
     stage("ui_model", ui_model_init());
     stage("display", display_init());
     stage("touch", touch_init());

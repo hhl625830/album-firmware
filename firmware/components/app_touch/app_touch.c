@@ -305,6 +305,9 @@ static void indev_read(lv_indev_t *indev, lv_indev_data_t *data)
     }
 
     if (touched && !s_down) {
+        /* 熄屏唤醒锁：按下瞬间记录用户输入，夜间策略据此给 5 分钟低亮。
+         * 只写 app_core 的一个单调毫秒值，不碰 LVGL、不发布事件。 */
+        app_core_note_user_input();
         s_down     = true;
         s_press_x  = s_last_x;
         s_press_y  = s_last_y;

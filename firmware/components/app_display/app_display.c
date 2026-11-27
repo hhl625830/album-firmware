@@ -19,10 +19,12 @@
 #include "freertos/task.h"
 #include "lvgl.h"
 
+#include "app_als.h"
 #include "app_core.h"
 #include "app_display_ui.h"
 #include "app_ui_model.h"
 #include "cand_layout.h" /* 候选条几何：决定本页有几格要解缩略图 */
+#include "night_policy.h"
 #include "photo_view.h"
 
 /* 面板一律由 BSP 的 `display_lcd` 设备描述（800x480 RGB565、PCLK/DE/HS/VS 与 16 根数据线
@@ -55,6 +57,9 @@ static int                    s_fb_count;
 static disp_env_t   s_env;
 static disp_frame_t s_last;
 static bool         s_has_last = false;
+/* 夜间策略状态：1Hz 节拍更新，与 33ms 帧回调解耦。 */
+static night_policy_t s_night;
+static float          s_lux = -1.0f; /* <0 = 尚无有效照度 */
 /* 文字不在 disp_frame_t 里（它只带「有没有字」），但字变了同样得重绘：
  * 例如「正在找照片」→「没有找到照片」只换文案不换布局，光比 frame 会漏掉。 */
 static char         s_last_title[UI_MODEL_TITLE_MAX];
@@ -96,6 +101,47 @@ static void ui_timer_cb(lv_timer_t *t)
     if (s_wdt_joined) {
         (void)esp_task_wdt_reset();
     }
+    display_tick();
+}
+
+/**
+ * 1Hz 熄屏节拍。 ALS 用非阻塞轮询：第一拍发起积分，第二拍取数，
+ * 最坏单笔 I2C 10ms，不会吃掉 display 任务的 33ms 帧期限。
+ *
+ * 所有输入现读现用：照度来自 als_poll_lux，小时来自 libc（时间由 SNTP 同步），
+ * 唤醒锁来自 app_core 记录的最后一次用户输入，busy 由场景直接推断。
+ * 这里只写 s_env 的渲染输入，不直接碰背光/灯硬件 —— 背光仍是计划的函数。
+ */
+static void power_timer_cb(lv_timer_t *t)
+{
+    (void)t;
+
+    float lux;
+    if (als_poll_lux(&lux) == APP_OK) {
+        s_lux = lux;
+    }
+
+    night_input_t in;
+    memset(&in, 0, sizeof(in));
+    in.now_ms = app_core_uptime_ms();
+    in.lux = s_lux;
+    in.time_valid = app_core_local_hour(&in.hour);
+    in.last_wake_ms = app_core_last_input_ms();
+    in.wake_valid = in.last_wake_ms != 0U;
+
+    app_state_t st;
+    if (app_state_get(&st) == APP_OK) {
+        const uint8_t sc = st.scene;
+        in.busy = (sc == (uint8_t)SCENE_NET_CONFIG || sc == (uint8_t)SCENE_PAIR ||
+                   sc == (uint8_t)SCENE_OTA || sc == (uint8_t)SCENE_CONFIRM_UNBIND ||
+                   sc == (uint8_t)SCENE_LISTENING ||
+                   sc == (uint8_t)SCENE_VOICE_RECORDING || sc == (uint8_t)SCENE_THINKING);
+    }
+
+    const night_output_t out = night_policy_update(&s_night, &in);
+    s_env.screen_off    = (out.backlight_pct == 0U);
+    s_env.night_dim     = (out.backlight_pct == NIGHT_DIM_PCT);
+    s_env.led_force_off = out.led_off;
     display_tick();
 }
 #endif
@@ -146,6 +192,8 @@ app_err_t display_init(void)
     memset(s_last_asset, 0, sizeof(s_last_asset));
     s_has_last = false;
     s_env.led_enabled = true;
+    night_policy_init(&s_night);
+    s_lux = -1.0f;
 
 #if !CONFIG_ESP_BOARD_DEV_DISPLAY_LCD_SUPPORT
     /* 板级设备表没生成时连头文件都不在，如实报告而不是假装就绪 */
@@ -231,6 +279,7 @@ app_err_t display_init(void)
     }
     display_ui_create();
     lv_timer_create(ui_timer_cb, DISP_TICK_MS, NULL);
+    lv_timer_create(power_timer_cb, 1000U, NULL);
     lvgl_port_unlock();
 
     APP_LOGI(TAG, "panel_ready", "w=%u h=%u fbs=%d tearing_mode=%d task=%s",
