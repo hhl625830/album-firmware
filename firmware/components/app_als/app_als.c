@@ -190,14 +190,14 @@ app_err_t als_init(void)
     s_dev = NULL;
 
     do {
-        if (!esp_board_manager_check_name(ALS_PERIPH_NAME)) {
-            APP_LOGW(TAG, "bus_absent", "periph=%s", ALS_PERIPH_NAME);
+        if (!esp_board_manager_check_name(ALS_I2C_PERIPH_NAME)) {
+            APP_LOGW(TAG, "bus_absent", "periph=%s", ALS_I2C_PERIPH_NAME);
             out = APP_ERR_NOT_SUPPORTED;
             break;
         }
 
         void *bus = NULL;
-        esp_err_t err = esp_board_manager_get_periph_handle(ALS_PERIPH_NAME, &bus);
+        esp_err_t err = esp_board_manager_get_periph_handle(ALS_I2C_PERIPH_NAME, &bus);
         if (err != ESP_OK || bus == NULL) {
             APP_LOGW(TAG, "bus_fail", "err=%d", (int)err);
             out = APP_ERR_MOUNT;
