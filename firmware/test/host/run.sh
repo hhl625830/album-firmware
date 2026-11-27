@@ -130,6 +130,8 @@ run t_voice_pcm "$HERE/t_voice_pcm.c" "$VOICE/voice_pcm.c" "$AUDIO/audio_pcm.c"
 run t_audio_deadline "$HERE/t_audio_deadline.c" "$AUDIO/audio_deadline.c"
 # 光照换算：增益/积分时间换算错了只会表现为「灯一暗就熄屏」，没有崩溃也没有日志
 run t_als_policy "$HERE/t_als_policy.c" "$ALS/als_policy.c"
+# 夜间策略：时钟基线 + 光感迟滞 + 唤醒锁，只靠上板观察无法穷举 30s/5s 门限
+run t_night_policy "$HERE/t_night_policy.c" "$CORE/night_policy.c"
 # feed 失败决策器：真机 FEED 环死锁的回归测试。数学（t_voice_pcm）全绿也漏掉的控制流 bug，
 # 靠注入 [-302,-302,OK] 验证「失败不 consume carry + 连续失败 reset + 成功清零」。
 run t_voice_feed "$HERE/t_voice_feed.c" "$VOICE/voice_feed.c"
