@@ -6,6 +6,7 @@
  */
 #pragma once
 
+#include <stdbool.h>
 #include <stdint.h>
 
 #include "app_buf.h"
@@ -34,6 +35,16 @@ app_err_t app_core_init(void);
 app_err_t app_core_start(void);
 
 uint32_t app_core_uptime_ms(void);
+
+/**
+ * 本地小时（0-23）。系统时间由 SNTP 同步，未同步（年份 < 2024）返回 false。
+ * 时区在 app_core_init 里设为 UTC+8；这里只读 libc，不依赖 app_net。
+ */
+bool app_core_local_hour(uint8_t *hour);
+
+/** 记录一次用户输入（触摸/按键），供熄屏唤醒锁使用。 */
+void app_core_note_user_input(void);
+uint32_t app_core_last_input_ms(void);
 
 #ifdef __cplusplus
 }

@@ -4,7 +4,9 @@
 #include "app_core.h"
 
 #include <inttypes.h>
+#include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #include "esp_app_desc.h"
 #include "esp_system.h"
@@ -18,6 +20,7 @@ static const char *TAG = "app_core";
 static app_state_t   s_state;
 static portMUX_TYPE  s_state_lock = portMUX_INITIALIZER_UNLOCKED;
 static bool          s_core_ready;
+static uint32_t      s_last_input_ms; /* 0 = 开机后尚无用户输入 */
 
 static const char *reset_reason_str(esp_reset_reason_t reason)
 {
@@ -39,6 +42,12 @@ static const char *reset_reason_str(esp_reset_reason_t reason)
 app_err_t app_core_init(void)
 {
     memset(&s_state, 0, sizeof(s_state));
+
+    /* 夜间策略用本地小时。TZ 在这里一次设好，业务组件只读 libc，
+     * 不再各自依赖 app_net 拿墙上时间（分层门禁禁止 display → net）。 */
+    (void)setenv("TZ", "CST-8", 1);
+    tzset();
+    s_last_input_ms = 0;
 
     const esp_app_desc_t *desc = esp_app_get_description();
     if (desc != NULL && desc->version[0] != '\0') {
@@ -107,6 +116,33 @@ app_err_t app_core_start(void)
 uint32_t app_core_uptime_ms(void)
 {
     return (uint32_t)(esp_timer_get_time() / 1000);
+}
+
+bool app_core_local_hour(uint8_t *hour)
+{
+    if (hour == NULL) {
+        return false;
+    }
+    const time_t now = time(NULL);
+    if (now == (time_t)-1) {
+        return false;
+    }
+    struct tm local;
+    if (localtime_r(&now, &local) == NULL || local.tm_year + 1900 < 2024) {
+        return false; /* SNTP 尚未同步，墙上时间不可用 */
+    }
+    *hour = (uint8_t)local.tm_hour;
+    return true;
+}
+
+void app_core_note_user_input(void)
+{
+    s_last_input_ms = app_core_uptime_ms();
+}
+
+uint32_t app_core_last_input_ms(void)
+{
+    return s_last_input_ms;
 }
 
 app_err_t app_state_get(app_state_t *out)
