@@ -71,6 +71,9 @@ static char              s_base_url[160] = APP_NET_BASE_URL_DEFAULT;
 static SemaphoreHandle_t s_lock;
 static volatile bool     s_online;
 static net_backoff_t     s_reconnect;
+/* 断线回调只置这个标志 + 通知 net_worker；退避等待绝不放在 esp_event 回调里，
+ * 否则最长 60s 的 vTaskDelay 会把 GOT_IP / 配对 / OTA 事件全部按住。 */
+static volatile bool     s_reconnect_pending;
 
 /**
  * NVS 里有没有 Wi-Fi 凭据（热路径用的缓存，权威值仍以 net_status() 读 NVS 为准）。
@@ -179,17 +182,19 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
             APP_LOGI(TAG, "sta_reconnect_skip", "reason=provisioning");
             return;
         }
-        /* 重连退避：几十台相框同时掉线不会同时重连（抖动在 net_backoff 里） */
-        const uint32_t wait_ms = net_backoff_next_ms(&s_reconnect);
-        APP_LOGI(TAG, "net_reconnect_in", "ms=%u", (unsigned)wait_ms);
-        vTaskDelay(pdMS_TO_TICKS(wait_ms));
-        (void)esp_wifi_connect();
+        /* 退避与 esp_wifi_connect 交给 net_worker：esp_event 回调里 vTaskDelay
+         * 最长 60s 会把 GOT_IP / 配对 / OTA 事件全按住。这里只置标志 + 唤醒。
+         * volatile bool 单次读写在 S3 上是原子的，重复通知由计数型通知合并。 */
+        s_reconnect_pending = true;
+        (void)app_task_notify(APP_TASK_NET);
         return;
     }
 
     if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         const ip_event_got_ip_t *ip = (const ip_event_got_ip_t *)data;
         s_online = true;
+        /* 已拿到 IP：丢弃可能残留的重连请求，避免刚连上又被打断 */
+        s_reconnect_pending = false;
         net_backoff_on_success(&s_reconnect);
 
         wifi_ap_record_t ap;
@@ -270,6 +275,21 @@ static void net_worker(void *arg)
             prov_apply_and_switch();
             continue; /* 切网后这一轮不做时间同步，等 GOT_IP 通知 */
         }
+
+        /* 断线重连：退避在这里等，事件回调保持非阻塞。
+         * 等待期间若收到 GOT_IP（手动重连成功或事件重复到达），标志被清掉，
+         * 醒来后重新判 s_online 就不会再打一次 connect。 */
+        if (s_reconnect_pending && !s_online && !s_prov_mode) {
+            s_reconnect_pending = false;
+            const uint32_t wait_ms = net_backoff_next_ms(&s_reconnect);
+            APP_LOGI(TAG, "net_reconnect_in", "ms=%u", (unsigned)wait_ms);
+            vTaskDelay(pdMS_TO_TICKS(wait_ms));
+            if (!s_online && !s_prov_mode) {
+                (void)esp_wifi_connect();
+            }
+            continue;
+        }
+        s_reconnect_pending = false; /* 在线或配网中：丢弃过期请求 */
 
         if (s_online && !net_time_valid()) {
             (void)net_time_sync();
