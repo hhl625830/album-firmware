@@ -34,6 +34,7 @@ INC=(
     -I"$ROOT/firmware/components/app_ota/include"
     -I"$ROOT/firmware/components/app_voice/include"
     -I"$ROOT/firmware/components/app_audio/include"
+    -I"$ROOT/firmware/components/app_als/include"
 )
 
 CORE="$ROOT/firmware/components/app_core"
@@ -46,6 +47,7 @@ TOUCH="$ROOT/firmware/components/app_touch"
 OTA="$ROOT/firmware/components/app_ota"
 VOICE="$ROOT/firmware/components/app_voice"
 AUDIO="$ROOT/firmware/components/app_audio"
+ALS="$ROOT/firmware/components/app_als"
 
 OUT="$(mktemp -d)"
 trap 'rm -rf "$OUT"' EXIT
@@ -126,6 +128,8 @@ run t_voice_sm  "$HERE/t_voice_sm.c"  "$VOICE/voice_sm.c"
 run t_voice_pcm "$HERE/t_voice_pcm.c" "$VOICE/voice_pcm.c" "$AUDIO/audio_pcm.c"
 # 帧节拍期限看门狗：TWDT 只抓「卡死」抓不到「迟到」，±2ms 抖动只能靠假时间戳逐帧穷举
 run t_audio_deadline "$HERE/t_audio_deadline.c" "$AUDIO/audio_deadline.c"
+# 光照换算：增益/积分时间换算错了只会表现为「灯一暗就熄屏」，没有崩溃也没有日志
+run t_als_policy "$HERE/t_als_policy.c" "$ALS/als_policy.c"
 # feed 失败决策器：真机 FEED 环死锁的回归测试。数学（t_voice_pcm）全绿也漏掉的控制流 bug，
 # 靠注入 [-302,-302,OK] 验证「失败不 consume carry + 连续失败 reset + 成功清零」。
 run t_voice_feed "$HERE/t_voice_feed.c" "$VOICE/voice_feed.c"
