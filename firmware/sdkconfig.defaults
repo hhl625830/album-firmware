@@ -28,6 +28,10 @@ CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y
 CONFIG_FREERTOS_CHECK_STACKOVERFLOW_CANARY=y
 # 关掉就看不到任务栈水位与运行统计，等于放弃可观测性
 CONFIG_FREERTOS_USE_TRACE_FACILITY=y
+# esp_timer 任务钉 CPU0：它与 audio_in 同为 p22，落到 CPU1 会跟 20ms 帧节拍
+# 同优先级轮转、互相推后。必须写进 defaults 而不是只留在生成物 sdkconfig，
+# 否则换机器重新生成会静默漂回默认核，check_fw_rt.sh 这条门禁会拦下。
+CONFIG_ESP_TIMER_TASK_AFFINITY_CPU0=y
 
 # flash 擦写会关 cache、暂停另一核（最长 ~50ms）：擦除期间让出 CPU，
 # 音频靠 16 帧 / 320ms 环缓冲吸收，不会断音
@@ -85,8 +89,9 @@ CONFIG_BT_NIMBLE_ROLE_BROADCASTER=y
 CONFIG_BT_NIMBLE_NVS_PERSIST=y
 
 # 内部 RAM 只剩 15KB：BLE 控制器 + NimBLE 把语音/照片任务挤成了 NO_MEM。
-# 两个方向一起腾 —— 蓝牙 host 的堆挪到 PSRAM，Wi-Fi/LWIP 的缓冲也允许落 PSRAM。
-# 16MB PSRAM 空着 13.9MB，没有理由让内部 RAM 成为瓶颈。
+# 蓝牙 host 的堆挪到 PSRAM；Wi-Fi/LWIP 缓冲不挪（SPIRAM_TRY_ALLOCATE_WIFI_LWIP
+# 保持关闭）—— 它们每包都要过 DMA，落 PSRAM 会引入不确定时延。
+# 16MB PSRAM 空着 13.9MB，但没有理由拿网络实时性换内部 RAM。
 CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_EXTERNAL=y
 # CONFIG_BT_NIMBLE_MEM_ALLOC_MODE_INTERNAL is not set
 
