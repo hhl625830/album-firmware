@@ -74,6 +74,10 @@ static net_backoff_t     s_reconnect;
 /* 断线回调只置这个标志 + 通知 net_worker；退避等待绝不放在 esp_event 回调里，
  * 否则最长 60s 的 vTaskDelay 会把 GOT_IP / 配对 / OTA 事件全部按住。 */
 static volatile bool     s_reconnect_pending;
+/* SNTP 只 init 一次：每次 sync 都 init/deinit 会重复解析 NTP 服务器与重建套接字。
+ * 仅由 net_worker 单任务访问，无需加锁。 */
+static bool              s_sntp_started;
+static void sntp_stop(void);
 
 /**
  * NVS 里有没有 Wi-Fi 凭据（热路径用的缓存，权威值仍以 net_status() 读 NVS 为准）。
@@ -293,6 +297,9 @@ static void net_worker(void *arg)
 
         if (s_online && !net_time_valid()) {
             (void)net_time_sync();
+        } else if (!s_online) {
+            /* 断网期间停掉 SNTP：避免它按自己的节奏重试、空耗 UDP 与电源 */
+            sntp_stop();
         }
     }
 }
@@ -1516,30 +1523,44 @@ app_err_t net_voice_query(const uint8_t *wav, size_t wav_len, uint32_t audio_ms,
     return APP_ERR_HTTP;
 }
 
+static void sntp_stop(void)
+{
+    if (!s_sntp_started) {
+        return;
+    }
+    (void)esp_netif_sntp_deinit();
+    s_sntp_started = false;
+}
+
 app_err_t net_time_sync(void)
 {
     if (!s_online) {
+        sntp_stop();
         return APP_ERR_OFFLINE;
     }
     if (net_time_valid()) {
+        sntp_stop(); /* 时间已可信：不再让 SNTP 后台空转 */
         return APP_OK;
     }
 
-    esp_sntp_config_t cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG("ntp.aliyun.com");
-    esp_err_t err = esp_netif_sntp_init(&cfg);
-    if (err != ESP_OK) {
-        APP_LOGW(TAG, "sntp_init_fail", "err=%d", (int)err);
-        return APP_ERR_HTTP;
+    if (!s_sntp_started) {
+        esp_sntp_config_t cfg = ESP_NETIF_SNTP_DEFAULT_CONFIG("ntp.aliyun.com");
+        const esp_err_t ierr = esp_netif_sntp_init(&cfg);
+        if (ierr != ESP_OK && ierr != ESP_ERR_INVALID_STATE) {
+            APP_LOGW(TAG, "sntp_init_fail", "err=%d", (int)ierr);
+            return APP_ERR_HTTP;
+        }
+        s_sntp_started = true;
     }
 
-    err = esp_netif_sntp_sync_wait(pdMS_TO_TICKS(8000));
-    esp_netif_sntp_deinit();
-
+    /* init 只做一次，sync_wait 按需等；失败时保留 SNTP 后台重试，下一次成功即停。 */
+    const esp_err_t err = esp_netif_sntp_sync_wait(pdMS_TO_TICKS(8000));
     if (err != ESP_OK) {
         APP_LOGW(TAG, "sntp_sync_fail", "err=%d", (int)err);
         return APP_ERR_TIMEOUT;
     }
 
     APP_LOGI(TAG, "time_synced", "epoch=%lld", (long long)time(NULL));
+    sntp_stop();
     return APP_OK;
 }
