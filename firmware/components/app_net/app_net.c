@@ -35,6 +35,7 @@
 
 #include "app_core.h"
 #include "app_json.h"
+#include "http_slot.h"
 #include "prov_http.h"
 #include "provision.h"
 #include "net_retry.h"
@@ -71,6 +72,19 @@ static char              s_base_url[160] = APP_NET_BASE_URL_DEFAULT;
 static SemaphoreHandle_t s_lock;
 static volatile bool     s_online;
 static net_backoff_t     s_reconnect;
+
+/* HTTP client 槽位：按「当前任务句柄」分槽，一任务一条 keep-alive 连接。
+ * 绝不共享一把 client + mutex —— ota(prio2) 持锁下载会卡住 voice(prio19)。
+ * 槽满则退化成 init/use/cleanup，正确性优先于握手收益。
+ *
+ * 链路代际在断网/重连时递增：持有旧 socket 的槽在下次请求前 close() 传输层，
+ * 不在事件回调里碰别的任务的 client（会踩并发）。 */
+static const void                 *s_slot_owner[HTTP_SLOT_MAX];
+static char                        s_slot_host[HTTP_SLOT_MAX][128];
+static uint32_t                    s_slot_epoch[HTTP_SLOT_MAX];
+static esp_http_client_handle_t    s_http_cli[HTTP_SLOT_MAX];
+static volatile uint32_t           s_link_epoch = 1U;
+static portMUX_TYPE                s_slot_mux = portMUX_INITIALIZER_UNLOCKED;
 /* 断线回调只置这个标志 + 通知 net_worker；退避等待绝不放在 esp_event 回调里，
  * 否则最长 60s 的 vTaskDelay 会把 GOT_IP / 配对 / OTA 事件全部按住。 */
 static volatile bool     s_reconnect_pending;
@@ -163,6 +177,9 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
         const wifi_event_sta_disconnected_t *d = (const wifi_event_sta_disconnected_t *)data;
         const bool was = s_online;
         s_online = false;
+        /* 链路换了：所有槽里的 keep-alive socket 已失效。只递增代际，不在这里
+         * 碰别的任务的 client（esp_event 回调里跨任务 close 会踩并发）。 */
+        s_link_epoch = http_slot_next_epoch(s_link_epoch);
         /* 必须把运行态写回 false：disp_policy 判「要不要点亮断网角标」读的是
          * app_state.net_up，不是 EV_NET_DOWN 事件。早先只投事件不回写，结果是
          * 掉线后屏幕上一点变化都没有 —— 用户以为网还在，实际所有请求都在超时。 */
@@ -197,6 +214,8 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
     if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         const ip_event_got_ip_t *ip = (const ip_event_got_ip_t *)data;
         s_online = true;
+        /* 重连拿到新 IP：旧 socket 即使没收到 DISCONNECTED 也不可信 */
+        s_link_epoch = http_slot_next_epoch(s_link_epoch);
         /* 已拿到 IP：丢弃可能残留的重连请求，避免刚连上又被打断 */
         s_reconnect_pending = false;
         net_backoff_on_success(&s_reconnect);
@@ -1037,6 +1056,20 @@ void http_resp_free(app_http_resp_t *resp)
     resp->status = -1;
 }
 
+/**
+ * 只在 HTTP_EVENT_ON_HEADER 里置位：服务端发了 Connection: close 时，
+ * 这条连接读完必须 close() 把状态机打回 INIT，下一条请求才不会往死 socket 写。
+ * user_data 每次请求前重新指向栈上的 server_close，槽复用时也不会留悬空指针。
+ */
+static esp_err_t http_slot_event_cb(esp_http_client_event_t *evt)
+{
+    if (evt->event_id == HTTP_EVENT_ON_HEADER && evt->user_data != NULL &&
+        http_header_is_connection_close(evt->header_key, evt->header_value)) {
+        *(bool *)evt->user_data = true;
+    }
+    return ESP_OK;
+}
+
 /** 单次请求；只要拿到了 HTTP 响应就返回 APP_OK（4xx/5xx 由调用方判） */
 static app_err_t http_request_once(const app_http_req_t *req, app_http_resp_t *resp)
 {
@@ -1053,6 +1086,8 @@ static app_err_t http_request_once(const app_http_req_t *req, app_http_resp_t *r
     char auth[APP_NET_TOKEN_MAX + 8];
     const bool need_auth = (req->auth_scheme != NULL) && (strcmp(req->auth_scheme, "Device") == 0);
     if (need_auth) {
+        /* 刻意在建连之前：rotate_token() 递归进 http_request_once() 时，内层
+         * 会先完整结束，外层才开始占槽，不会出现同任务双重占用同一 client。 */
         const app_err_t err = net_ensure_token();
         if (err != APP_OK) {
             return err;
@@ -1060,19 +1095,103 @@ static app_err_t http_request_once(const app_http_req_t *req, app_http_resp_t *r
         snprintf(auth, sizeof(auth), "Device %s", s_cred.token);
     }
 
-    esp_http_client_config_t cfg = {
-        .url = req->url,
-        .method = to_method(req->method),
-        .timeout_ms = req->timeout_ms ? (int)req->timeout_ms : (int)APP_NET_DEFAULT_TIMEOUT_MS,
-        .buffer_size = 2048,
-        .buffer_size_tx = 1024,
-        .crt_bundle_attach = esp_crt_bundle_attach,
-        .keep_alive_enable = true,
-    };
+    char authority[128];
+    if (!http_url_authority(req->url, authority, sizeof(authority))) {
+        APP_LOGW(TAG, "bad_url", "len=%u", (unsigned)strlen(req->url));
+        return APP_ERR_INVALID_ARG;
+    }
+    const int timeout_ms = req->timeout_ms ? (int)req->timeout_ms : (int)APP_NET_DEFAULT_TIMEOUT_MS;
 
-    esp_http_client_handle_t cli = esp_http_client_init(&cfg);
-    if (cli == NULL) {
-        return APP_ERR_NO_MEM;
+    /* 快照、选槽、占槽必须在同一段临界区：两个任务同时首请求时，若快照在
+     * 临界区外取，两边都会看到「全空」而抢到同一个槽。http_slot_plan 是纯逻辑，
+     * 不阻塞、不分配，临界区内调用安全。 */
+    const void *self = xTaskGetCurrentTaskHandle();
+    http_slot_plan_t plan;
+    taskENTER_CRITICAL(&s_slot_mux);
+    {
+        http_slot_view_t view;
+        view.owner = self;
+        view.link_epoch = s_link_epoch;
+        view.req_host = authority;
+        for (size_t i = 0; i < HTTP_SLOT_MAX; i++) {
+            view.slot_owner[i] = s_slot_owner[i];
+            view.slot_host[i] = (s_slot_host[i][0] != '\0') ? s_slot_host[i] : NULL;
+            view.slot_epoch[i] = s_slot_epoch[i];
+            view.slot_has_client[i] = (s_http_cli[i] != NULL);
+        }
+        http_slot_plan(&view, &plan);
+        if (plan.index >= 0 && plan.action == HTTP_SLOT_FRESH) {
+            s_slot_owner[plan.index] = self; /* 原子占槽 */
+        }
+    }
+    taskEXIT_CRITICAL(&s_slot_mux);
+
+    /* host/epoch 只在「本槽 owner == 自己」时被 http_slot_plan 读取；别的任务
+     * 即使读到半截字符串也不会拿它做判断，所以在临界区外写是安全的。 */
+
+    const int idx = plan.index;
+    const bool ephemeral = (idx < 0); /* 槽满：一次性 client，正确性优先 */
+    esp_http_client_handle_t cli = NULL;
+    bool server_close = false;
+    app_err_t out = APP_ERR_HTTP;
+    uint8_t *buf = NULL;
+
+    if (ephemeral || plan.action == HTTP_SLOT_FRESH) {
+        esp_http_client_config_t cfg = {
+            .url = req->url,
+            .method = to_method(req->method),
+            .timeout_ms = timeout_ms,
+            .buffer_size = 2048,
+            .buffer_size_tx = 1024,
+            .crt_bundle_attach = esp_crt_bundle_attach,
+            .keep_alive_enable = true,
+            .event_handler = http_slot_event_cb,
+            .user_data = &server_close,
+        };
+        cli = esp_http_client_init(&cfg);
+        if (cli == NULL) {
+            if (!ephemeral) {
+                taskENTER_CRITICAL(&s_slot_mux);
+                s_slot_owner[idx] = NULL; /* init 失败，把槽还回去 */
+                taskEXIT_CRITICAL(&s_slot_mux);
+            }
+            return APP_ERR_NO_MEM;
+        }
+        if (!ephemeral) {
+            s_http_cli[idx] = cli;
+            s_slot_epoch[idx] = s_link_epoch;
+            snprintf(s_slot_host[idx], sizeof(s_slot_host[0]), "%s", authority);
+        }
+    } else {
+        cli = s_http_cli[idx];
+        if (cli == NULL) {
+            return APP_ERR_INVALID_STATE; /* 判据说有 client，实际没有：只可能是并发破坏 */
+        }
+        (void)esp_http_client_set_user_data(cli, &server_close);
+        if (plan.action == HTTP_SLOT_REOPEN) {
+            /* Wi-Fi 换链路或换 host：只关传输层，handle 与缓冲继续复用。
+             * 不在这里 cleanup，避免跨任务释放别人正在用的资源。 */
+            (void)esp_http_client_close(cli);
+            s_slot_epoch[idx] = s_link_epoch;
+            snprintf(s_slot_host[idx], sizeof(s_slot_host[0]), "%s", authority);
+        }
+    }
+
+    /* 复用 handle 时逐请求复位全部可变状态，缺一项就会串到下一条：
+     * prepare() 不清响应缓存、不清请求头，Host 由 set_url 按 authority 重写。 */
+    (void)esp_http_client_clear_response_buffer(cli);
+    if (esp_http_client_set_url(cli, req->url) != ESP_OK) {
+        out = APP_ERR_HTTP;
+        goto done;
+    }
+    (void)esp_http_client_set_method(cli, to_method(req->method));
+    (void)esp_http_client_set_timeout_ms(cli, timeout_ms);
+    {
+        size_t nh = 0;
+        const char *const *hdrs = http_slot_volatile_headers(&nh);
+        for (size_t i = 0; i < nh; i++) {
+            (void)esp_http_client_delete_header(cli, hdrs[i]);
+        }
     }
 
     (void)esp_http_client_set_header(cli, "Accept", "application/json");
@@ -1092,9 +1211,6 @@ static app_err_t http_request_once(const app_http_req_t *req, app_http_resp_t *r
     if (req->header_name != NULL && req->header_value != NULL) {
         (void)esp_http_client_set_header(cli, req->header_name, req->header_value);
     }
-
-    app_err_t out = APP_ERR_HTTP;
-    uint8_t *buf = NULL;
 
     if (esp_http_client_open(cli, (int)req->body_len) != ESP_OK) {
         APP_LOGW(TAG, "open_fail", "len=%u", (unsigned)req->body_len);
@@ -1179,8 +1295,14 @@ done:
     if (buf != NULL) {
         heap_caps_free(buf);
     }
-    esp_http_client_close(cli);
-    esp_http_client_cleanup(cli);
+    /* 失败或服务端要求关闭：close() 只断传输层、把状态机打回 INIT，handle 留给
+     * 本任务下次复用。成功且 keep-alive 时刻意不 close —— 这正是省 TLS 握手的地方。 */
+    if (out != APP_OK || server_close) {
+        (void)esp_http_client_close(cli);
+    }
+    if (ephemeral) {
+        (void)esp_http_client_cleanup(cli);
+    }
     return out;
 }
 

@@ -4,7 +4,7 @@
 # 它描述的是"配对这件事的规则"，与 claim 请求同属一个域；规则和请求分开住，
 # 早晚会出现"界面允许提交但请求层认为参数非法"这种口径分裂。
 idf_component_register(
-    SRCS "app_net.c" "net_retry.c" "pair_flow.c" "app_pair.c" "prov_http.c"
+    SRCS "app_net.c" "net_retry.c" "pair_flow.c" "app_pair.c" "prov_http.c" "http_slot.c"
     INCLUDE_DIRS "include"
     REQUIRES
         app_core
