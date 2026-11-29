@@ -41,6 +41,12 @@ static const char *TAG = "app_audio";
  * 别在代码里写死一个「看起来合理」的数。 */
 #define AUDIO_IN_GAIN_DB 30
 
+/** 未开麦时的空转等待上限。200ms 而不是 50ms：静默期每秒唤醒次数从 20 降到 5，
+ * 而唤醒延迟由 app_task_notify 兜底 —— 开麦那一侧置完 s_mic_on 会立刻通知本任务，
+ * 不靠轮询发现，所以拉长空转周期不会吃掉用户说话的头几个字。
+ * WDT=10s，200ms 一次 reset 留足余量；开麦后仍走 20ms 帧节拍，不受此值影响。 */
+#define AUDIO_IDLE_POLL_MS 200U
+
 static esp_codec_dev_handle_t s_dev;
 static bool                   s_mic_on;
 static SemaphoreHandle_t      s_frame_sem;
@@ -133,7 +139,10 @@ static void audio_in_task(void *arg)
         (void)esp_task_wdt_reset();
 
         if (!s_mic_on) {
-            vTaskDelay(pdMS_TO_TICKS(50));
+            /* 计数型任务通知：被 app_task_notify 唤醒时立刻返回，无人通知则最多
+             * 睡 AUDIO_IDLE_POLL_MS。醒来先喂狗（循环顶已喂），再复查 s_mic_on。
+             * pdTRUE 清计数，避免历史通知让后续静默期空转。 */
+            (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(AUDIO_IDLE_POLL_MS));
             continue;
         }
 
@@ -251,6 +260,9 @@ app_err_t audio_mic_enable(bool enable)
         audio_deadline_resync(&s_deadline);
         s_deadline_degraded = false;
         s_mic_on = true;
+        /* 唤醒空转中的采集任务：本函数在调用方任务里跑，audio_in 可能正睡在
+         * 200ms 通知等待里。不通知就要等它自然醒来，丢掉用户说话的开头。 */
+        (void)app_task_notify(APP_TASK_AUDIO_IN);
         APP_LOGI(TAG, "mic_on", "rate=%u ch=%u bits=16", (unsigned)APP_AUDIO_RATE_HZ,
                  (unsigned)APP_AUDIO_CHANNELS);
         return APP_OK;
@@ -406,6 +418,8 @@ static void mic_restore_mono(bool reopen)
         audio_deadline_resync(&s_deadline);
         s_deadline_degraded = false;
         s_mic_on = true;
+        /* 扫描结束恢复采集：同样要立刻唤醒，否则下一个 20ms 帧要等空转醒来做 */
+        (void)app_task_notify(APP_TASK_AUDIO_IN);
     } else {
         APP_LOGW(TAG, "restore_fail", "keep_muted=1");
     }
