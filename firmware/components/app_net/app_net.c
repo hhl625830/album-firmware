@@ -36,6 +36,7 @@
 #include "app_core.h"
 #include "app_json.h"
 #include "http_slot.h"
+#include "wifi_ps_policy.h"
 #include "prov_http.h"
 #include "provision.h"
 #include "net_retry.h"
@@ -158,6 +159,24 @@ static void creds_store(void)
 
 /* ------------------------------------------------------------ Wi-Fi 事件 */
 
+/**
+ * 按当前链路状态刷新 Wi-Fi PS。集中在一处，避免「GOT_IP 开了、断线忘了关」
+ * 这种状态散落导致的配网失败。判据本身是纯逻辑（wifi_ps_policy），host 穷举过。
+ *
+ * esp_wifi_set_ps 只是给驱动设一个标志、非阻塞，可以在事件回调里调；但真正
+ * 生效按 DTIM 周期算，MIN_MODEM 会增加下行时延（MQTT 命令 ack 门禁 ≤300ms），
+ * 这项需要真机实测确认 AP 的 DTIM 间隔没把 ack 顶过线。
+ */
+static void wifi_ps_refresh(void)
+{
+    const bool allow = wifi_ps_modem_sleep_allowed(s_online, s_prov_mode);
+    const wifi_ps_type_t want = allow ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE;
+    const esp_err_t e = esp_wifi_set_ps(want);
+    if (e != ESP_OK) {
+        APP_LOGW(TAG, "wifi_ps_fail", "want=%d err=%d", (int)want, (int)e);
+    }
+}
+
 static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     (void)arg;
@@ -177,6 +196,7 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
         const wifi_event_sta_disconnected_t *d = (const wifi_event_sta_disconnected_t *)data;
         const bool was = s_online;
         s_online = false;
+        wifi_ps_refresh(); /* 断线：关 modem sleep，没 DTIM 可跟 */
         /* 链路换了：所有槽里的 keep-alive socket 已失效。只递增代际，不在这里
          * 碰别的任务的 client（esp_event 回调里跨任务 close 会踩并发）。 */
         s_link_epoch = http_slot_next_epoch(s_link_epoch);
@@ -214,6 +234,7 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
     if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         const ip_event_got_ip_t *ip = (const ip_event_got_ip_t *)data;
         s_online = true;
+        wifi_ps_refresh(); /* 拿到 IP：非配网态才开 modem sleep */
         /* 重连拿到新 IP：旧 socket 即使没收到 DISCONNECTED 也不可信 */
         s_link_epoch = http_slot_next_epoch(s_link_epoch);
         /* 已拿到 IP：丢弃可能残留的重连请求，避免刚连上又被打断 */
@@ -267,6 +288,9 @@ static void prov_apply_and_switch(void)
              (unsigned)strlen(s_prov_creds.ssid), (unsigned)strlen(s_prov_creds.psk));
 
     s_prov_mode = false; /* 退出配网：放行 STA 重连（新凭据下面会 set） */
+    /* 退回纯 STA 时尚未拿到新 IP（s_online=false），PS 保持关；
+     * 新 IP 到达时 GOT_IP 会再开。这里刷一次是为了关掉配网期间可能残留的状态。 */
+    wifi_ps_refresh();
     prov_http_stop();
 
     /* 凭据先落 NVS，再切网：中途掉电下次开机仍能用新密码连 */
@@ -465,6 +489,7 @@ app_err_t net_provision_start(void)
     }
 
     s_prov_mode = true;
+    wifi_ps_refresh(); /* 进配网：SoftAP 要持续 beacon，关掉 STA 侧 modem sleep */
 
     static esp_netif_t *s_ap_netif;
     if (s_ap_netif == NULL) {

@@ -100,6 +100,8 @@ run t_cmd_gate  "$HERE/t_cmd_gate.c" "$CORE/cmd_gate.c"
 run t_net_retry "$HERE/t_net_retry.c" "$NET/net_retry.c"
 # HTTP 槽位判据：任务串线 / 代际失效 / Range 残留，现场极难复现，纯逻辑穷举
 run t_http_slot "$HERE/t_http_slot.c" "$NET/http_slot.c"
+# Wi-Fi PS 判据：配网 APSTA 误开 modem sleep 会让手机连不上热点，纯逻辑穷举
+run t_wifi_ps "$HERE/t_wifi_ps_policy.c" "$NET/wifi_ps_policy.c"
 run t_pair_flow "$HERE/t_pair_flow.c" "$NET/pair_flow.c" "$CORE/app_json.c" "$CORE/app_pair_text.c"
 run t_cache_index "$HERE/t_cache_index.c" "$STORAGE/cache_index.c"
 # cache_fs 用真实临时目录跑真文件操作：掉电残留、半张图、陌生文件这些只能靠真 FS 复现
