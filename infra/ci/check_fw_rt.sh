@@ -149,12 +149,19 @@ done
 # 上。esp_timer 若落到 CPU1，会与 audio_in 同优先级轮转、互相推后 20ms 帧节拍。所以
 # 必须显式钉 CPU0（CONFIG_ESP_TIMER_TASK_AFFINITY_CPU0=y），这条门禁防回退。
 SDKCONFIG="$FW/sdkconfig"
+DEFAULTS="$FW/sdkconfig.defaults"
+# 优先校验构建实际使用的 sdkconfig；干净克隆里它被 gitignore，回退到入库的
+# sdkconfig.defaults —— 否则门禁在本地和 CI 上必然红，逼人手动生成配置文件。
 if [[ -f "$SDKCONFIG" ]]; then
-    if ! grep -q '^CONFIG_ESP_TIMER_TASK_AFFINITY_CPU0=y' "$SDKCONFIG"; then
-        die "esp_timer 必须钉在 CPU0（sdkconfig 需 CONFIG_ESP_TIMER_TASK_AFFINITY_CPU0=y，避免与 audio_in p22 同优先级竞争）"
-    fi
+    CFG="$SDKCONFIG"
+elif [[ -f "$DEFAULTS" ]]; then
+    CFG="$DEFAULTS"
+    note "未生成 sdkconfig，回退校验 $(basename "$DEFAULTS")"
 else
-    die "找不到 sdkconfig，无法校验 esp_timer 亲和性"
+    die "找不到 sdkconfig 与 sdkconfig.defaults，无法校验 esp_timer 亲和性"
+fi
+if ! grep -q '^CONFIG_ESP_TIMER_TASK_AFFINITY_CPU0=y' "$CFG"; then
+    die "esp_timer 必须钉在 CPU0（$(basename "$CFG") 需 CONFIG_ESP_TIMER_TASK_AFFINITY_CPU0=y，避免与 audio_in p22 同优先级竞争）"
 fi
 
 if [[ "$fail" -ne 0 ]]; then
