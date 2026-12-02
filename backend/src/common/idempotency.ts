@@ -6,6 +6,11 @@
  *
  * 并发同 key：先占坑（INSERT ON CONFLICT DO NOTHING）。占不到说明另一条在途，
  * 直接 409 让客户端稍后重试 —— 比两个请求都执行、再互相覆盖 body 安全。
+ *
+ * 但「在途」必须有时限：进程在占坑与落盘之间被 SIGTERM，status 会永久停在 NULL，
+ * 该 key 从此每次都 409（客户端只能换 key，幂等于失效）。超过
+ * IDEMPOTENCY_IN_FLIGHT_S（默认 60s）的记录允许被后续请求原子接管，
+ * 接管时刷新 created_at，避免第二个重试者立刻再抢一次。
  */
 import {
   CallHandler,
@@ -20,6 +25,7 @@ import { conflict, forbidden } from './http'
 import type { CtxRequest } from './auth'
 
 const WRITE_METHODS = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
+const IN_FLIGHT_S = Math.max(1, Math.floor(Number(process.env.IDEMPOTENCY_IN_FLIGHT_S) || 60))
 
 @Injectable()
 export class IdempotencyInterceptor implements NestInterceptor {
@@ -49,12 +55,25 @@ export class IdempotencyInterceptor implements NestInterceptor {
     )
 
     if (claimed.length === 0) {
-      const prev = await this.db.one<{ status: number | null; body: any }>(
-        'SELECT status, body FROM idempotency_keys WHERE household_id = $1 AND key = $2',
+      const prev = await this.db.one<{ status: number | null; body: any; created_at: Date }>(
+        'SELECT status, body, created_at FROM idempotency_keys WHERE household_id = $1 AND key = $2',
         [householdId, key]
       )
       if (prev && prev.status !== null && prev.body !== null) return from([prev.body])
-      throw conflict('IDEMPOTENT_IN_FLIGHT', '相同 Idempotency-Key 的请求正在处理中')
+
+      /* 接管条件全部写在一条 UPDATE 的 WHERE 里：多个重试者同时来也只能有一个成功，
+         且只有 status 仍为 NULL（原请求没落盘）才允许接管，不能覆盖已完成的结果。 */
+      const taken = await this.db.query(
+        `UPDATE idempotency_keys
+            SET method = $3, path = $4, status = NULL, body = NULL, created_at = now()
+          WHERE household_id = $1 AND key = $2 AND status IS NULL
+            AND created_at < now() - ($5 || ' seconds')::interval
+          RETURNING key`,
+        [householdId, key, req.method, req.path, String(IN_FLIGHT_S)]
+      )
+      if (taken.length === 0) {
+        throw conflict('IDEMPOTENT_IN_FLIGHT', '相同 Idempotency-Key 的请求正在处理中')
+      }
     }
 
     return next.handle().pipe(
