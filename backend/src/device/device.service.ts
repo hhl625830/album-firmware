@@ -92,7 +92,11 @@ export class DeviceService {
   }
 
   /**
-   * 设备凭码绑定：同 SN 已绑过则视为换户重绑，不新建第二台设备。
+   * 设备凭码绑定：同 SN 只复用同一台设备记录，不新建第二台。
+   *
+   * 但「复用」不等于「任意换户」：SN 不是秘密（MAC 派生、BLE 广播里带尾号），
+   * 只凭自己家的配对码 + 猜到的 SN 就能改 household_id，等于远程夺机。
+   * 跨户必须先由原户或设备自己解绑（unbound_at 非空），换户转让走这条路径。
    *
    * `device_secret` 只在这一次响应里出现，服务端从此只有它的 sha256。
    * 设备必须立刻写 NVS —— 丢了就只能重新配对（这是刻意的：凭据可重取等于没凭据）。
@@ -134,12 +138,28 @@ export class DeviceService {
         ])
       }
 
+      /* FOR UPDATE 锁住设备行：两户同时拿自家码绑同一 SN 时，后者等到前者提交后
+         能看到新的 household_id，不会双双通过检查。 */
       const existing = body.sn
-        ? (await q<{ id: string }>('SELECT id FROM devices WHERE sn = $1', [body.sn]))[0]
+        ? (
+            await q<{ id: string; household_id: string; unbound_at: Date | null }>(
+              'SELECT id, household_id, unbound_at FROM devices WHERE sn = $1 FOR UPDATE',
+              [body.sn]
+            )
+          )[0]
         : undefined
 
       /* 声称重放但库里没有这台 SN：数据不一致，按「已被使用」打发，别假装成功 */
       if (replay && !existing) throw conflict('CLAIM_CODE_USED', '配对码已被使用，请重新生成')
+
+      /* 跨户夺机闸门：SN 可枚举，配对码只证明「调用方是哪个家庭」，
+         不证明「这台设备属于我」。已绑在别户且未解绑的设备一律拒绝。 */
+      if (existing && existing.household_id !== row.household_id && !existing.unbound_at) {
+        throw conflict(
+          'DEVICE_BOUND_TO_OTHER_HOUSEHOLD',
+          '该设备已绑定其他家庭，请先在原家庭解绑后再配对'
+        )
+      }
 
       let deviceId: string
       if (existing) {
