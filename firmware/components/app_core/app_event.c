@@ -184,6 +184,23 @@ app_err_t app_event_subscribe(app_event_id_t id, app_event_handler_t fn, void *c
     return APP_OK;
 }
 
+app_err_t app_event_unsubscribe(app_event_id_t id, app_event_handler_t fn)
+{
+    if (fn == NULL || (int)id < 0 || id >= EV_ID_MAX) {
+        return APP_ERR_INVALID_ARG;
+    }
+    for (size_t i = 0; i < s_handler_count; i++) {
+        if (s_handlers[i].id != id || s_handlers[i].fn != fn) {
+            continue;
+        }
+        /* 只清 fn 不清 ctx：分发任务可能刚读到 fn 正在调用，清掉 ctx 会让回调
+         * 拿到 NULL。槽位不回收（count 只增），保持下标稳定，避免分发时错位。 */
+        s_handlers[i].fn = NULL;
+        return APP_OK;
+    }
+    return APP_ERR_NOT_FOUND;
+}
+
 app_err_t app_event_wait(app_event_t *out, uint32_t timeout_ms)
 {
     if (out == NULL || s_queue == NULL) {

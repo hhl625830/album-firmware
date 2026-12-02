@@ -74,6 +74,9 @@ static const app_task_desc_t s_tasks[APP_TASK_MAX] = {
 
 static TaskHandle_t s_handles[APP_TASK_MAX];
 static uint8_t      s_created;
+/* 只保护「检查句柄 → 发通知」这一段：一次性任务自删除后必须先把句柄清掉，
+ * 否则后来者拿着已释放的 TCB 调 xTaskNotifyGive。 */
+static portMUX_TYPE s_handle_lock = portMUX_INITIALIZER_UNLOCKED;
 
 const app_task_desc_t *app_task_desc(app_task_id_t id)
 {
@@ -205,14 +208,33 @@ uint8_t app_task_created_count(void)
     return s_created;
 }
 
+void app_task_mark_deleted(app_task_id_t id)
+{
+    if ((int)id < 0 || id >= APP_TASK_MAX) {
+        return;
+    }
+    taskENTER_CRITICAL(&s_handle_lock);
+    s_handles[id] = NULL;
+    taskEXIT_CRITICAL(&s_handle_lock);
+}
+
 app_err_t app_task_notify(app_task_id_t id)
 {
-    if ((int)id < 0 || id >= APP_TASK_MAX || s_handles[id] == NULL) {
+    if ((int)id < 0 || id >= APP_TASK_MAX) {
+        return APP_ERR_INVALID_STATE;
+    }
+    /* 判空与通知必须在同一临界区：配对学生任务可能正好在另一核对本任务
+     * 调 mark_deleted + vTaskDelete，分开写会让通知打在已释放的 TCB 上。 */
+    taskENTER_CRITICAL(&s_handle_lock);
+    const TaskHandle_t h = s_handles[id];
+    if (h == NULL) {
+        taskEXIT_CRITICAL(&s_handle_lock);
         return APP_ERR_INVALID_STATE;
     }
     /* 用计数型通知（不是事件组）：呼叫方只关心「有事，快起来看一眼」，
      * 重复呼叫合并成一次也正确 —— 被唤醒者总会重新问一遍世界。 */
-    xTaskNotifyGive(s_handles[id]);
+    xTaskNotifyGive(h);
+    taskEXIT_CRITICAL(&s_handle_lock);
     return APP_OK;
 }
 

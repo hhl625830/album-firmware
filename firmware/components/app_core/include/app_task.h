@@ -100,6 +100,13 @@ uint8_t app_task_created_count(void);
  */
 app_err_t app_task_notify(app_task_id_t id);
 
+/**
+ * 任务即将自删除（vTaskDelete(NULL)）前调用：清掉任务表里的句柄。
+ * 不清的话，已退订失败或迟到的 app_task_notify() 会写已释放的 TCB。
+ * 调用方必须先退订自己的事件，再调本函数，最后才 vTaskDelete。
+ */
+void app_task_mark_deleted(app_task_id_t id);
+
 #ifdef __cplusplus
 }
 #endif

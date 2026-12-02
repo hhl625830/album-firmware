@@ -163,6 +163,10 @@ app_err_t app_event_platform_start(void);
 app_err_t app_event_post(const app_event_t *ev);
 app_err_t app_event_subscribe(app_event_id_t id, app_event_handler_t fn, void *ctx);
 
+/** 退订指定回调（按 id + fn 匹配）。一次性任务在自删除前必须调用，
+ *  否则迟到的事件仍会进入已消亡任务使用的回调。找不到返回 APP_ERR_NOT_FOUND。 */
+app_err_t app_event_unsubscribe(app_event_id_t id, app_event_handler_t fn);
+
 /* ---------------------------------------------------------------------------
  * 数据面：句柄事件（技术方案 §4.2.4 通道二）
  *

@@ -260,6 +260,13 @@ static void pair_task(void *arg)
             app_event_t ev = {0};
             ev.id = EV_PAIR_BOUND;
             (void)app_event_post(&ev);
+
+            /* 自删除前必须断掉两条入边：不退订的话，重启前的 2s 窗口里按键或
+             * BLE 重发码仍会进 on_key/on_code → app_task_notify(PAIR)，
+             * 而任务表里的句柄指向已释放的 TCB。先退订，再清句柄，最后才删。 */
+            (void)app_event_unsubscribe(EV_PAIR_KEY, on_key);
+            (void)app_event_unsubscribe(EV_PAIR_CODE, on_code);
+            app_task_mark_deleted(APP_TASK_PAIR);
             APP_LOGI(TAG, "bound", "task=self_delete");
             vTaskDelete(NULL); /* 不返回 */
         }
