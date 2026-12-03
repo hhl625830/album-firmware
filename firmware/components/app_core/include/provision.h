@@ -25,10 +25,17 @@ extern "C" {
 #define PROV_SSID_MAX   32U
 #define PROV_PSK_MAX    63U
 #define PROV_PSK_MIN    8U   /* WPA2-PSK 最少 8 位；0 表示开放网络，单独放行 */
+#define PROV_CLAIM_CODE_LEN 6U  /* 服务端 claim_codes 一次码：6 位数字 */
 
 typedef struct {
     char ssid[PROV_SSID_MAX + 1];
     char psk[PROV_PSK_MAX + 1];
+    /**
+     * 可选 claim_code（A08 扫码一次配网+绑定）。缺省/空串 = 原纯配网流程，
+     * BLE 通道与 6 位码手输降级照旧可用。仅 6 位 ASCII 数字合法；
+     * 非法值整份拒绝（不猜、不修正），避免把半个码送进 claim 链。
+     */
+    char claim_code[PROV_CLAIM_CODE_LEN + 1];
 } prov_creds_t;
 
 /**
@@ -44,6 +51,7 @@ typedef struct {
  *   - 解码写入超过目标容量 → APP_ERR_PARSE（不截断，截断会连到错误的 Wi-Fi）。
  *
  * 参数顺序无关；未知键忽略；重复键取第一个（无需纠结，浏览器不会重复提交）。
+ * claim_code 可选：缺省或空串 = 纯配网；非空必须是 6 位数字，否则 APP_ERR_INVALID_ARG。
  */
 app_err_t prov_parse(const char *body, size_t len, prov_creds_t *out);
 

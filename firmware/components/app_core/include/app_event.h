@@ -127,6 +127,23 @@ typedef enum {
      *
      * 丢了会怎样：预览命令没反应，按第二次即可。 */
     EV_UI_DEBUG_SCENE,
+    /* ================= v1.3 T04：只追加，既有值不变（ABI 安全） =================
+     * 值事件（≤20B），一律不进 app_event_post_ref() 的句柄通道。
+     * EV_NEW_PHOTO_HINT : show_assets 上屏成功（无载荷）；只触发非阻断角标，不切场景。
+     * EV_DISPLAY_CONFIG : display_config 解析成功（无载荷）；消费方回读 app_core RAM 快照。
+     * EV_NET_CLAIM_CODE : SoftAP /provision 收到 claim_code（raw[0..5]=6 位 ASCII）；
+     *                     app_pair 注入既有 pair_flow → net_claim，失败保留已填 Wi-Fi。
+     * EV_UI_SHOW_QR     : SET 短按（无载荷）；ui_model 回读 app_state.qr_payload 决定
+     *                     是否进 SCENE_BIND_QR，SN 取不到就不显示、不编造。
+     * EV_KEY_ACTION     : 4 键手势统一出口（raw[0]=app_key_id_t，raw[1]=app_key_gesture_t）。
+     *                     VOL± 由 app_audio 调 audio_set_volume；MODE 长按由 app_net
+     *                     走重配网。单独一条而不是塞进 EV_PAIR_KEY：后者只表达数字位，
+     *                     音量/重配网与配对码是三件互不重叠的事。 */
+    EV_NEW_PHOTO_HINT,
+    EV_DISPLAY_CONFIG,
+    EV_NET_CLAIM_CODE,
+    EV_UI_SHOW_QR,
+    EV_KEY_ACTION,
     EV_ID_MAX
 } app_event_id_t;
 
@@ -193,7 +210,8 @@ uint32_t app_event_queue_depth(void);
  *
  * 四个 ADC 键已在 BSP 上存在，枚举值是稳定 ABI，T04 不得重排。
  * app_key 层把电压采样归一成「键 + 手势」，再 post 既有值事件；
- * 本文件不新增事件 ID —— EV_ID_MAX 之前的 ABI 冻结，避免 host 单测基线漂移。
+ * T01 只追加了 app_key_id_t 契约、未动事件 ID；T04 在 EV_ID_MAX 之前按 ABI
+ * 纪律追加了 5 条值事件（见本枚举末尾），既有值全部不变。
  *
  * 手势 → 既有事件语义（消费方各自订阅，app_key 只表达「按了什么」）：
  *   VOL_UP / VOL_DOWN 单击：EV_PAIR_KEY 的数字位导航 / 候选翻页（由当前场景解释）

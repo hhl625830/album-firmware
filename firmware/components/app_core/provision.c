@@ -85,6 +85,7 @@ app_err_t prov_parse(const char *body, size_t len, prov_creds_t *out)
     }
     out->ssid[0] = '\0';
     out->psk[0] = '\0';
+    out->claim_code[0] = '\0';
 
     const char *scur, *send;
     if (!find_value(body, len, "ssid", &scur, &send)) {
@@ -115,6 +116,29 @@ app_err_t prov_parse(const char *body, size_t len, prov_creds_t *out)
         const size_t plen = strlen(out->psk);
         if (plen != 0 && (plen < PROV_PSK_MIN || plen > PROV_PSK_MAX)) {
             return APP_ERR_INVALID_ARG;
+        }
+    }
+
+    /* claim_code 是可选字段：缺省 / 空串保持原纯配网语义；
+     * 非空必须是恰好 6 位 ASCII 数字（与 pair_flow 的口径一致）。 */
+    const char *ccur, *cend;
+    if (find_value(body, len, "claim_code", &ccur, &cend)) {
+        const int cr = url_decode(ccur, cend, out->claim_code, PROV_CLAIM_CODE_LEN + 1U);
+        if (cr == -1) {
+            return APP_ERR_PARSE;
+        }
+        if (cr == -2) {
+            return APP_ERR_INVALID_ARG; /* 超 6 位 */
+        }
+        const size_t clen = strlen(out->claim_code);
+        if (clen != 0U && clen != PROV_CLAIM_CODE_LEN) {
+            return APP_ERR_INVALID_ARG;
+        }
+        for (size_t i = 0; i < clen; i++) {
+            if (out->claim_code[i] < '0' || out->claim_code[i] > '9') {
+                out->claim_code[0] = '\0';
+                return APP_ERR_INVALID_ARG;
+            }
         }
     }
     return APP_OK;

@@ -136,6 +136,12 @@ run t_audio_deadline "$HERE/t_audio_deadline.c" "$AUDIO/audio_deadline.c"
 run t_als_policy "$HERE/t_als_policy.c" "$ALS/als_policy.c"
 # 夜间策略：时钟基线 + 光感迟滞 + 唤醒锁，只靠上板观察无法穷举 30s/5s 门限
 run t_night_policy "$HERE/t_night_policy.c" "$CORE/night_policy.c"
+# V1.3 T04（A04/A05/A08/A09）：展示配置整份作废、低频/手动抢占/免打扰三分支、
+# 提示不切场景、4 键手势与长按取消不清数据 —— 全部纯逻辑，接在既有 27 用例之后
+run t_display_config "$HERE/t_display_config.c" "$CORE/display_config.c" "$CORE/app_json.c"
+run t_slideshow "$HERE/t_slideshow.c" "$PHOTO/slideshow.c"
+run t_disp_hint "$HERE/t_disp_hint.c" "$DISPLAY/disp_policy.c"
+run t_app_key "$HERE/t_app_key.c" "$CORE/app_key.c"
 # feed 失败决策器：真机 FEED 环死锁的回归测试。数学（t_voice_pcm）全绿也漏掉的控制流 bug，
 # 靠注入 [-302,-302,OK] 验证「失败不 consume carry + 连续失败 reset + 成功清零」。
 run t_voice_feed "$HERE/t_voice_feed.c" "$VOICE/voice_feed.c"

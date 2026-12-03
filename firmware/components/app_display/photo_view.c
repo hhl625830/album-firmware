@@ -71,6 +71,14 @@ typedef struct {
 static pv_thumb_t s_thumbs[PV_STRIP_MAX];
 static uint32_t   s_thumb_seq;
 
+/* A09 竖屏配对：两张 L1 各占一块独立缓冲（各 800x480 ≈ 768KB，PSRAM）。
+ * 与主图双缓冲分开，避免「主图正在被渲染读、配对解码又写同一块」的花屏。 */
+static uint8_t *s_pair_px[2];
+static size_t   s_pair_cap[2];
+static uint16_t s_pair_w[2];
+static uint16_t s_pair_h[2];
+static char     s_pair_key[PV_ASSET_MAX * 2U + 2U];
+
 /**
  * 解码一张内存里的 JPEG。
  *
@@ -353,6 +361,49 @@ bool photo_view_thumb_due(void)
         }
     }
     return false;
+}
+
+app_err_t photo_view_load_pair(const char *a, const char *b, photo_view_t out[2])
+{
+    if (a == NULL || b == NULL || out == NULL || a[0] == '\0' || b[0] == '\0') {
+        return APP_ERR_INVALID_ARG;
+    }
+    char key[PV_ASSET_MAX * 2U + 2U];
+    snprintf(key, sizeof(key), "%s|%s", a, b);
+
+    if (strcmp(key, s_pair_key) != 0) {
+        /* 换对：只解码一次，之后每帧复用；失败同样不重试成忙循环 */
+        for (uint8_t i = 0; i < 2U; i++) {
+            out[i].pixels = NULL;
+            out[i].w = 0U;
+            out[i].h = 0U;
+        }
+        const char *ids[2] = { a, b };
+        for (uint8_t i = 0; i < 2U; i++) {
+            size_t len = 0;
+            uint8_t *raw = read_layer(ids[i], PV_LAYER_MAIN, &len);
+            if (raw == NULL) {
+                snprintf(s_pair_key, sizeof(s_pair_key), "%s", key);
+                return APP_ERR_NOT_CACHED;
+            }
+            /* scale=0：原生 L1 尺寸，零二次缩放、不改 L1 尺寸（拍板 20） */
+            const app_err_t err = decode_to(raw, len, &s_pair_px[i], &s_pair_cap[i],
+                                            0U, 0U, &s_pair_w[i], &s_pair_h[i]);
+            heap_caps_free(raw);
+            if (err != APP_OK) {
+                snprintf(s_pair_key, sizeof(s_pair_key), "%s", key);
+                return err;
+            }
+        }
+        snprintf(s_pair_key, sizeof(s_pair_key), "%s", key);
+    }
+
+    for (uint8_t i = 0; i < 2U; i++) {
+        out[i].pixels = s_pair_px[i];
+        out[i].w = s_pair_w[i];
+        out[i].h = s_pair_h[i];
+    }
+    return APP_OK;
 }
 
 void photo_view_reset(void)

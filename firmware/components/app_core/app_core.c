@@ -2,6 +2,7 @@
  * app_core.c — 内核装配与运行态快照（开发文档 §1.2 / §2.2 / §2.5）
  */
 #include "app_core.h"
+#include "app_key.h"
 
 #include <inttypes.h>
 #include <stdlib.h>
@@ -15,6 +16,15 @@
 #include "freertos/task.h"
 
 static const char *TAG = "app_core";
+
+/** 4 个物理键的手势 → 既有/新增值事件。app_key 本身是纯逻辑（host 可断言），
+ *  事件出口在这里接：app_core 是唯一同时认识 app_event 与 app_key 的装配点。 */
+static app_key_states_t s_keys;
+static app_err_t key_event_sink(const app_event_t *ev, void *ctx)
+{
+    (void)ctx;
+    return app_event_post(ev);
+}
 
 /* 快照用临界区保护：只做定长值拷贝，不借出内部指针（§2.1 禁止全局可变结构体 + 大锁） */
 static app_state_t   s_state;
@@ -86,6 +96,7 @@ app_err_t app_core_init(void)
     if (err != APP_OK) {
         return err;
     }
+    app_key_init(&s_keys, key_event_sink, NULL);
 
     /* 候选表跟着内核一起就位：它是 display / touch / photo 三方共读的会话态，
      * 晚于任何消费者初始化都会让首轮检索落在空表上。失败只降级（大不了没有候选条），
@@ -223,6 +234,21 @@ app_err_t app_state_set_storage(bool sd_ok, uint16_t count, uint32_t bytes, uint
     s_state.cache_count = count;
     s_state.cache_bytes = bytes;
     s_state.sd_free_bytes = free_bytes;
+    taskEXIT_CRITICAL(&s_state_lock);
+    return APP_OK;
+}
+
+app_err_t app_state_set_qr_payload(const char *payload)
+{
+    size_t n = 0;
+    if (payload != NULL) {
+        while (n < (sizeof(s_state.qr_payload) - 1U) && payload[n] != '\0') {
+            n++;
+        }
+    }
+    taskENTER_CRITICAL(&s_state_lock);
+    memcpy(s_state.qr_payload, (payload != NULL) ? payload : "", n);
+    s_state.qr_payload[n] = '\0';
     taskEXIT_CRITICAL(&s_state_lock);
     return APP_OK;
 }

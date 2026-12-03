@@ -16,9 +16,12 @@
 #include <string.h>
 
 #include "cand_layout.h"   /* 候选条几何：与 touch 命中共用同一份算式 */
+#include "app_state.h"     /* qr_payload：app_net 唯一写者，屏只回读 */
 #include "app_log.h"
 #include "keypad.h"        /* 配对键盘几何：同上，画与判必须同一个函数 */
 #include "ui_geom.h"       /* 麦克风角标 / 顶部横条几何：同上，与 touch 命中同源 */
+/* lvgl.h 在 LV_USE_QRCODE 打开时已包含 widgets/lv_qrcode.h；
+ * 控件源码在 lvgl__lvgl，不新增第三方依赖 */
 #include "lvgl.h"
 
 LV_FONT_DECLARE(ui_font_20);
@@ -82,6 +85,10 @@ static lv_obj_t *s_center_text;
 
 static lv_obj_t *s_photo;
 static lv_obj_t *s_photo_img;      /* 解码后的像素：由 photo_view 提供缓冲，这里只持描述符 */
+/* A09 竖屏配对：两张既有 L1 各挂一个 lv_image，位置来自 disp_pair_layout（零缩放） */
+static lv_obj_t *s_pair_img[2];
+static lv_image_dsc_t s_pair_dsc[2];
+static const void *s_pair_bound[2];
 static lv_obj_t *s_photo_loading;
 static lv_obj_t *s_photo_textbar;
 static lv_obj_t *s_photo_text;
@@ -117,6 +124,13 @@ static lv_obj_t *s_confirm_title;
 static lv_obj_t *s_confirm_body;
 static lv_obj_t *s_confirm_btn[2]; /* [0]=取消 [1]=解除 */
 
+/* A08 绑定二维码页。控件预建、运行期只改文本与显隐（与其余页面同一纪律）。 */
+static lv_obj_t *s_bind_qr;
+static lv_obj_t *s_qr;
+static lv_obj_t *s_qr_title;
+static lv_obj_t *s_qr_text;
+static char      s_qr_payload[96]; /* 只在变化时 update，避免每帧重编码 */
+
 static lv_obj_t *s_badge_net;
 /**
  * Wi-Fi 状态角标。
@@ -138,6 +152,8 @@ static lv_obj_t *s_badge_degraded;
 /** 顶部常驻横条（静音 / 麦克风故障）。**屏上唯一能解释「为什么喊它没反应」的东西** */
 static lv_obj_t *s_strip_hint;
 static lv_obj_t *s_strip_hint_label;
+/** A04 新照提示角标：ASCII "+"（字库无需重生成），只做补充，绝不覆盖正文 */
+static lv_obj_t *s_badge_new;
 
 /* 角标尺寸。麦克风角标用 ui_geom.h 的 UI_MIC_BADGE_SIZE，另两个是本文件自己的
  * 排版量（它们不是触摸目标，所以不需要与 touch 共享）。
@@ -235,6 +251,13 @@ static void build_photo(lv_obj_t *scr)
     s_photo_img = lv_image_create(s_photo);
     lv_obj_align(s_photo_img, LV_ALIGN_CENTER, 0, 0);
     show(s_photo_img, false);
+
+    /* 竖屏配对的两张图：只摆位置，不做任何缩放（disp_pair_layout 给原生尺寸） */
+    for (int i = 0; i < 2; i++) {
+        s_pair_img[i] = lv_image_create(s_photo);
+        lv_obj_set_pos(s_pair_img[i], 0, 0);
+        show(s_pair_img[i], false);
+    }
 
     /* 占位：LOADING（还没到）与「无法显示」（解不出来）共用这个 label，文案不同。
      * 全黑会被当成死机，所以任何情况下这里都必须有字。 */
@@ -436,6 +459,33 @@ static void build_pair(lv_obj_t *scr)
  * 按钮**不设 clickable**：与候选格、键盘键同一条规矩 —— LVGL 一旦接管点击，
  * 手势就不再经过 touch_policy，也就没人判「现在是不是在弹窗里」。
  */
+/** A08 SET 短按的绑定二维码页：载荷只来自 app_state.qr_payload（SN 取不到就不显示）。 */
+static void build_bind_qr(lv_obj_t *scr)
+{
+    s_bind_qr = lv_obj_create(scr);
+    lv_obj_set_size(s_bind_qr, SCR_W, SCR_H);
+    plain(s_bind_qr, lv_color_hex(COL_BG), LV_OPA_COVER);
+
+    /* 文案复用 ui_model 既有字面量，字库（按源码中文字抽字）无需重生成 */
+    s_qr_title = make_label(s_bind_qr, &ui_font_28, lv_color_hex(COL_TEXT));
+    lv_obj_align(s_qr_title, LV_ALIGN_TOP_MID, 0, 24);
+    lv_label_set_text(s_qr_title, "用手机连上相框");
+
+    /* QR 控件本体：屏上物理可见才有效，不含 Wi-Fi 密码/令牌/household_id/URL */
+    s_qr = lv_qrcode_create(s_bind_qr);
+    lv_qrcode_set_size(s_qr, 280);
+    lv_qrcode_set_dark_color(s_qr, lv_color_hex(COL_TEXT));
+    lv_qrcode_set_light_color(s_qr, lv_color_hex(0xFFFFFF));
+    lv_obj_align(s_qr, LV_ALIGN_CENTER, 0, 8);
+
+    s_qr_text = make_label(s_bind_qr, &ui_font_20, lv_color_hex(COL_TEXT_DIM));
+    lv_obj_align(s_qr_text, LV_ALIGN_BOTTOM_MID, 0, -60);
+    lv_label_set_text(s_qr_text, "在手机小程序里选相框");
+
+    s_qr_payload[0] = '\0';
+    show(s_bind_qr, false);
+}
+
 static void build_confirm(lv_obj_t *scr)
 {
     s_confirm = lv_obj_create(scr);
@@ -604,6 +654,26 @@ static void build_badges(lv_obj_t *scr)
     lv_obj_align(ld, LV_ALIGN_CENTER, 0, 0);
     show(s_badge_degraded, false);
 
+    /* ---- A04 新照角标（+ 药丸，非阻断，不占正文）---- */
+    const cand_rect_t mb_new = ui_mic_badge_rect(SCR_W, SCR_H);
+    s_badge_new = lv_obj_create(scr);
+    lv_obj_set_size(s_badge_new, 32, 32);
+    lv_obj_set_pos(s_badge_new, SCR_W - UI_EDGE_MARGIN - 32,
+                   (int32_t)mb_new.y + mb_new.h + UI_EDGE_MARGIN + BADGE_NET_H + 8 + BADGE_DEG_H + 8);
+    lv_obj_set_style_bg_color(s_badge_new, lv_color_hex(COL_CARD), 0);
+    lv_obj_set_style_bg_opa(s_badge_new, LV_OPA_90, 0);
+    lv_obj_set_style_border_width(s_badge_new, 0, 0);
+    lv_obj_set_style_radius(s_badge_new, 16, 0);
+    lv_obj_set_style_pad_all(s_badge_new, 0, 0);
+    lv_obj_set_scrollable(s_badge_new, false);
+    lv_obj_set_clickable(s_badge_new, false);
+    lv_obj_t *ln = lv_label_create(s_badge_new);
+    lv_obj_set_style_text_font(ln, &ui_font_28, 0);
+    lv_obj_set_style_text_color(ln, lv_color_hex(COL_TEXT), 0);
+    lv_label_set_text(ln, "+");
+    lv_obj_align(ln, LV_ALIGN_CENTER, 0, 0);
+    show(s_badge_new, false);
+
     /* ---- 顶部常驻横条 ---- */
     s_strip_hint = lv_obj_create(scr);
     lv_obj_set_style_bg_color(s_strip_hint, lv_color_hex(COL_CARD), 0);
@@ -632,6 +702,7 @@ void display_ui_create(void)
     build_ota(scr);
     build_pair(scr);
     build_confirm(scr);
+    build_bind_qr(scr);
     build_badges(scr);
 
     s_cur_title[0] = '\0';
@@ -709,15 +780,37 @@ static void apply_photo(const disp_frame_t *f, const char *text, const photo_set
     const bool ready  = (f->photo == DISP_PHOTO_READY);
     const bool has_px = ready && main_px != NULL && main_px->pixels != NULL;
 
-    if (has_px) {
+    /* A09：只有两张像素都在、且 disp_pair_layout 判定「原生尺寸并排放得下」才拼版。
+     * 拼版只用 lv_obj_set_pos 摆已解码的 L1，lv_image 不做缩放 —— 零二次缩放、不改 L1 尺寸。
+     * 无配对/只有一张/解码失败 → pair_on=false，下面照旧单张完整适配。 */
+    bool pair_on = false;
+    disp_pair_layout_t pl;
+    memset(&pl, 0, sizeof(pl));
+    if (ready && set != NULL && set->pair != NULL &&
+        set->pair[0].pixels != NULL && set->pair[1].pixels != NULL) {
+        pl = disp_pair_layout(SCR_W, SCR_H,
+                              set->pair[0].w, set->pair[0].h,
+                              set->pair[1].w, set->pair[1].h);
+        pair_on = pl.pair;
+    }
+    for (int i = 0; i < 2; i++) {
+        if (pair_on) {
+            bind_image(s_pair_img[i], &s_pair_dsc[i], &s_pair_bound[i], &set->pair[i]);
+            lv_obj_set_pos(s_pair_img[i], (i == 0) ? pl.x0 : pl.x1,
+                           (int16_t)((SCR_H - pl.h) / 2));
+        }
+        show(s_pair_img[i], pair_on);
+    }
+
+    if (has_px && !pair_on) {
         bind_image(s_photo_img, &s_dsc, &s_dsc_data, main_px);
     }
-    show(s_photo_img, has_px);
-    if (!has_px) {
+    show(s_photo_img, has_px && !pair_on);
+    if (!has_px && !pair_on) {
         set_text_if_changed(s_photo_loading, ready ? "照片无法显示" : "照片正在加载",
                             s_cur_ph, sizeof(s_cur_ph));
     }
-    show(s_photo_loading, !has_px);
+    show(s_photo_loading, !has_px && !pair_on);
 
     const bool has_text = (text != NULL && text[0] != '\0');
     if (has_text) {
@@ -833,6 +926,26 @@ static void apply_pair(const disp_frame_t *f, const char *title, const char *tex
     show(s_pair, true);
 }
 
+static void apply_bind_qr(void)
+{
+    app_state_t st;
+    char payload[sizeof(s_qr_payload)];
+    payload[0] = '\0';
+    if (app_state_get(&st) == APP_OK) {
+        snprintf(payload, sizeof(payload), "%s", st.qr_payload);
+    }
+    /* 空载荷不画码：SN 取不到时 ui_model 也不会进本场景，这里是第二道保险 */
+    if (payload[0] == '\0') {
+        show(s_bind_qr, false);
+        return;
+    }
+    if (strcmp(payload, s_qr_payload) != 0) {
+        snprintf(s_qr_payload, sizeof(s_qr_payload), "%s", payload);
+        lv_qrcode_set_data(s_qr, s_qr_payload);
+    }
+    show(s_bind_qr, true);
+}
+
 void display_ui_apply(const disp_frame_t *f, const char *title, const char *text,
                       const photo_set_t *px)
 {
@@ -847,13 +960,15 @@ void display_ui_apply(const disp_frame_t *f, const char *title, const char *text
     show(s_ota, false);
     show(s_pair, false);
     show(s_confirm, false);
+    show(s_bind_qr, false);
 
     switch (f->main) {
-    case DISP_MAIN_PHOTO:   apply_photo(f, text, px);   break;
-    case DISP_MAIN_OTA:     apply_ota(f, text);         break;
-    case DISP_MAIN_PAIR:    apply_pair(f, title, text);      break;
-    case DISP_MAIN_CONFIRM: apply_confirm(f, title, text); break;
-    default:                apply_center(f, title, text); break;
+    case DISP_MAIN_PHOTO:    apply_photo(f, text, px);      break;
+    case DISP_MAIN_OTA:      apply_ota(f, text);            break;
+    case DISP_MAIN_PAIR:     apply_pair(f, title, text);    break;
+    case DISP_MAIN_CONFIRM:  apply_confirm(f, title, text); break;
+    case DISP_MAIN_BIND_QR:  apply_bind_qr();               break;
+    default:                 apply_center(f, title, text);  break;
     }
 
     /* Wi-Fi 状态：**只有断网才画**。联网时整块收起 —— 照片是主角，
@@ -868,6 +983,8 @@ void display_ui_apply(const disp_frame_t *f, const char *title, const char *text
 
     show(s_badge_mute, (f->badges & DISP_BADGE_MUTE) != 0);
     show(s_badge_degraded, (f->badges & DISP_BADGE_DEGRADED) != 0);
+    /* A04 新照角标：只叠加一个 "+" 药丸，main / title / text 一个都不动 */
+    show(s_badge_new, (f->badges & DISP_BADGE_NEW_PHOTO) != 0);
 
     /* 顶部常驻横条。文案由 disp_policy.h 的 DISP_STR_* 唯一决定（PRD §6 #10/#11），
      * 这里只做「三态 → 一句话」的映射，不自己写任何一个字。 */

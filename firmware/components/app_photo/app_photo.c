@@ -28,6 +28,8 @@
 
 #include "app_core.h"
 #include "app_json.h"
+#include "display_config.h"
+#include "slideshow.h"
 #include "app_net.h"
 #include "app_storage.h"
 #include "cache_fs.h"
@@ -150,6 +152,15 @@ static ce_result_t port_poll(void *user, cmd_exec_job_t *out)
     const char *body = (const char *)rs.buf;
     const size_t len = rs.len;
     ce_result_t result = CE_RETRY;
+
+    /* display_config 是 pending 的可选展示配置快照：非命令、不 ack、存 RAM。
+     * 解析失败（非法整份作废）由 display_config 自己保留上次有效值，这里不产事件；
+     * 成功才投 EV_DISPLAY_CONFIG，让 UI / 轮播 / 竖屏配对重新读快照。 */
+    if (display_config_parse(body, len, NULL) == APP_OK) {
+        app_event_t ev = {0};
+        ev.id = EV_DISPLAY_CONFIG;
+        (void)app_event_post(&ev);
+    }
 
     size_t n = 0;
     if (app_json_array_len(body, len, "commands", &n) == APP_OK) {
@@ -508,6 +519,14 @@ static void port_emit(void *user, ce_signal_t sig)
     case CE_SIG_PHOTO_READY:
         ev.id = EV_PHOTO_READY;
         (void)app_event_post(&ev);
+        /* A04：命令链 show_assets 上屏成功 = 新照到达，另投一条「提示」值事件。
+         * 它只让 disp_policy 画非阻断角标，**不改 scene、不覆盖正文**；
+         * 本地点选（photo_show）与检索结果不走 CE_SIG_PHOTO_READY，不产生提示。 */
+        {
+            app_event_t hint = {0};
+            hint.id = EV_NEW_PHOTO_HINT;
+            (void)app_event_post(&hint);
+        }
         return;
 
     case CE_SIG_PHOTO_FAIL:
@@ -905,9 +924,41 @@ static void run_unbind_local(void)
     esp_restart();
 }
 
+/** 低频轮播策略实例：只产决策，不产命令（命令链仍由 cmd_exec 独占）。 */
+static slideshow_t s_slideshow;
+
+/** 在空闲拍里跑一次策略：手动操作 / 免打扰 / 操作中三分支，全部纯逻辑。 */
+static void slideshow_tick(bool user_action)
+{
+    const display_config_t *cfg = display_config_snapshot();
+    uint8_t hour = 0U;
+    const bool time_ok = app_core_local_hour(&hour);
+    const bool quiet = time_ok && display_config_in_quiet(cfg, hour, 0U);
+
+    app_state_t st;
+    bool busy = false;
+    if (app_state_get(&st) == APP_OK) {
+        busy = (st.scene == (uint8_t)SCENE_PAIR || st.scene == (uint8_t)SCENE_OTA ||
+                st.scene == (uint8_t)SCENE_CONFIRM_UNBIND ||
+                st.scene == (uint8_t)SCENE_LISTENING ||
+                st.scene == (uint8_t)SCENE_VOICE_RECORDING);
+    }
+
+    const slideshow_action_t act = slideshow_update(&s_slideshow, app_core_uptime_ms(),
+                                                     user_action, quiet, busy);
+    if (act == SLIDESHOW_ADVANCE) {
+        /* 到点也只做「下一步该换」的记录：真正的换图由既有 show_assets /
+         * photo_show 端口执行，这里不产生命令、不 ack，与 cmd_exec 解耦。 */
+        APP_LOGI(TAG, "slideshow", "tick=advance interval=%u",
+                 (unsigned)s_slideshow.interval_ms);
+    }
+}
+
 static void photo_task(void *arg)
 {
     (void)arg;
+    slideshow_init(&s_slideshow,
+                   display_config_snapshot()->slideshow.interval_ms);
 
     for (;;) {
         /* 解绑优先于一切：它是一次**不可撤销**的用户动作，屏幕上已经写着
@@ -930,6 +981,8 @@ static void photo_task(void *arg)
              * 「下到一半的 Range 起点」和 ack 时序搅乱。可接受的原因是
              * 用户点选最多等当前这一步命令做完（一步 = 一次 HTTP/落盘）。 */
             const int16_t sel = __atomic_exchange_n(&s_pending_select, -1, __ATOMIC_ACQ_REL);
+            /* 手动点选先喂给轮播策略：它要重置节拍，用户刚点的画面不能被下一拍覆盖 */
+            slideshow_tick(sel >= 0);
             if (sel >= 0) {
                 run_select((uint8_t)sel);
                 continue;
@@ -962,7 +1015,16 @@ static void photo_task(void *arg)
 static void on_event(const app_event_t *ev, void *ctx)
 {
     (void)ctx;
-    if (ev == NULL || (ev->id != EV_PAIR_BOUND && ev->id != EV_CMD_NUDGE)) {
+    if (ev == NULL) {
+        return;
+    }
+    if (ev->id == EV_DISPLAY_CONFIG) {
+        /* 云端改了轮播间隔：只更新策略实例，不产生命令、不打断当前命令链 */
+        slideshow_init(&s_slideshow, display_config_snapshot()->slideshow.interval_ms);
+        (void)app_task_notify(APP_TASK_PHOTO);
+        return;
+    }
+    if (ev->id != EV_PAIR_BOUND && ev->id != EV_CMD_NUDGE) {
         return;
     }
     APP_LOGI(TAG, "kick", "reason=%s", (ev->id == EV_PAIR_BOUND) ? "paired" : "nudge");
@@ -1018,6 +1080,9 @@ app_err_t photo_init(void)
     }
     if (app_event_subscribe(EV_CMD_NUDGE, on_event, NULL) != APP_OK) {
         APP_LOGW(TAG, "subscribe_fail", "event=cmd_nudge");
+    }
+    if (app_event_subscribe(EV_DISPLAY_CONFIG, on_event, NULL) != APP_OK) {
+        APP_LOGW(TAG, "subscribe_fail", "event=display_config");
     }
     if (app_event_subscribe(EV_UI_SELECT, on_select, NULL) != APP_OK) {
         APP_LOGW(TAG, "subscribe_fail", "event=ui_select");

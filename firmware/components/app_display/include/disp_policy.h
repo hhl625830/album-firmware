@@ -35,7 +35,10 @@ typedef enum {
     DISP_MAIN_NOTICE,   /* 大字提示：听 / 查 / 没找到 / 配网 / 故障 */
     DISP_MAIN_OTA,      /* 进度环 + 百分比 */
     DISP_MAIN_PAIR,     /* 6 格配对码 + 屏幕键盘 */
-    DISP_MAIN_CONFIRM   /* 确认弹窗（解除绑定）：面板 + 取消/解除两个按钮 */
+    DISP_MAIN_CONFIRM,  /* 确认弹窗（解除绑定）：面板 + 取消/解除两个按钮 */
+    /* V1.3 T04 追加：SET 短按的绑定二维码页（大字 + lv_qrcode）。
+     * 只有 app_state.qr_payload 非空才进本场景，SN 取不到绝不编造。 */
+    DISP_MAIN_BIND_QR
 } disp_main_t;
 
 /**
@@ -67,7 +70,14 @@ enum {
      * SCENE_EMPTY，等于用一张空页面覆盖掉刚刚拿到的结果，用户看到「结果可能不准」
      * 却看不到任何结果。角标的语义正是「不占正文也能说清的状态」，与 NET / MUTE 同一类。
      * 写者唯一：ui_model（来自 EV_SEARCH_DEGRADED / 检索结果 flags 位）。 */
-    DISP_BADGE_DEGRADED = 1u << 2
+    DISP_BADGE_DEGRADED = 1u << 2,
+    /**
+     * A04 新照到达提示：非阻断角标（屏上用 ASCII "+" 药丸，避免改字库）。
+     * 它与换图解耦 —— 点一条 EV_NEW_PHOTO_HINT 只可能多亮这个角标，
+     * 绝不会改 main / 覆盖 title / text / 抢候选条。
+     * 写者唯一：disp_policy（来自 disp_env_t.new_photo_hint）。
+     */
+    DISP_BADGE_NEW_PHOTO = 1u << 3
 };
 
 /**
@@ -188,7 +198,44 @@ typedef struct {
      * 放 env 而不是快照：它和 cand_page 一样是渲染输入，不是业务数据。
      */
     bool cand_selecting;
+    /** A04：本帧是否有未消费的新照提示（由 EV_NEW_PHOTO_HINT 置位，disp_policy 折算角标） */
+    bool new_photo_hint;
+    /** 提示仲裁输入：用户操作中 / 免打扰。两者都不切场景，只决定角标还是静默 */
+    bool hint_busy;
+    bool hint_quiet;
 } disp_env_t;
+
+/**
+ * A04 提示仲裁（纯函数）：
+ *   - 常态       → 角标提示，提示被消费（keep=false）；
+ *   - 操作中     → 只入缓存 + 角标（keep=true），不切画面、不覆盖正文；
+ *   - 免打扰     → 静默（keep=true），资产仍照常入库与轮播，只是不提示。
+ * 返回是否要在屏上点亮角标；*out_keep 告诉调用方这条提示是否留到下一帧。
+ */
+typedef enum {
+    DISP_HINT_NONE = 0,
+    DISP_HINT_BADGE,
+    DISP_HINT_SILENT
+} disp_hint_t;
+
+disp_hint_t disp_hint_plan(bool busy, bool quiet, bool *out_keep);
+
+/**
+ * A09 竖屏配对布局（纯算术）：两张 L1 左右拼版，**零二次缩放、不改 L1 尺寸**。
+ * 只有两张尺寸相同且并排宽度高度都放得下才返回 pair=true；
+ * 无配对 / 只有一张 / 解码失败（w=h=0）由调用方回退完整适配单张。
+ */
+typedef struct {
+    bool     pair;      /* 是否左右拼版 */
+    int16_t  x0;        /* 左图左上角 x */
+    int16_t  x1;        /* 右图左上角 x */
+    uint16_t w;         /* 每图原宽（不缩放） */
+    uint16_t h;         /* 每图原高（不缩放） */
+} disp_pair_layout_t;
+
+disp_pair_layout_t disp_pair_layout(uint16_t screen_w, uint16_t screen_h,
+                                    uint16_t aw, uint16_t ah,
+                                    uint16_t bw, uint16_t bh);
 
 /**
  * 解析出「照现在的状态，屏幕上该是什么」。

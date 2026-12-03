@@ -44,6 +44,9 @@ typedef struct {
 typedef struct {
     const photo_view_t *photo;  /* NULL = 这一帧没有可用像素（LOADING 或解码失败） */
     const photo_view_t *thumbs; /* 长度 PV_STRIP_MAX；pixels==NULL 表示该格暂无缩略图 */
+    /** A09 竖屏配对：长度 2 的既有 L1 解码结果。任一张失败时 pair[0/1].pixels 为 NULL，
+     *  渲染层按 disp_pair_layout() 回退完整适配单张。不新增解码路径、不改 L1 尺寸。 */
+    const photo_view_t *pair;
 } photo_set_t;
 
 /**
@@ -66,6 +69,13 @@ app_err_t photo_view_load(const char *asset_id, photo_view_t *out);
  * 当页正在显示的那几格刚被 touch 过，永远不会是被淘汰的那个。
  */
 app_err_t photo_view_thumb(const char *asset_id, photo_view_t *out);
+
+/**
+ * A09：把一对 asset 的 L1 解到两块独立缓冲（原生尺寸、零二次缩放）。
+ * 成功写入 out[0]/out[1]；任一张缺缓存或解码失败返回 APP_ERR_NOT_CACHED / APP_ERR_DECODE，
+ * 调用方**整对回退**到完整适配单张（不画半对）。
+ */
+app_err_t photo_view_load_pair(const char *a, const char *b, photo_view_t out[2]);
 
 /**
  * 是否有「L2 还没落盘、但过一会儿可能就有了」的缩略图槽。

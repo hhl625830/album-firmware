@@ -21,6 +21,7 @@
 
 #include "app_als.h"
 #include "app_core.h"
+#include "display_config.h"
 #include "app_display_ui.h"
 #include "app_ui_model.h"
 #include "cand_layout.h" /* 候选条几何：决定本页有几格要解缩略图 */
@@ -67,6 +68,15 @@ static char         s_last_text[UI_MODEL_TEXT_MAX];
 /* asset 也必须参与「要不要重绘」的比较：两张照片可能标题/正文完全一样，
  * 只比 frame 会让第二张永远不换像素 —— 屏上一直是第一张。 */
 static char         s_last_asset[UI_MODEL_ASSET_MAX];
+/* A04：新照提示只置一个标志，绝不在事件回调里切场景/改正文（回调有 5ms 期限） */
+static volatile bool s_new_photo_hint;
+
+static void on_new_photo_hint(const app_event_t *ev, void *ctx)
+{
+    (void)ev;
+    (void)ctx;
+    s_new_photo_hint = true;
+}
 
 static void log_frame(const char *why, const disp_frame_t *f)
 {
@@ -192,6 +202,8 @@ app_err_t display_init(void)
     memset(s_last_asset, 0, sizeof(s_last_asset));
     s_has_last = false;
     s_env.led_enabled = true;
+    s_new_photo_hint = false;
+    (void)app_event_subscribe(EV_NEW_PHOTO_HINT, on_new_photo_hint, NULL);
     night_policy_init(&s_night);
     s_lux = -1.0f;
 
@@ -320,6 +332,25 @@ void display_tick(void)
      * 所以不进快照、每帧现读。 */
     s_env.cand_selecting = app_cand_selecting();
 
+    /* A04 提示仲裁：常态出角标并消费；操作中/免打扰只缓存、不切场景。
+     * 输入全部现读现算，没有第二份「提示状态」需要同步。 */
+    uint8_t hour = 0U;
+    s_env.hint_quiet = app_core_local_hour(&hour) &&
+                       display_config_in_quiet(display_config_snapshot(), hour, 0U);
+    s_env.hint_busy = (st.scene == (uint8_t)SCENE_PAIR ||
+                       st.scene == (uint8_t)SCENE_OTA ||
+                       st.scene == (uint8_t)SCENE_CONFIRM_UNBIND ||
+                       st.scene == (uint8_t)SCENE_LISTENING ||
+                       st.scene == (uint8_t)SCENE_VOICE_RECORDING ||
+                       st.scene == (uint8_t)SCENE_THINKING);
+    bool hint_keep = false;
+    const disp_hint_t hint =
+        disp_hint_plan(s_env.hint_busy, s_env.hint_quiet, &hint_keep);
+    s_env.new_photo_hint = (s_new_photo_hint && hint == DISP_HINT_BADGE);
+    if (!hint_keep) {
+        s_new_photo_hint = false; /* 常态已消费，避免角标永久挂屏 */
+    }
+
     const disp_frame_t f = disp_policy_resolve(&snap, &st, &s_env);
     const bool same_frame = s_has_last && disp_frame_equal(&f, &s_last);
     const bool same_text = (strncmp(s_last_title, snap.title, sizeof(s_last_title)) == 0) &&
@@ -356,10 +387,23 @@ void display_tick(void)
      * 触摸跟着迟滞。同一 asset 的重复调用是廉价缓存命中，不会重复解码。 */
     photo_view_t thumbs[PV_STRIP_MAX];
     photo_view_t main_px; /* 必须在函数作用域：set.photo 会指向它并活到加锁之后 */
+    photo_view_t pair_px[2]; /* A09：两张既有 L1；任一解码失败就整对回退单张 */
     photo_set_t  set;
     memset(&set, 0, sizeof(set));
     memset(thumbs, 0, sizeof(thumbs));
     memset(&main_px, 0, sizeof(main_px));
+    memset(pair_px, 0, sizeof(pair_px));
+
+    /* A09 竖屏配对：云端 playlist 附带 asset_id 对，设备只按既有 L1 左右拼版。
+     * 无配对 / 只有一张 / 任一解码失败 → set.pair 保持 NULL，走完整适配单张。 */
+    if (f.photo == DISP_PHOTO_READY && snap.asset_id[0] != '\0') {
+        char peer[UI_MODEL_ASSET_MAX];
+        if (display_config_pair_for(display_config_snapshot(), snap.asset_id,
+                                    peer, sizeof(peer)) &&
+            photo_view_load_pair(snap.asset_id, peer, pair_px) == APP_OK) {
+            set.pair = pair_px;
+        }
+    }
 
     if (f.photo == DISP_PHOTO_READY && snap.asset_id[0] != '\0') {
         const app_err_t derr = photo_view_load(snap.asset_id, &main_px);

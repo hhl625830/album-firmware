@@ -71,6 +71,9 @@ CONFIG_ESP_MAIN_TASK_STACK_SIZE=8192
 # 面板是 RGB565，LVGL 的颜色深度必须跟着走：深度不一致时 flush 会按错误的字节数
 # 送数据，表现是画面整体错位而不是报错。
 CONFIG_LV_COLOR_DEPTH_16=y
+# A08：SET 短按的绑定二维码用 LVGL 内置 qrcode 控件（源码已在 lvgl__lvgl，
+# 无新增依赖/硬件）。sdkconfig 被 gitignore，干净克隆靠本文件生成构建配置。
+CONFIG_LV_USE_QRCODE=y
 
 # ---- 蓝牙（BLE 配网 + 配对码通道，见 components/app_ble）----
 # 只要从机（peripheral）与广播（broadcaster）：相框不做主动扫描，

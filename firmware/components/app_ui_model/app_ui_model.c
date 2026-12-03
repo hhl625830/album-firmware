@@ -43,6 +43,8 @@ static const app_event_id_t s_subscribed[] = {
     EV_UI_UNBIND_HOLD,  EV_UI_UNBIND_ASK,   EV_UI_UNBIND_CHOICE,
     /* 开发期场景预览：只有本订阅者，不碰网络/语音/轮询 */
     EV_UI_DEBUG_SCENE,
+    /* v1.3 T04：SET 短按出绑定二维码。只切场景 + 文案，不联网、不产生命令 */
+    EV_UI_SHOW_QR,
 };
 
 /**
@@ -389,6 +391,25 @@ void ui_model_on_event(const app_event_t *ev, void *ctx)
         set_scene(SCENE_IDLE);
         set_text("配对成功", "正在准备相框");
         break;
+
+    case EV_UI_SHOW_QR: {
+        /* SET 短按：只回读 app_state 里 app_net 预置的载荷，不自己拼 SN/nonce。
+         * 载荷为空 = SN 取不到或未生成 → 回配网引导，**绝不编造一个二维码**。
+         * 文案复用既有字面量，字库无需重生成（fonts/README.md 纪律）。 */
+        app_state_t st;
+        bool have = false;
+        if (app_state_get(&st) == APP_OK) {
+            have = st.qr_payload[0] != '\0';
+        }
+        if (have) {
+            set_scene(SCENE_BIND_QR);
+            set_text_ex("用手机连上相框", "在手机小程序里选相框", true);
+        } else {
+            set_scene(SCENE_NET_CONFIG);
+            set_text_ex("用手机连上相框", "在手机小程序里选相框", true);
+        }
+        break;
+    }
 
     case EV_UI_DEBUG_SCENE: {
         /* 开发期预览：直接写快照场景，**绕过 set_scene 的「配对页独占」闸门**。

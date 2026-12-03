@@ -40,6 +40,15 @@ static volatile int8_t s_key = -1; /* -1 = 无按键；否则 0~9 / KP_KEY_DEL *
 static char s_ble_code[PAIR_CODE_LEN + 1];
 static bool s_have_ble_code;
 
+/**
+ * A08 扫码通道：/provision 随 Wi-Fi 凭据一起送来的 6 位 claim_code。
+ * 与 BLE 整串码**分开存**：两者可能先后到达，混一个槽会让「扫码码被键盘按键覆盖」
+ * 变成一次不可解释的配对失败。消费时与 BLE 走完全相同的 pair_flow_set_code()
+ * → net_claim() 路径，失败后输入仍在，用户可直接降级手输（Wi-Fi 已配好，不丢）。
+ */
+static char s_claim_code[PAIR_CODE_LEN + 1];
+static bool s_have_claim_code;
+
 /* 提交闸门：传输失败后不要立刻重试。
  *
  * 真机实测（没配网）：输满 6 位 → claim 立即返回 -203 → on_result 把状态退回可提交、
@@ -130,6 +139,21 @@ static void on_code(const app_event_t *ev, void *ctx)
     (void)app_task_notify(APP_TASK_PAIR);
 }
 
+/** SoftAP /provision 收到 claim_code（EV_NET_CLAIM_CODE，raw = 6 位 ASCII）。 */
+static void on_claim_code(const app_event_t *ev, void *ctx)
+{
+    (void)ctx;
+    if (ev == NULL || ev->id != EV_NET_CLAIM_CODE || ev->len < PAIR_CODE_LEN) {
+        return;
+    }
+    taskENTER_CRITICAL(&s_lock);
+    memcpy(s_claim_code, ev->p.raw, PAIR_CODE_LEN);
+    s_claim_code[PAIR_CODE_LEN] = '\0';
+    s_have_claim_code = true;
+    taskEXIT_CRITICAL(&s_lock);
+    (void)app_task_notify(APP_TASK_PAIR);
+}
+
 static void pair_task(void *arg)
 {
     (void)arg;
@@ -211,6 +235,25 @@ static void pair_task(void *arg)
             }
         }
 
+        /* ---- 1c. 消费扫码送来的 claim_code ----
+         * 与 BLE 整串码同一入口、同一后续提交路径；不直接调 net_claim()，
+         * 于是「先执行后 ack / 失败保留输入 / 冷却闸门」都由 pair_flow 统一持有。 */
+        if (__atomic_load_n(&s_have_claim_code, __ATOMIC_ACQUIRE)) {
+            char code[PAIR_CODE_LEN + 1];
+            taskENTER_CRITICAL(&s_lock);
+            memcpy(code, s_claim_code, sizeof(code));
+            s_have_claim_code = false;
+            const bool ok = pair_flow_set_code(&s_flow, code, now);
+            taskEXIT_CRITICAL(&s_lock);
+
+            APP_LOGI(TAG, "scan_code", "ok=%d", (int)ok);
+            if (ok) {
+                s_retry_at_ms    = 0U;
+                s_retry_delay_ms = 0U;
+                post_progress();
+            }
+        }
+
         /* ---- 2. 时间驱动：锁定到期 / 在途超时 / 空闲清空 ---- */
         bool ticked;
         taskENTER_CRITICAL(&s_lock);
@@ -266,6 +309,7 @@ static void pair_task(void *arg)
              * 而任务表里的句柄指向已释放的 TCB。先退订，再清句柄，最后才删。 */
             (void)app_event_unsubscribe(EV_PAIR_KEY, on_key);
             (void)app_event_unsubscribe(EV_PAIR_CODE, on_code);
+            (void)app_event_unsubscribe(EV_NET_CLAIM_CODE, on_claim_code);
             app_task_mark_deleted(APP_TASK_PAIR);
             APP_LOGI(TAG, "bound", "task=self_delete");
             vTaskDelete(NULL); /* 不返回 */
@@ -310,6 +354,10 @@ app_err_t net_pair_start(void)
     }
     if (app_event_subscribe(EV_PAIR_CODE, on_code, NULL) != APP_OK) {
         APP_LOGE(TAG, "subscribe_fail", "event=pair_code");
+        return APP_ERR_IO;
+    }
+    if (app_event_subscribe(EV_NET_CLAIM_CODE, on_claim_code, NULL) != APP_OK) {
+        APP_LOGE(TAG, "subscribe_fail", "event=net_claim_code");
         return APP_ERR_IO;
     }
     if (app_task_create(APP_TASK_PAIR, pair_task, NULL) != APP_OK) {

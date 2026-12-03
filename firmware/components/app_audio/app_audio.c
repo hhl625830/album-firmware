@@ -19,6 +19,7 @@
 #include <math.h>
 #include <string.h>
 
+#include "app_key.h"
 #include "audio_deadline.h"
 #include "esp_task_wdt.h"
 #include "esp_timer.h"
@@ -183,6 +184,30 @@ static void audio_in_task(void *arg)
     }
 }
 
+/* V1.3 T04：VOL± 物理键经 EV_KEY_ACTION 调音量。步进只改一个静态字节，
+ * 不分配、不加锁 —— app_audio 属实时域，check_fw_rt.sh 会拦下堆分配与 mutex。 */
+static uint8_t s_key_volume_pct = 100U;
+
+static void on_key_action(const app_event_t *ev, void *ctx)
+{
+    (void)ctx;
+    if (ev == NULL || ev->id != EV_KEY_ACTION || ev->len < 2U) {
+        return;
+    }
+    uint8_t want = s_key_volume_pct;
+    if (ev->p.raw[0] == (uint8_t)APP_KEY_VOL_UP) {
+        const unsigned v = (unsigned)s_key_volume_pct + APP_KEY_VOL_STEP_PCT;
+        want = (v > 100U) ? 100U : (uint8_t)v;
+    } else if (ev->p.raw[0] == (uint8_t)APP_KEY_VOL_DOWN) {
+        want = (s_key_volume_pct < APP_KEY_VOL_STEP_PCT)
+                   ? 0U : (uint8_t)(s_key_volume_pct - APP_KEY_VOL_STEP_PCT);
+    } else {
+        return; /* MODE / SET 不属于音量 */
+    }
+    s_key_volume_pct = want;
+    (void)audio_set_volume(s_key_volume_pct);
+}
+
 app_err_t audio_init(void)
 {
     if (s_dev != NULL) {
@@ -212,6 +237,9 @@ app_err_t audio_init(void)
 
     audio_deadline_init(&s_deadline, &s_deadline_cfg);
     s_deadline_degraded = false;
+
+    /* VOL± 走事件总线：app_key 只在 app_core，不能反向依赖 app_audio 调音量 */
+    (void)app_event_subscribe(EV_KEY_ACTION, on_key_action, NULL);
 
     /* 任务建在这里而不是 app_main：采集任务是否存在只取决于 codec 可不可用，
      * 让 app_main 记住「audio 成功后再建任务」等于把装配规则散到两个文件 */

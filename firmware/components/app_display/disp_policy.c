@@ -77,6 +77,7 @@ static disp_main_t main_of(app_scene_id_t scene)
     case SCENE_PAIR:       return DISP_MAIN_PAIR;
     /* 确认弹窗必须单独一档：它要盖住底下的照片，并且只有两个可点区域 */
     case SCENE_CONFIRM_UNBIND: return DISP_MAIN_CONFIRM;
+    case SCENE_BIND_QR:        return DISP_MAIN_BIND_QR;
     /* 下面这些共用「大字提示」布局：只有文案不同，布局一致 */
     case SCENE_LISTENING:
     case SCENE_THINKING:
@@ -124,6 +125,51 @@ static disp_strip_t strip_of(const app_state_t *state, disp_main_t main, bool un
         return DISP_STRIP_MUTE;
     }
     return DISP_STRIP_NONE;
+}
+
+disp_hint_t disp_hint_plan(bool busy, bool quiet, bool *out_keep)
+{
+    if (out_keep != NULL) {
+        *out_keep = true; /* 三分支里只有「常态」消费掉提示 */
+    }
+    if (busy) {
+        /* 用户正在点选/翻页/配对/OTA：只入缓存 + 角标，画面归用户 */
+        return DISP_HINT_BADGE;
+    }
+    if (quiet) {
+        /* 免打扰：静默，不弹角标（资产已完整入库，轮播不受影响） */
+        return DISP_HINT_SILENT;
+    }
+    if (out_keep != NULL) {
+        *out_keep = false;
+    }
+    return DISP_HINT_BADGE;
+}
+
+disp_pair_layout_t disp_pair_layout(uint16_t screen_w, uint16_t screen_h,
+                                    uint16_t aw, uint16_t ah,
+                                    uint16_t bw, uint16_t bh)
+{
+    disp_pair_layout_t out;
+    memset(&out, 0, sizeof(out));
+    /* 解码失败（任一张 0 尺寸）或两张不是同一档 L1 → 不能拼版，回退单张完整适配 */
+    if (aw == 0U || ah == 0U || bw == 0U || bh == 0U ||
+        aw != bw || ah != bh) {
+        return out;
+    }
+    /* 零二次缩放：只算摆放位置，绝不把 800x480 缩到 400x480。
+     * 只有两张原尺寸并排放得下才拼（真机 L1 竖屏档为窄幅，合宽 ≤ 屏宽）。 */
+    const uint32_t total_w = (uint32_t)aw * 2U;
+    if (screen_w == 0U || screen_h == 0U ||
+        total_w > (uint32_t)screen_w || (uint32_t)ah > (uint32_t)screen_h) {
+        return out;
+    }
+    out.pair = true;
+    out.w = aw;
+    out.h = ah;
+    out.x0 = (int16_t)(((uint32_t)screen_w - total_w) / 2U);
+    out.x1 = (int16_t)((uint32_t)out.x0 + aw);
+    return out;
 }
 
 disp_frame_t disp_policy_resolve(const ui_model_snapshot_t *snap,
@@ -180,6 +226,16 @@ disp_frame_t disp_policy_resolve(const ui_model_snapshot_t *snap,
          * 而此刻屏幕上根本没有结果 —— 那是没有指代对象的标签 */
         if (snap->degraded && f.main == DISP_MAIN_PHOTO) {
             f.badges |= DISP_BADGE_DEGRADED;
+        }
+    }
+
+    /* ---------------- A04 新照提示（非阻断角标） ----------------
+     * 只改 badges 一个位；main / title / text / 候选条在上面已经算完，这里一个都不碰。
+     * 免打扰时 hint_plan 返回 SILENT：资产照常入库、屏上不提示、不切场景。 */
+    if (env != NULL && env->new_photo_hint && f.main != DISP_MAIN_BOOT) {
+        bool keep = false;
+        if (disp_hint_plan(env->hint_busy, env->hint_quiet, &keep) == DISP_HINT_BADGE) {
+            f.badges |= DISP_BADGE_NEW_PHOTO;
         }
     }
 

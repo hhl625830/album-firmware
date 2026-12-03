@@ -2,7 +2,8 @@
 #
 # 缓存索引已归 app_storage（它才是缓存的主人）：本域只读索引（命中判断）与钉住当前展示。
 idf_component_register(
-    SRCS "app_photo.c" "cmd_exec.c"
+    # slideshow.c 是纯策略（轮播节拍/手动抢占/免打扰），host 单测直接编它
+    SRCS "app_photo.c" "cmd_exec.c" "slideshow.c"
     INCLUDE_DIRS "include"
     REQUIRES
         app_core

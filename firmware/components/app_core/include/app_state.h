@@ -34,7 +34,9 @@ typedef enum {
     SCENE_ERR_NET,         /* 网络不太好 / 请再说一次 */
     SCENE_OFFLINE,         /* 没有联网 / 请先连上家里的 Wi-Fi */
     /* ---- v1.2 追加：设备端解绑的确认弹窗。只追加，不改既有值 ---- */
-    SCENE_CONFIRM_UNBIND   /* 「解除绑定？」两个按钮。不可撤销，所以必须两步 */
+    SCENE_CONFIRM_UNBIND,  /* 「解除绑定？」两个按钮。不可撤销，所以必须两步 */
+    /* ---- v1.3 T04 追加：SET 短按出的绑定二维码页。只追加，不改既有值 ---- */
+    SCENE_BIND_QR          /* lv_qrcode + 热点名；载荷来自 app_state.qr_payload，SN 空则不进本场景 */
 } app_scene_id_t;
 
 typedef enum {
@@ -116,6 +118,15 @@ typedef struct {
      * 二者同时成立时故障优先显示（用户改不动的东西要先说）。
      * 写者唯一：app_voice（voice_start 的失败分支 / 控制台自检），读者：disp_policy。 */
     bool     mic_fault;
+    /**
+     * 绑定二维码载荷 `LAPB1|<sn>|<nonce>|<ap_ssid>`（app_net 唯一写者）。
+     *
+     * 为什么进运行态快照而不是事件载荷：SN(24) + nonce(16) + 热点名(≈10) ≈ 55B，
+     * 装不进 20B 值事件；为它开一个 8KB 句柄槽更不值当。屏幕每帧读快照，
+     * 与 cur_asset_id 同一条通道。空串 = SN 取不到或尚未生成，**设备不许编造**。
+     * 不含 Wi-Fi 密码 / 令牌 / household_id / URL。
+     */
+    char     qr_payload[96];
 } app_state_t;
 
 app_err_t app_state_get(app_state_t *out);
@@ -156,6 +167,9 @@ app_err_t app_state_set_current_asset(const char *asset_id);
 
 /** 写存储健康度与缓存统计。写者唯一：app_storage（挂载完成、淘汰之后） */
 app_err_t app_state_set_storage(bool sd_ok, uint16_t count, uint32_t bytes, uint32_t free_bytes);
+
+/** 写绑定二维码载荷。写者唯一：app_net；传空串表示 SN 不可用（屏上不显示二维码）。 */
+app_err_t app_state_set_qr_payload(const char *payload);
 
 #ifdef __cplusplus
 }

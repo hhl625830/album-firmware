@@ -39,6 +39,10 @@ static const char *HTML_FORM =
     "autocapitalize=\"off\" autocorrect=\"off\" placeholder=\"Wi-Fi 名称\">"
     "<label>密码</label><input name=\"psk\" type=\"password\" maxlength=\"63\" "
     "placeholder=\"不加密可留空\">"
+    /* A08：扫码落地页直接 POST claim_code；这里也给手输降级留一个可选框，
+     * 留空就是原纯配网流程，主路径不出现这一步。maxlength 限 6 位数字口径。 */
+    "<label>配对码（扫码可留空）</label><input name=\"claim_code\" maxlength=\"6\" "
+    "inputmode=\"numeric\" placeholder=\"6 位数字\">"
     "<button type=\"submit\">连接</button></form>"
     "<p><small>提交后相框会自动连接，本页会显示结果。</small></p></body></html>";
 

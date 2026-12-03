@@ -25,6 +25,7 @@
 #include "esp_netif.h"
 #include "esp_netif_sntp.h"
 #include "esp_random.h"
+#include "esp_system.h" /* esp_restart：MODE 长按 3s 重配网 */
 #include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
@@ -35,6 +36,7 @@
 
 #include "app_core.h"
 #include "app_json.h"
+#include "app_key.h"
 #include "http_slot.h"
 #include "wifi_ps_policy.h"
 #include "prov_http.h"
@@ -42,6 +44,10 @@
 #include "net_retry.h"
 
 static const char *TAG = "app_net";
+
+/* 这两个静态函数的定义在 net_init() 之后，先声明再在 net_init 里引用 */
+static void on_key_action(const app_event_t *ev, void *ctx);
+static void qr_payload_refresh(void);
 
 #ifndef APP_NET_BASE_URL_DEFAULT
 #define APP_NET_BASE_URL_DEFAULT "http://127.0.0.1:8000"
@@ -398,6 +404,11 @@ app_err_t net_init(void)
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
 
+    /* A08：SET 短按要显示的二维码载荷在此一次性生成（nonce 每次开机一换，
+     * 服务端按 sn+nonce 做 5min 防重放）。SN 取不到就留空串，屏上不显示。 */
+    qr_payload_refresh();
+    (void)app_event_subscribe(EV_KEY_ACTION, on_key_action, NULL);
+
     /* 开机就把缓存置对：配对任务在 net_init 之后立刻启动，它会先读这个标志
      * 决定「要不要把 6 位码键盘放上屏」，晚一拍就会先闪一下键盘再被收回 */
     s_has_wifi = (ssid[0] != '\0');
@@ -439,8 +450,72 @@ static bool on_prov_creds(const prov_creds_t *creds, void *user)
     (void)user;
     s_prov_creds = *creds;
     s_prov_done = true;
+
+    /* A08：claim_code 只投值事件 + 置标志，不在这里调 net_claim / 不碰 AP→STA 切换。
+     * app_pair 订阅后注入既有 pair_flow（与触屏/BLE 同一个状态机），失败降级
+     * 6 位码手输时 Wi-Fi 凭据已在 s_prov_creds 里，不会被清掉。 */
+    if (creds->claim_code[0] != '\0') {
+        app_event_t ev;
+        memset(&ev, 0, sizeof(ev));
+        ev.id = EV_NET_CLAIM_CODE;
+        ev.len = (uint16_t)strlen(creds->claim_code);
+        memcpy(ev.p.raw, creds->claim_code, ev.len);
+        (void)app_event_post(&ev);
+    }
     (void)app_task_notify(APP_TASK_NET);
     return true;
+}
+
+/**
+ * MODE 长按 3s：清 Wi-Fi 凭据并重启进 SoftAP 配网。
+ *
+ * 不复用 EV_NET_PROV_NEEDED：那条是「提示用户去配网」的 UI 事件，开机必然发一次，
+ * 在它上面挂清凭据会让每次开机都丢 Wi-Fi。这里只认 EV_KEY_ACTION(MODE, LONG)。
+ */
+static void on_key_action(const app_event_t *ev, void *ctx)
+{
+    (void)ctx;
+    if (ev == NULL || ev->id != EV_KEY_ACTION || ev->len < 2U) {
+        return;
+    }
+    if (ev->p.raw[0] != (uint8_t)APP_KEY_MODE || ev->p.raw[1] != (uint8_t)APP_KEY_GESTURE_LONG) {
+        return;
+    }
+    APP_LOGW(TAG, "reprovision_key", "stage=clear_wifi");
+    (void)net_clear_wifi();
+    esp_restart();
+}
+
+/** 生成 SET 短按要显示的绑定二维码载荷：LAPB1|<sn>|<nonce>|<ap_ssid>。 */
+static void qr_payload_refresh(void)
+{
+    const char *sn = net_sn();
+    if (sn == NULL || sn[0] == '\0') {
+        /* 唯一允许的「不显示」分支：SN 取不到就留空串，绝不编造 */
+        (void)app_state_set_qr_payload("");
+        APP_LOGW(TAG, "qr_skip", "reason=no_sn");
+        return;
+    }
+
+    char ap[16];
+    prov_ap_ssid(sn, ap, sizeof(ap));
+
+    uint8_t nonce[8];
+    for (size_t i = 0; i < sizeof(nonce); i++) {
+        nonce[i] = (uint8_t)(esp_random() & 0xFFU);
+    }
+    static const char hex[] = "0123456789abcdef";
+    char nonce_hex[sizeof(nonce) * 2U + 1U];
+    for (size_t i = 0; i < sizeof(nonce); i++) {
+        nonce_hex[i * 2U] = hex[nonce[i] >> 4];
+        nonce_hex[i * 2U + 1U] = hex[nonce[i] & 0x0FU];
+    }
+    nonce_hex[sizeof(nonce) * 2U] = '\0';
+
+    char payload[96];
+    snprintf(payload, sizeof(payload), "LAPB1|%s|%s|%s", sn, nonce_hex, ap);
+    (void)app_state_set_qr_payload(payload);
+    APP_LOGI(TAG, "qr_ready", "len=%u", (unsigned)strlen(payload));
 }
 
 /**
