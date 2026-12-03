@@ -34,6 +34,26 @@ static void post_action(app_key_states_t *st, app_key_id_t key, app_key_gesture_
     (void)st->sink(&ev, st->ctx);
 }
 
+app_key_id_t app_key_from_label(const char *label)
+{
+    if (label == NULL) {
+        return APP_KEY_ID_MAX;
+    }
+    if (strcmp(label, "VOLUME_UP") == 0) {
+        return APP_KEY_VOL_UP;
+    }
+    if (strcmp(label, "VOLUME_DOWN") == 0) {
+        return APP_KEY_VOL_DOWN;
+    }
+    if (strcmp(label, "MODE") == 0) {
+        return APP_KEY_MODE;
+    }
+    if (strcmp(label, "SET") == 0) {
+        return APP_KEY_SET;
+    }
+    return APP_KEY_ID_MAX;
+}
+
 void app_key_init(app_key_states_t *st, app_key_sink_t sink, void *ctx)
 {
     if (st == NULL) {

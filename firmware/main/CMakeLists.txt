@@ -32,4 +32,6 @@ idf_component_register(
         freertos
         heap
         esp_common
+        esp_board_manager
+        button
 )

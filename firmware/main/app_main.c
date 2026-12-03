@@ -18,6 +18,13 @@
 #include "sdkconfig.h"
 
 #include "app_core.h"
+#include "app_key.h"
+
+#include "esp_board_device.h"
+#include "esp_board_manager.h"
+#include "esp_board_manager_defs.h"
+#include "dev_button.h"
+#include "iot_button.h"
 
 #include "app_als.h"
 #include "app_audio.h"
@@ -64,6 +71,55 @@ static void stage(const char *name, app_err_t err)
         APP_LOGW(TAG, "stage_degraded", "name=%s err=%d inner_free=%u", name, (int)err,
                  (unsigned)inner);
     }
+}
+
+/**
+ * 板级 ADC 按键回调。BSP 已经把 VOL± / MODE / SET 归一成 4 个逻辑键，
+ * 并在 user_data 里传回 label；这里只做「标签 → app_key_id」和按下/抬起，
+ * 手势（短按/长按/取消）仍由 app_core 的 app_key 纯逻辑判定。
+ */
+static void on_board_key(void *arg, void *data)
+{
+    button_handle_t btn = (button_handle_t)arg;
+    const button_event_t ev = iot_button_get_event(btn);
+    bool down;
+    if (ev == BUTTON_PRESS_DOWN) {
+        down = true;
+    } else if (ev == BUTTON_PRESS_UP || ev == BUTTON_LONG_PRESS_UP) {
+        down = false;
+    } else {
+        return;
+    }
+
+    const app_key_id_t id = app_key_from_label((const char *)data);
+    if (id == APP_KEY_ID_MAX) {
+        APP_LOGW(TAG, "key_unknown", "label=%s", (data != NULL) ? (const char *)data : "null");
+        return;
+    }
+    APP_LOGI(TAG, "key", "id=%d down=%d", (int)id, (int)down);
+    app_core_key_feed(id, down);
+}
+
+/**
+ * 接上 4 个 ADC 按键。此前 BSP 只生成了 adc_button_group 配置，从未有人初始化
+ * 或注册回调，所以 SET 按下去连一条日志都没有 —— T04 的 app_key 是纯逻辑，
+ * 必须由装配层把这根线接上。失败只降级为「物理键不可用」，屏幕与触摸照常。
+ */
+static app_err_t keys_init(void)
+{
+    esp_err_t err = esp_board_manager_init_device_by_name(ESP_BOARD_DEVICE_NAME_ADC_BUTTON_GROUP);
+    if (err != ESP_OK) {
+        APP_LOGE(TAG, "keys_fail", "stage=init err=%s", esp_err_to_name(err));
+        return APP_ERR_IO;
+    }
+    err = esp_board_device_callback_register(
+        ESP_BOARD_DEVICE_NAME_ADC_BUTTON_GROUP, (void *)on_board_key, NULL);
+    if (err != ESP_OK) {
+        APP_LOGE(TAG, "keys_fail", "stage=callback err=%s", esp_err_to_name(err));
+        return APP_ERR_IO;
+    }
+    APP_LOGI(TAG, "keys_ready", "set=qr mode=reprovision vol=audio");
+    return APP_OK;
 }
 
 /* ---- 配对成功之后：把蓝牙那 35KB 还回去 ----
@@ -138,6 +194,10 @@ void app_main(void)
         APP_LOGE(TAG, "core_fail", "");
         return;
     }
+
+    /* 物理键是纯本地入口：越早接上越好，SET 出码不依赖网络/显示初始化完成。
+     * 失败只降级，不阻断后面的主链。 */
+    stage("keys", keys_init());
 
     /* ---- 2. 存储 / 视图模型 / 显示 / 触摸 ----
      * touch 必须排在 display 之后：它要往 lvgl_port 建出来的 display 上挂 indev。

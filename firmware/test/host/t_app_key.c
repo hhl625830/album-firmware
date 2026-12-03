@@ -52,6 +52,14 @@ int main(void)
 
     t_begin("app_key 4 键语义");
 
+    /* --- BSP 标签 → 键 ID：标签名是板级契约，拼错就等于按键失灵 --- */
+    t_eq_int(app_key_from_label("VOLUME_UP"), APP_KEY_VOL_UP, "VOLUME_UP 映射");
+    t_eq_int(app_key_from_label("VOLUME_DOWN"), APP_KEY_VOL_DOWN, "VOLUME_DOWN 映射");
+    t_eq_int(app_key_from_label("MODE"), APP_KEY_MODE, "MODE 映射");
+    t_eq_int(app_key_from_label("SET"), APP_KEY_SET, "SET 映射");
+    t_eq_int(app_key_from_label("set"), APP_KEY_ID_MAX, "大小写错误不猜");
+    t_eq_int(app_key_from_label(NULL), APP_KEY_ID_MAX, "NULL 标签忽略");
+
     /* --- SET 短按出码 --- */
     memset(&sink, 0, sizeof(sink));
     app_key_init(&st, capture, &sink);
@@ -61,6 +69,13 @@ int main(void)
     t_true(has(&sink, EV_UI_SHOW_QR), "SET 短按 → EV_UI_SHOW_QR");
     t_true(!has(&sink, EV_KEY_ACTION), "SET 短按不混入通用按键事件");
     t_true(!has(&sink, EV_UI_UNBIND_ASK), "短按不请求解绑");
+
+    /* 真机自然按键常见 0.9s：仍应算短按，不能要求用户练“点一下”的手速 */
+    memset(&sink, 0, sizeof(sink));
+    app_key_init(&st, capture, &sink);
+    app_key_feed(&st, APP_KEY_SET, true, 1000U);
+    app_key_feed(&st, APP_KEY_SET, false, 1940U);
+    t_true(has(&sink, EV_UI_SHOW_QR), "按住 940ms 仍算短按并出码");
 
     /* --- SET 长按 3s：进度 + 确认请求 --- */
     memset(&sink, 0, sizeof(sink));
@@ -131,9 +146,9 @@ int main(void)
     app_key_init(&st, capture, &sink);
     app_key_feed(&st, APP_KEY_SET, true, 40000U);
     app_key_feed(&st, APP_KEY_SET, true, 40100U); /* 重复按下 */
-    app_key_feed(&st, APP_KEY_SET, false, 40300U); /* 300ms 边界：不算短按 */
-    t_eq_int(sink.n, 0, "抖动去重 + 300ms 边界不发短按");
-    app_key_feed(&st, APP_KEY_SET, false, 40400U); /* 重复抬起 */
+    app_key_feed(&st, APP_KEY_SET, false, 41100U); /* 1100ms 边界：超过短按窗口 */
+    t_eq_int(sink.n, 0, "抖动去重 + 超过 1s 边界不发短按");
+    app_key_feed(&st, APP_KEY_SET, false, 41200U); /* 重复抬起 */
     t_eq_int(sink.n, 0, "重复抬起不补发");
 
     app_key_feed(&st, (app_key_id_t)APP_KEY_ID_MAX, true, 50000U);

@@ -42,6 +42,12 @@ uint32_t app_core_uptime_ms(void);
  */
 bool app_core_local_hour(uint8_t *hour);
 
+/**
+ * 喂入一次板级按键电平变化。装配层（app_main）把 BSP 的 ADC 按键回调转到这里，
+ * app_core 再交给 app_key 生成手势事件；app_core 本身不依赖任何 BSP 组件。
+ */
+void app_core_key_feed(app_key_id_t id, bool down);
+
 /** 记录一次用户输入（触摸/按键），供熄屏唤醒锁使用。 */
 void app_core_note_user_input(void);
 uint32_t app_core_last_input_ms(void);

@@ -20,10 +20,39 @@ static const char *TAG = "app_core";
 /** 4 个物理键的手势 → 既有/新增值事件。app_key 本身是纯逻辑（host 可断言），
  *  事件出口在这里接：app_core 是唯一同时认识 app_event 与 app_key 的装配点。 */
 static app_key_states_t s_keys;
+static esp_timer_handle_t s_key_tick;
+
 static app_err_t key_event_sink(const app_event_t *ev, void *ctx)
 {
     (void)ctx;
     return app_event_post(ev);
+}
+
+/** 是否有键仍按住。抬起事件可能丢，节拍据此自行收尾。 */
+static bool any_key_down(void)
+{
+    for (uint8_t i = 0; i < (uint8_t)APP_KEY_ID_MAX; i++) {
+        if (s_keys.key[i].down) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/**
+ * 长按进度节拍。**只在按键按住期间运行**，松开即停。
+ *
+ * 不能做成常驻 50ms 周期定时器：真机实测它会在 WiFi 初始化/Flash 操作期间
+ * 触发 cache 异常并重启。按键是低频本地动作，按住时才开节拍既避开该窗口，
+ * 也不在空闲时白白唤醒 CPU。
+ */
+static void key_tick_cb(void *arg)
+{
+    (void)arg;
+    (void)app_key_tick(&s_keys, (uint32_t)(esp_timer_get_time() / 1000));
+    if (s_key_tick != NULL && !any_key_down()) {
+        (void)esp_timer_stop(s_key_tick);
+    }
 }
 
 /* 快照用临界区保护：只做定长值拷贝，不借出内部指针（§2.1 禁止全局可变结构体 + 大锁） */
@@ -98,6 +127,18 @@ app_err_t app_core_init(void)
     }
     app_key_init(&s_keys, key_event_sink, NULL);
 
+    /* app_key 的 1.2s / 3s 长按判定靠节拍推进；没有定时器则短按仍可用、
+     * SET/MODE 长按永远不会触发。只创建不启动：第一次按下才起 50ms 节拍，
+     * 松开即停（见 key_tick_cb 注释）。创建失败只降级，不阻断启动。 */
+    const esp_timer_create_args_t tick_args = {
+        .callback = key_tick_cb,
+        .name = "key_tick",
+    };
+    if (esp_timer_create(&tick_args, &s_key_tick) != ESP_OK) {
+        s_key_tick = NULL;
+        APP_LOGW(TAG, "key_timer_create_fail", "degrade=no_long_press");
+    }
+
     /* 候选表跟着内核一起就位：它是 display / touch / photo 三方共读的会话态，
      * 晚于任何消费者初始化都会让首轮检索落在空表上。失败只降级（大不了没有候选条），
      * 不阻断启动 —— 相框还能展示命令下发的照片。 */
@@ -144,6 +185,31 @@ bool app_core_local_hour(uint8_t *hour)
     }
     *hour = (uint8_t)local.tm_hour;
     return true;
+}
+
+void app_core_key_feed(app_key_id_t id, bool down)
+{
+    if (!s_core_ready || id < 0 || id >= APP_KEY_ID_MAX) {
+        return;
+    }
+    const uint32_t now = (uint32_t)(esp_timer_get_time() / 1000);
+    app_key_feed(&s_keys, id, down, now);
+    /* 立刻推进一次：短按在抬起这一帧就出事件，不等下一拍 50ms 定时器。 */
+    (void)app_key_tick(&s_keys, now);
+
+    if (s_key_tick != NULL) {
+        if (down) {
+            (void)esp_timer_stop(s_key_tick);
+            if (esp_timer_start_periodic(s_key_tick, 50 * 1000) != ESP_OK) {
+                APP_LOGW(TAG, "key_tick_fail", "degrade=no_long_press");
+            }
+        } else if (!any_key_down()) {
+            (void)esp_timer_stop(s_key_tick);
+        }
+    }
+    if (down) {
+        app_core_note_user_input();
+    }
 }
 
 void app_core_note_user_input(void)

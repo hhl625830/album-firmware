@@ -28,7 +28,7 @@
 extern "C" {
 #endif
 
-#define APP_KEY_SHORT_MAX_MS   300U    /**< <300ms 算短按；松手即触发 */
+#define APP_KEY_SHORT_MAX_MS   1000U   /**< ≤1s 算短按；真机自然按键约 0.9s，300ms 过于苛刻 */
 #define APP_KEY_HOLD_HINT_MS   1200U   /**< 按住 1.2s 出「继续按住」横条 */
 #define APP_KEY_LONG_MS        3000U   /**< 长按 3s 触发不可撤销动作的「请求」 */
 #define APP_KEY_VOL_STEP_PCT   10U     /**< 音量步进百分比（app_audio 消费） */
@@ -55,6 +55,9 @@ typedef struct {
     app_key_sink_t  sink;
     void           *ctx;
 } app_key_states_t;
+
+/** BSP 按键标签 → 键 ID。未知标签返回 APP_KEY_ID_MAX（调用方直接忽略）。 */
+app_key_id_t app_key_from_label(const char *label);
 
 /** 初始化：把每个槽的 id 填好、状态清零，设置事件出口。sink 为空则只记状态不发事件。 */
 void app_key_init(app_key_states_t *st, app_key_sink_t sink, void *ctx);
