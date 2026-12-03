@@ -9,12 +9,42 @@
  */
 import { Injectable } from '@nestjs/common'
 import { randomUUID } from 'node:crypto'
+import {
+  DEFAULT_QUIET_HOURS,
+  PLAYLIST_MAX,
+  SLIDESHOW_INTERVAL_MS
+} from '../album/album.config'
+import { AlbumService } from '../album/album.service'
 import { Db } from '../common/db'
 import { badRequest, notFound } from '../common/http'
 
 const ONLINE_WINDOW_S = Number(process.env.DEVICE_ONLINE_WINDOW_S || 120)
 const MAX_TTL_S = 7 * 24 * 3600
 const DEFAULT_TTL_S = 24 * 3600
+/** 免打扰时间格式 HH:MM（24h）；来源：架构 §4.4 display_config 示例 */
+const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/
+
+interface QuietHours {
+  start: string
+  end: string
+}
+
+/** devices.prefs 里的值可能被小程序写坏；坏值一律回退冻结缺省，不把错误消息发给设备 */
+function quietHoursOf(prefs: unknown): QuietHours {
+  const raw = (prefs as { quiet_hours?: unknown } | null)?.quiet_hours as
+    | Partial<QuietHours>
+    | undefined
+  if (
+    raw &&
+    typeof raw.start === 'string' &&
+    typeof raw.end === 'string' &&
+    HHMM_RE.test(raw.start) &&
+    HHMM_RE.test(raw.end)
+  ) {
+    return { start: raw.start, end: raw.end }
+  }
+  return { start: DEFAULT_QUIET_HOURS.start, end: DEFAULT_QUIET_HOURS.end }
+}
 
 export interface DisplayInput {
   asset_id: string
@@ -25,12 +55,21 @@ export interface DisplayInput {
 
 @Injectable()
 export class CommandService {
-  constructor(private readonly db: Db) {}
+  constructor(
+    private readonly db: Db,
+    private readonly albums: AlbumService
+  ) {}
 
-  /** 设备拉取待执行命令；顺带刷新在线时间（心跳的另一种形式） */
+  /**
+   * 设备拉取待执行命令；顺带刷新在线时间（心跳的另一种形式）。
+   *
+   * display_config 是本响应的**新增可选字段**，不是命令：不进 pending_commands、
+   * 不需要 ack、不写库，设备存 RAM 断电即失，下次轮询自然恢复。
+   * commands 数组逐字段保持历史形状，设备执行机一字不改。
+   */
   async pending(deviceId: string, householdId: string) {
-    const device = await this.db.one<{ id: string; cmd_generation: string }>(
-      'SELECT id, cmd_generation FROM devices WHERE id = $1 AND household_id = $2 AND unbound_at IS NULL',
+    const device = await this.db.one<{ id: string; cmd_generation: string; prefs: unknown }>(
+      'SELECT id, cmd_generation, prefs FROM devices WHERE id = $1 AND household_id = $2 AND unbound_at IS NULL',
       [deviceId, householdId]
     )
     if (!device) throw notFound('DEVICE_NOT_FOUND', '设备不存在或已解绑')
@@ -54,6 +93,9 @@ export class CommandService {
       )
     }
 
+    const templateId = await this.albums.activeTemplate(householdId)
+    const playlist = templateId ? await this.albums.playlist(householdId, templateId, PLAYLIST_MAX) : []
+
     return {
       commands: rows.map((r) => ({
         command_id: r.id,
@@ -62,7 +104,15 @@ export class CommandService {
         asset_ids: r.payload?.asset_ids || [],
         display_policy: r.payload?.display_policy || null,
         ts: new Date(r.created_at).toISOString()
-      }))
+      })),
+      display_config: {
+        quiet_hours: quietHoursOf(device.prefs),
+        // 待 T04 真机标定后写回固件常量（架构 §8.2 / G07）：云端先给骨架默认值 0
+        slideshow: { interval_ms: SLIDESHOW_INTERVAL_MS },
+        album: { template_id: templateId, playlist },
+        // 缺省空组 = 回退完整适配；只有 asset_id，无 URL / 字节
+        portrait_pairs: []
+      }
     }
   }
 

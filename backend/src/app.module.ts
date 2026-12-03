@@ -1,5 +1,6 @@
 import { Module } from '@nestjs/common'
 import { APP_GUARD, APP_INTERCEPTOR } from '@nestjs/core'
+import { AlbumModule } from './album/album.module'
 import { AssetModule } from './asset/asset.module'
 import { AuthModule } from './auth/auth.module'
 import { CommandModule } from './command/command.module'
@@ -32,7 +33,8 @@ import { HealthController } from './dev/health.controller'
     VoiceModule,
     MaintenanceModule,
     IndexerModule,
-    LabelModule
+    LabelModule,
+    AlbumModule
   ],
   controllers: [HealthController, DevStorageController],
   providers: [
