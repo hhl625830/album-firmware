@@ -3,11 +3,13 @@
  *
  * 64bit dHash：手机端对归一后的 L0 计算，写成 16 位 hex 存 assets.perceptual_hash。
  *
- * ⚠️ 标定状态：未标定。DEFAULT_THRESHOLD = 8 只是**便于骨架联调的保守初值**
- * （阈值越小越不容易把不同裁剪/连拍误判为重复，代价是漏报），不是评测结论。
- * T05 由 QA 用真实家庭照片评测集统计「不同裁剪 / 连拍 / 相似场景」与「近似重复」
- * 的汉明距离分布后冻结数值，写回 HAMMING_THRESHOLD 并补齐下方标定来源与日期。
- * G07 门禁会核对这里的来源注释与日期；未写回不得合入。
+ * ⚠️ 标定状态：**功能已实现，阈值仍未标定**。DEFAULT_THRESHOLD = 8 只是
+ * **便于骨架联调的保守初值**（阈值越小越不容易把不同裁剪/连拍误判为重复，
+ * 代价是漏报），不是评测结论。T05 的候选组 / 保留建议 / 用户确认删除已落地，
+ * 但仓库现有图片均为随机字节测试桩，不能替代真实家庭照片评测集。
+ * QA 仍须用真实照片统计「不同裁剪 / 连拍 / 相似场景」与「近似重复」的汉明距离
+ * 分布后冻结数值，写回 HAMMING_THRESHOLD 并补齐下方标定来源与日期。
+ * **G07 尚未关闭；在标定写回前，本文件不得被表述为“已验收”。**
  */
 
 /** dHash 位数：64bit → 16 位 hex；与小程序侧 / assets.perceptual_hash 的列注释保持一致 */
@@ -28,6 +30,6 @@ export const PHASH_CONFIG = Object.freeze({
   bits: DHASH_BITS,
   threshold: HAMMING_THRESHOLD,
   calibrated: false,
-  source: '待 T05 用真实家庭照片评测集标定后写回（G07 核对标定来源注释与日期）',
+  source: 'T05 功能已实现；待真实家庭照片评测集标定后写回（G07 尚未关闭）',
   calibrated_at: null as string | null
 })

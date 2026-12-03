@@ -6,6 +6,7 @@ import { AuthModule } from './auth/auth.module'
 import { CommandModule } from './command/command.module'
 import { CommonModule } from './common/common.module'
 import { ConversationModule } from './conversation/conversation.module'
+import { DedupModule } from './dedup/dedup.module'
 import { DeviceModule } from './device/device.module'
 import { HouseholdModule } from './household/household.module'
 import { MaintenanceModule } from './maintenance/maintenance.module'
@@ -34,7 +35,8 @@ import { HealthController } from './dev/health.controller'
     MaintenanceModule,
     IndexerModule,
     LabelModule,
-    AlbumModule
+    AlbumModule,
+    DedupModule
   ],
   controllers: [HealthController, DevStorageController],
   providers: [

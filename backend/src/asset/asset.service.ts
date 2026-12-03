@@ -280,7 +280,18 @@ export class AssetService {
     for (const key of failed) {
       this.logger.warn(`对象删除失败，留待 GC：${key}`)
     }
-    return { asset_id: assetId, deleted: true, purged: removed }
+    return {
+      asset_id: assetId,
+      deleted: true,
+      purged: removed,
+      // A06 用户确认删除后的回收回执：只给计数，不暴露对象键 / 存储路径。
+      purge_receipt: {
+        asset_id: assetId,
+        tombstoned: true,
+        objects_removed: removed,
+        objects_failed: failed.length
+      }
+    }
   }
 
   /**
