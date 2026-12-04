@@ -471,10 +471,14 @@ static void build_bind_qr(lv_obj_t *scr)
     lv_obj_align(s_qr_title, LV_ALIGN_TOP_MID, 0, 24);
     lv_label_set_text(s_qr_title, "用手机连上相框");
 
-    /* QR 控件本体：屏上物理可见才有效，不含 Wi-Fi 密码/令牌/household_id/URL */
+    /* QR 控件本体：屏上物理可见才有效，不含 Wi-Fi 密码/令牌/household_id/URL。
+     * 必须白底黑码：LVGL 的 dark_color 是「码点」、light_color 是「底」。
+     * 曾把 dark 误设为 COL_TEXT(0xFFFFFF)，与 light 同为白 → 码点隐形，
+     * 真机只剩一块白方块（2026-12-04 实拍确认）。扫码要的是最大对比度，
+     * 这里不沿用深色 UI 的浅色文字色。 */
     s_qr = lv_qrcode_create(s_bind_qr);
     lv_qrcode_set_size(s_qr, 280);
-    lv_qrcode_set_dark_color(s_qr, lv_color_hex(COL_TEXT));
+    lv_qrcode_set_dark_color(s_qr, lv_color_hex(0x000000));
     lv_qrcode_set_light_color(s_qr, lv_color_hex(0xFFFFFF));
     lv_obj_align(s_qr, LV_ALIGN_CENTER, 0, 8);
 
