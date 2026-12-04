@@ -1,0 +1,23 @@
+version: 1.0.0
+# V1.1 板 4 个 ADC 按键的丝印顺序与官方 esp32_s31_korvo1 的 button_labels 错位。
+#
+# 官方 board_devices.yaml 按电压档从低到高贴标签：
+#   voltage_range: [380, 820, 1340, 1870]
+#   button_labels: [VOLUME_UP, VOLUME_DOWN, MODE, SET]
+#
+# 真机逐键取证（2026-12-04，串口 event=key id=N，电压档由 id 对应）：
+#   丝印 SET  → id=0（380mV）  → 官方标签 VOLUME_UP → 实际只投音量+，不投 EV_UI_SHOW_QR
+#   丝印 MODE → id=1（820mV）  → 官方标签 VOLUME_DOWN
+#   丝印 VOL+ → id=2（1340mV） → 官方标签 MODE
+#   丝印 VOL- → id=3（1870mV） → 官方标签 SET
+# 其中「SET→id=0」有双重证据：单独按 SET 抓到 id=0，逐键测试第一步同为 id=0。
+#
+# 症状：按丝印 SET 屏幕无反应（配网二维码永不出现）；按丝印 VOL- 反而出码。
+# 根因：V1.3 T04 首次把 4 个物理键接进业务层，此前按键从未初始化，错位一直被掩盖。
+#
+# 修法：按实测电压档顺序重排标签，使丝印语义与 app_key_id 一致。
+# 只叠加本片段，不改官方组件副本、不改 gitignore 的生成文件 gen_board_device_config.c。
+devices:
+  - name: adc_button_group
+    config:
+      button_labels: ["SET", "MODE", "VOLUME_UP", "VOLUME_DOWN"]
