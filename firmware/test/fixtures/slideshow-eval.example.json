@@ -1,0 +1,11 @@
+{
+  "_readme": "模板示例：三项观测全部留 null=未测，工具会拒绝给建议。真机标定时由实测人逐项填 true/false，替换候选间隔为本机型要测的档位；切勿把示例写回 slideshow.h。",
+  "device_model": "待填真实机型（如 ESP32-S31-Korvo-1 V1.1）",
+  "calibrated_at": "YYYY-MM-DD",
+  "tester": "待填实测人",
+  "candidates": [
+    { "interval_ms": 15000, "readable": null, "manual_not_overridden": null, "offline_continues": null },
+    { "interval_ms": 30000, "readable": null, "manual_not_overridden": null, "offline_continues": null },
+    { "interval_ms": 60000, "readable": null, "manual_not_overridden": null, "offline_continues": null }
+  ]
+}
