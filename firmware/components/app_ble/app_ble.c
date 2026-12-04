@@ -281,8 +281,12 @@ static int chr_access(uint16_t conn_handle, uint16_t attr_handle,
             return BLE_ATT_ERR_UNLIKELY;
         }
         if (which == CH_CRED) {
+            /* 诊断：真机 iOS 微信写凭据 10008 时字节根本不出手机，串口必须能区分
+             * 「手机没发」和「固件收到但拼错」——前者这里一条都没有。 */
+            APP_LOGI(TAG, "cred_write", "len=%u", (unsigned)len);
             cred_append(tmp, len);
         } else if (which == CH_PAIR) {
+            APP_LOGI(TAG, "pair_write", "len=%u", (unsigned)len);
             pair_write(tmp, len);
         } else {
             return BLE_ATT_ERR_UNLIKELY;
