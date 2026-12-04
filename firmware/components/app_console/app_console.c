@@ -143,6 +143,11 @@ static int cmd_pair(int argc, char **argv)
     printf("claim err=%d result=%s\n", (int)err, result_name(res));
     if (res == PAIR_RESULT_OK) {
         printf("已绑定 device_id=%s\n", net_device_id());
+        /* 与 app_pair 的 claim 成功路径一致：投 EV_PAIR_BOUND，让 ui_model 切场景、
+         * photo 任务 kick、BLE 回收、2s 后重启——否则屏幕会永远卡在配对页。 */
+        app_event_t ev = {0};
+        ev.id = EV_PAIR_BOUND;
+        (void)app_event_post(&ev);
         return 0;
     }
     return 1;
