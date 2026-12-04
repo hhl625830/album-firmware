@@ -28,7 +28,8 @@ extern "C" {
 
 /** GATT 服务 UUID：9f7d0020-3d5a-4f6b-9f8d-8b6f3a2c0001（与蝴蝶/Nest 同族，序号段不重叠） */
 #define APP_BLE_SVC_UUID    "9f7d0020-3d5a-4f6b-9f8d-8b6f3a2c0001"
-/** 只读信息（JSON）：{"sn","fw","model","paired"} */
+/** 只读信息（JSON）：{"paired":0|1,"wifi":0|1,"sn":"..."}；关键布尔量必须在最前，
+ *  因为微信小程序单次 BLE 读可能只返回 ATT 一个 PDU（安卓 61B / iOS 20B） */
 #define APP_BLE_INFO_UUID   "9f7d0021-3d5a-4f6b-9f8d-8b6f3a2c0001"
 /** 写：Wi-Fi 凭据，分片格式 `[总长 u8]SSID\0PASSWORD`（与 Nest 逐字节相同） */
 #define APP_BLE_CRED_UUID   "9f7d0022-3d5a-4f6b-9f8d-8b6f3a2c0001"

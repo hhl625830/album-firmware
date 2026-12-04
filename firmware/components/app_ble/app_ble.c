@@ -224,12 +224,17 @@ static int chr_access(uint16_t conn_handle, uint16_t attr_handle,
             net_status_t st;
             const bool   has_wifi = (net_status(&st) == APP_OK) && st.has_wifi;
 
+            /* 真机坑：微信小程序单次 BLE 读只拿 ATT 一个 PDU（MTU 64 → 61B，
+             * iOS 甚至可能只给 20B）。原来 sn/fw/model 在前，81B 的 JSON 被截在
+             * model 后面，paired/wifi 全丢，小程序 JSON.parse 直接失败。
+             * 现在把两个决定流程的布尔量放最前，且删掉小程序根本不用的 fw/model：
+             * 完整串 45B（61B 内一次读完）；就算只剩 20B，也至少拿到 paired/wifi。
+             * sn 缺失有小程序侧 baseline 集合兜底，不是必填。 */
             char buf[192];
             const int n = snprintf(buf, sizeof(buf),
-                                   "{\"sn\":\"%s\",\"fw\":\"%s\",\"model\":\"album_frame\","
-                                   "\"paired\":%d,\"wifi\":%d}",
-                                   net_sn(), esp_app_get_description()->version,
-                                   net_is_paired() ? 1 : 0, has_wifi ? 1 : 0);
+                                   "{\"paired\":%d,\"wifi\":%d,\"sn\":\"%s\"}",
+                                   net_is_paired() ? 1 : 0, has_wifi ? 1 : 0,
+                                   net_sn());
             if (n <= 0) {
                 return BLE_ATT_ERR_UNLIKELY;
             }
