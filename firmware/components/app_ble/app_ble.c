@@ -238,8 +238,21 @@ static int chr_access(uint16_t conn_handle, uint16_t attr_handle,
             if (n <= 0) {
                 return BLE_ATT_ERR_UNLIKELY;
             }
-            return (os_mbuf_append(ctxt->om, buf, (uint16_t)n) == 0)
-                       ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+            APP_LOGI(TAG, "info_read", "len=%d paired=%d wifi=%d",
+                     n, net_is_paired() ? 1 : 0, has_wifi ? 1 : 0);
+            if (os_mbuf_append(ctxt->om, buf, (uint16_t)n) != 0) {
+                return BLE_ATT_ERR_INSUFFICIENT_RES;
+            }
+            /* iOS 微信对「只读且无 NOTIFY 属性」特征的 read 结果可能不上报——
+             * 真机症状：onBLECharacteristicValueChange 收到一个空帧，小程序解出 INFO len=0。
+             * 加 NOTIFY 属性后，read 回调里再主动推一份，手机侧两条路都能拿到真值。 */
+            if (s_conn != BLE_HS_CONN_HANDLE_NONE && s_h_info != 0) {
+                struct os_mbuf *om = ble_hs_mbuf_from_flat(buf, (uint16_t)n);
+                if (om != NULL) {
+                    (void)ble_gatts_notify_custom(s_conn, s_h_info, om);
+                }
+            }
+            return 0;
         }
         if (which == CH_STATUS) {
             return (os_mbuf_append(ctxt->om, s_status, sizeof(s_status)) == 0)
@@ -280,7 +293,8 @@ static const struct ble_gatt_svc_def s_svcs[] = {
                 .uuid = &s_info_uuid.u,
                 .access_cb = chr_access,
                 .arg = (void *)&k_ch_info,
-                .flags = BLE_GATT_CHR_F_READ,
+                /* READ 之外必须带 NOTIFY：iOS 微信对只读特征的 read 结果可能不上报 */
+                .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY,
                 .val_handle = &s_h_info,
             },
             {
