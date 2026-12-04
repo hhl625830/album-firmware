@@ -105,7 +105,17 @@ async function bootstrap() {
     logger.log(applied.length ? `迁移完成：${applied.join(', ')}` : '迁移已是最新')
   }
 
-  await app.listen(port, process.env.HOST || '0.0.0.0')
+  const server = await app.listen(port, process.env.HOST || '0.0.0.0')
+
+  /*
+   * 相框端 pending 是 10s 一轮的 keep-alive 轮询（app_net/http_slot 一任务一条连接），
+   * 而 Node 默认 keepAliveTimeout=5s 会在两次轮询之间把空闲连接关掉，设备复用死连接
+   * 就会 read_fail 刷屏。把服务端空闲窗口抬到轮询周期之上，连接不再被服务端先掐。
+   * headersTimeout 必须 > keepAliveTimeout（Node 自身约束）。
+   */
+  server.keepAliveTimeout = 30_000
+  server.headersTimeout = 31_000
+
   logger.log(`listening on ${port} · db=${process.env.DB_DRIVER || 'auto'} · storage=${process.env.STORAGE_DRIVER || 'local'}`)
 }
 
