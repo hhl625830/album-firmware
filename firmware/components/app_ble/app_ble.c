@@ -204,6 +204,36 @@ static void pair_write(const uint8_t *p, uint16_t n)
 
 /* ------------------------------------------------------------------ GATT */
 
+/**
+ * 构造 INFO JSON 并通过 NOTIFY 主动推一份。
+ *
+ * 真机（iOS 微信）坑：纯只读特征的 readBLECharacteristicValue 结果不上报，
+ * onBLECharacteristicValueChange 只收到空帧（INFO len=0）。所以不能等手机来读：
+ * 手机一订阅 CCCD 就推、read 回调里也推，两条路都覆盖。buf 不带 device_id，
+ * sn 是"这台是谁"的全部信息；关键布尔量前置，单次 ATT 帧只有 20~61B。
+ */
+static void info_notify(void)
+{
+    if (s_conn == BLE_HS_CONN_HANDLE_NONE || s_h_info == 0) {
+        return;
+    }
+    net_status_t st;
+    const bool has_wifi = (net_status(&st) == APP_OK) && st.has_wifi;
+    char buf[192];
+    const int n = snprintf(buf, sizeof(buf),
+                           "{\"paired\":%d,\"wifi\":%d,\"sn\":\"%s\"}",
+                           net_is_paired() ? 1 : 0, has_wifi ? 1 : 0, net_sn());
+    if (n <= 0) {
+        return;
+    }
+    struct os_mbuf *om = ble_hs_mbuf_from_flat(buf, (uint16_t)n);
+    if (om == NULL) {
+        return;
+    }
+    (void)ble_gatts_notify_custom(s_conn, s_h_info, om);
+    APP_LOGI(TAG, "info_notify", "len=%d", n);
+}
+
 static int chr_access(uint16_t conn_handle, uint16_t attr_handle,
                       struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
@@ -214,22 +244,11 @@ static int chr_access(uint16_t conn_handle, uint16_t attr_handle,
     switch (ctxt->op) {
     case BLE_GATT_ACCESS_OP_READ_CHR:
         if (which == CH_INFO) {
-            /* sn 与 fw 是"这台是谁"的全部信息。不带 device_id：
-             * 未绑定时它是空的，已绑定后手机也不需要它（用 SN 认设备更稳）。
-             *
-             * wifi 必须带上：小程序据此决定要不要出「选 Wi-Fi / 输密码」那一屏。
-             * 少了它，手机只能盲猜 —— 而盲猜的两种结果都很难看：多问一次密码
-             * （用户刚在手机设置里连过的 Wi-Fi 又被问一遍），或者干脆不问、
-             * 让一台没网的相框卡在「正在联网」。 */
+            /* wifi 决定小程序出不出「选 Wi-Fi / 输密码」屏；sn 是设备身份。
+             * 两者都必须在单次 ATT 帧内（20~61B），故布尔量前置、不塞 fw/model。
+             * read 结果同时经 GATT 响应与 NOTIFY 两路给出，覆盖 iOS 微信丢 read 的问题。 */
             net_status_t st;
             const bool   has_wifi = (net_status(&st) == APP_OK) && st.has_wifi;
-
-            /* 真机坑：微信小程序单次 BLE 读只拿 ATT 一个 PDU（MTU 64 → 61B，
-             * iOS 甚至可能只给 20B）。原来 sn/fw/model 在前，81B 的 JSON 被截在
-             * model 后面，paired/wifi 全丢，小程序 JSON.parse 直接失败。
-             * 现在把两个决定流程的布尔量放最前，且删掉小程序根本不用的 fw/model：
-             * 完整串 45B（61B 内一次读完）；就算只剩 20B，也至少拿到 paired/wifi。
-             * sn 缺失有小程序侧 baseline 集合兜底，不是必填。 */
             char buf[192];
             const int n = snprintf(buf, sizeof(buf),
                                    "{\"paired\":%d,\"wifi\":%d,\"sn\":\"%s\"}",
@@ -243,15 +262,7 @@ static int chr_access(uint16_t conn_handle, uint16_t attr_handle,
             if (os_mbuf_append(ctxt->om, buf, (uint16_t)n) != 0) {
                 return BLE_ATT_ERR_INSUFFICIENT_RES;
             }
-            /* iOS 微信对「只读且无 NOTIFY 属性」特征的 read 结果可能不上报——
-             * 真机症状：onBLECharacteristicValueChange 收到一个空帧，小程序解出 INFO len=0。
-             * 加 NOTIFY 属性后，read 回调里再主动推一份，手机侧两条路都能拿到真值。 */
-            if (s_conn != BLE_HS_CONN_HANDLE_NONE && s_h_info != 0) {
-                struct os_mbuf *om = ble_hs_mbuf_from_flat(buf, (uint16_t)n);
-                if (om != NULL) {
-                    (void)ble_gatts_notify_custom(s_conn, s_h_info, om);
-                }
-            }
+            info_notify();
             return 0;
         }
         if (which == CH_STATUS) {
@@ -393,6 +404,17 @@ static int gap_event(struct ble_gap_event *event, void *arg)
 
     case BLE_GAP_EVENT_MTU:
         APP_LOGI(TAG, "mtu", "value=%d", event->mtu.value);
+        return 0;
+
+    case BLE_GAP_EVENT_SUBSCRIBE:
+        /* 手机一打开 notify 就主动推一份 INFO，不等它再发 read。
+         * iOS 微信的 read 结果可能不上报，订阅事件是唯一可靠时机。
+         * 不区分 INFO/STATUS 的 CCCD：多推一份 INFO 无害，手机按特征 ID 过滤。 */
+        if (event->subscribe.cur_notify && !event->subscribe.prev_notify) {
+            APP_LOGI(TAG, "notify_subscribed", "attr=%u",
+                     (unsigned)event->subscribe.attr_handle);
+            info_notify();
+        }
         return 0;
 
     default:
