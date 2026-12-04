@@ -1,0 +1,11 @@
+{
+  "_readme": "模板示例，hash 为占位，不是标定数据。真实标定请从 DB export 后人工配对标注，替换本文件；切勿把示例数值写回 phash.config.ts。",
+  "eval_set": "示例集（占位，禁止写回）",
+  "calibrated_at": "1970-01-01",
+  "pairs": [
+    { "a": "0000000000000000", "b": "0000000000000000", "label": "duplicate", "category": "同图重传", "note": "占位" },
+    { "a": "0000000000000000", "b": "0000000000000003", "label": "duplicate", "category": "不同裁剪", "note": "占位" },
+    { "a": "0000000000000000", "b": "00000000000000ff", "label": "distinct", "category": "不同照片", "note": "占位" },
+    { "a": "0000000000000000", "b": "ffffffffffffffff", "label": "distinct", "category": "不同照片", "note": "占位" }
+  ]
+}
