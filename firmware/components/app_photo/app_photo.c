@@ -140,7 +140,10 @@ static ce_result_t port_poll(void *user, cmd_exec_job_t *out)
 
     if (err != APP_OK) {
         http_resp_free(&rs);
-        if (status == 404) {
+        /* 凭据被作废（解绑 / secret 失效）以 APP_ERR_AUTH 收场：token 轮换 401、
+         * 或业务 401 换新令牌后仍 401。这必须回配对页，不能当普通网络抖动无限重试
+         * （真机实测：解绑后设备会一直 401 刷屏，永远回不到配对页）。 */
+        if (err == APP_ERR_AUTH || status == 404) {
             return CE_FATAL; /* 设备被解绑：上层清命令窗口并提示重新绑定 */
         }
         if (status == 401 || status == 403) {
@@ -536,8 +539,10 @@ static void port_emit(void *user, ce_signal_t sig)
 
     case CE_SIG_DEVICE_UNBOUND:
         APP_LOGE(TAG, "device_unbound", "need_rebind=1");
-        ev.id = EV_NET_PROV_NEEDED; /* 重新绑定的入口在手机端，屏上先给引导场景 */
-        (void)app_event_post(&ev);
+        /* 远端已解绑（凭据被作废）：复用本地解绑的收尾——清凭据、清照片缓存、
+         * 重启进配对页。不弹确认框：用户没做过这个操作，无从「确认」，直接收尾；
+         * run_unbind_local 里的 net_self_unbind 是 best-effort，凭据已被拒时失败也无妨。 */
+        __atomic_store_n(&s_unbind_requested, true, __ATOMIC_RELEASE);
         return;
 
     default:
