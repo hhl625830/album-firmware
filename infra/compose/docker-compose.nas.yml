@@ -104,3 +104,26 @@ services:
       - '8100'
     # 不映射端口：只给 backend 用。需要在 Mac 上直连调试时再临时加 ports
 
+  # MQTT 命令加速器 broker（可选）。默认不起，必须显式 --profile mqtt。
+  # 与 backend 互不阻塞：刻意不写 depends_on，broker 挂掉也不影响命令入库的 202。
+  # env_file 把 .env 里的 JWT_SECRET 注入容器，供 EMQX 校验设备/后端 JWT；
+  # 后端与 broker 必须用同一把 JWT_SECRET（见 infra/compose/.env.example 注释）。
+  emqx:
+    profiles: ['mqtt']
+    # 锁到具体补丁版本（5.8.9）：让 emqx.conf 里 authentication 的 HOCON 结构
+    # （5.3+ 的 list 形态）确定，避免浮动 tag 升级后配置结构漂移。
+    image: emqx/emqx:5.8.9
+    container_name: album-emqx
+    restart: unless-stopped
+    env_file:
+      - ./.env
+    volumes:
+      - ./data/emqx/data:/opt/emqx/data
+      - ./data/emqx/log:/opt/emqx/log
+      - ./emqx/emqx.conf:/opt/emqx/etc/emqx.conf:ro
+    ports:
+      # 1883 对局域网开放：固件从 base_url 派生 host 后连这个端口（明文，不上 TLS）
+      - '1883:1883'
+      # Dashboard 只绑 NAS 回环地址，局域网连不进来；首次登录务必改 admin/public
+      - '127.0.0.1:18083:18083'
+
