@@ -109,7 +109,10 @@ export class UploadService {
       const contentType = 'image/jpeg'
       return {
         layer: l.layer,
+        // 设备与旧客户端仍用绝对 URL；小程序 prod 优先用相对路径走 callContainer。
+        // 两者由 storage 内部同一次 exp/sig 计算得出，host 不参与签名。
         url: this.storage.presignPut(key, contentType, PUT_TTL_S),
+        container_path: this.storage.presignPutPath(key, contentType, PUT_TTL_S),
         expires_in: PUT_TTL_S,
         headers: { 'Content-Type': contentType }
       }

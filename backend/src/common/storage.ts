@@ -1,5 +1,5 @@
 /**
- * storage.ts — 对象存储（本期驱动：local）
+ * storage.ts — 对象存储（驱动：local / cos）
  *
  * 契约与 COS/S3 对齐，换云只需要换这一个文件：
  *   - 预签名 PUT：URL 自带过期与签名，**要求带票面下发的 Content-Type**（签名里含它）
@@ -8,10 +8,19 @@
  *
  * 把 Content-Type 签进签名是有意的：小程序若用 wx.request 默认的 application/json 发二进制，
  * 会在这里直接 403，而不是悄悄把图片写成 JSON 文本再让 confirm 通过。
+ *
+ * 【云托管迁移的铁律】sign() 的公式 `op\nkey\nexp\ncontentType` **逐字节不变**，host 不参与签名。
+ * 这是 callContainer 换 host 后签名仍成立的唯一前提；presignPutPath() 与 presignPut()
+ * 必须共用同一次 exp/sig 计算，否则票面 URL 与容器相对路径会差几秒导致 403。
+ *
+ * local 与 cos 两条分支的校验语义一致；local 仍**同步**返回，cos 分支返回 Promise。
+ * 所有对外方法用 `T | Promise<T>` 声明，调用方一律 `await`（对同步值 await 是恒等操作），
+ * 这样 local 的行为逐字节不变，同时 COS SDK 的异步 IO 有地方落。
  */
 import { createHash, createHmac, timingSafeEqual } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
+import COS from 'cos-nodejs-sdk-v5'
 import { forbidden, notFound } from './http'
 
 export interface PutTicket {
@@ -58,7 +67,11 @@ const secret = () => {
 const publicBase = () => (process.env.PUBLIC_BASE || `http://127.0.0.1:${process.env.PORT || 8000}`).replace(/\/$/, '')
 const ttlDefault = () => Number(process.env.PUT_TTL_S || 900)
 
-function sign(op: 'put' | 'get', key: string, exp: number, contentType: string): string {
+/**
+ * 签名公式。**不许改**：host 不在其中，callContainer 借私有链路换 host 后仍然有效。
+ * 导出仅为单测锁死逐字节输出，不参与任何业务逻辑。
+ */
+export function sign(op: 'put' | 'get', key: string, exp: number, contentType: string): string {
   return createHmac('sha256', secret()).update(`${op}\n${key}\n${exp}\n${contentType}`).digest('hex')
 }
 
@@ -68,16 +81,133 @@ function safeEqual(a: string, b: string): boolean {
   return ba.length === bb.length && timingSafeEqual(ba, bb)
 }
 
+/** COS 的 ETag 可能带引号也可能不带，confirm 统一按带引号的 MD5 比 */
+function quotedEtag(v: unknown): string | null {
+  const s = String(v || '')
+  if (!s) return null
+  return s.charAt(0) === '"' ? s : '"' + s + '"'
+}
+
+/** COS 404 有两种形态：HTTP statusCode=404 或错误码 NoSuchKey */
+function isCosNotFound(err: any): boolean {
+  return Number(err?.statusCode) === 404 || String(err?.code || '') === 'NoSuchKey'
+}
+
+function cosFailure(action: string, err: any): Error {
+  const detail = (err && (err.message || err.code)) || 'unknown error'
+  return new Error(`COS ${action} 失败：${detail}`)
+}
+
 export class StorageService {
   private readonly root = process.env.STORAGE_DIR || path.resolve(__dirname, '../../var/objects')
+  private cosClient: COS | null = null
+  private cosBucket = ''
+  private cosRegion = ''
+  /** 同一把票只算一次 exp/sig：presignPut() 与 presignPutPath() 必须逐字节一致 */
+  private putCache = new Map<string, { exp: number; sig: string }>()
 
   mode(): string {
     const m = process.env.STORAGE_DRIVER || 'local'
-    if (m !== 'local') {
-      // 不写一份没跑过的 S3 实现充数：驱动一换，签名/ETag 口径必须与云厂商对齐后单独验
-      throw new Error(`STORAGE_DRIVER=${m} 未实现，本期只有 local（见 storage.ts 头注释）`)
+    if (m !== 'local' && m !== 'cos') {
+      throw new Error(`STORAGE_DRIVER=${m} 未实现，本期支持 local 与 cos（见 storage.ts 头注释）`)
     }
     return m
+  }
+
+  /** 内部驱动判断：不调用 mode()，避免无效驱动在 IO 路径上抛到 500 */
+  private isCos(): boolean {
+    return (process.env.STORAGE_DRIVER || 'local') === 'cos'
+  }
+
+  /** 懒加载 COS SDK：local 驱动下不需要凭据，也不该在模块加载时建连接 */
+  private client(): COS {
+    if (this.cosClient) return this.cosClient
+    const bucket = String(process.env.COS_BUCKET || '')
+    const region = String(process.env.COS_REGION || '')
+    const secretId = String(process.env.COS_SECRET_ID || '')
+    const secretKey = String(process.env.COS_SECRET_KEY || '')
+    if (!bucket || !region || !secretId || !secretKey) {
+      throw new Error(
+        'STORAGE_DRIVER=cos 需要 COS_BUCKET / COS_REGION / COS_SECRET_ID / COS_SECRET_KEY 四项配置'
+      )
+    }
+    this.cosClient = new COS({ SecretId: secretId, SecretKey: secretKey })
+    this.cosBucket = bucket
+    this.cosRegion = region
+    return this.cosClient
+  }
+
+  /** 对象键校验：COS 没有 localPath 的落盘边界，这里挡住绝对路径与 `..` 穿越 */
+  private cosKey(key: string): string {
+    const k = String(key || '')
+    if (!k || k.charAt(0) === '/' || k.indexOf('\\') >= 0) throw forbidden('BAD_KEY', '非法对象键')
+    const parts = k.split('/')
+    if (parts.some((p) => p === '' || p === '.' || p === '..')) {
+      throw forbidden('BAD_KEY', '非法对象键')
+    }
+    return k
+  }
+
+  private cosTarget(key: string) {
+    return { Bucket: this.cosBucket, Region: this.cosRegion, Key: this.cosKey(key) }
+  }
+
+  /** COS PUT：单段上传，ETag 即 MD5，与 local 分支口径一致 */
+  private async cosPut(key: string, body: Buffer, contentType: string): Promise<{ etag: string; bytes: number }> {
+    const sdk = this.client()
+    let etag = ''
+    try {
+      const res = await sdk.putObject(Object.assign({}, this.cosTarget(key), {
+        Body: body,
+        ContentLength: body.length,
+        ContentType: contentType
+      }))
+      etag = quotedEtag(res.ETag) || ''
+    } catch (err: any) {
+      throw cosFailure('putObject', err)
+    }
+    // confirm 拿这个 ETag 与 head() 的 COS ETag 比：优先用 COS 回的，兜底才是本地 MD5
+    return {
+      etag: etag || '"' + createHash('md5').update(body).digest('hex') + '"',
+      bytes: body.length
+    }
+  }
+
+  private async cosGet(key: string): Promise<Buffer> {
+    const sdk = this.client()
+    try {
+      const res = await sdk.getObject(this.cosTarget(key))
+      return Buffer.isBuffer(res.Body) ? res.Body : Buffer.from(res.Body || '')
+    } catch (err: any) {
+      if (isCosNotFound(err)) throw notFound('OBJECT_NOT_FOUND', '对象不存在')
+      throw cosFailure('getObject', err)
+    }
+  }
+
+  private async cosHead(key: string): Promise<ObjectMeta> {
+    const sdk = this.client()
+    try {
+      const res = await sdk.headObject(this.cosTarget(key))
+      return {
+        exists: true,
+        etag: quotedEtag(res.ETag),
+        bytes: Number((res as any).ContentLength || 0)
+      }
+    } catch (err: any) {
+      if (isCosNotFound(err)) return { exists: false, etag: null, bytes: 0 }
+      throw cosFailure('headObject', err)
+    }
+  }
+
+  private async cosDelete(key: string): Promise<boolean> {
+    const sdk = this.client()
+    try {
+      await sdk.deleteObject(this.cosTarget(key))
+      return true
+    } catch (err: any) {
+      if (isCosNotFound(err)) return false
+      throw cosFailure('deleteObject', err)
+    }
   }
 
   /** 对象键：按户隔离，asset 变但层名固定，便于人工排查 */
@@ -85,10 +215,41 @@ export class StorageService {
     return `h/${householdId}/${assetId}/${layer}.jpg`
   }
 
+  /**
+   * 一次算 exp/sig，供 presignPut 与 presignPutPath 共用。
+   *
+   * 为什么缓存：upload.service 会先取 url、再取 container_path，两次调用相隔几毫秒。
+   * 若各算一次，票面 URL 与容器路径的 exp/sig 就不同 —— callContainer 那条会 403。
+   * 同一个 (key, contentType, ttl) 在有效期内复用同一张票，语义上本来就该如此。
+   */
+  private putParams(key: string, contentType: string, ttlS: number): { exp: number; sig: string } {
+    const cacheKey = `${ttlS}|${contentType}|${key}`
+    const now = Date.now()
+    const hit = this.putCache.get(cacheKey)
+    if (hit && hit.exp > now + 1000) return hit
+    const exp = now + ttlS * 1000
+    const params = { exp, sig: sign('put', key, exp, contentType) }
+    this.putCache.set(cacheKey, params)
+    if (this.putCache.size > 1024) {
+      for (const [k, v] of this.putCache) {
+        if (v.exp <= now) this.putCache.delete(k)
+      }
+    }
+    return params
+  }
+
   presignPut(key: string, contentType: string, ttlS = ttlDefault()): PutTicket['url'] {
-    const exp = Date.now() + ttlS * 1000
-    const sig = sign('put', key, exp, contentType)
-    return `${publicBase()}/dev/storage?op=put&key=${encodeURIComponent(key)}&exp=${exp}&sig=${sig}`
+    // 同一个相对路径直接拼 host：确保票面 url 与 container_path 的 exp/sig 逐字节一致
+    return publicBase() + this.presignPutPath(key, contentType, ttlS)
+  }
+
+  /**
+   * callContainer 用的相对路径。key/exp/sig 与 presignPut() 完全同源；
+   * 不编码 host（host 不签名），也不二次编码 query —— 客户端原样传给 path。
+   */
+  presignPutPath(key: string, contentType: string, ttlS = ttlDefault()): string {
+    const { exp, sig } = this.putParams(key, contentType, ttlS)
+    return `/dev/storage?op=put&key=${encodeURIComponent(key)}&exp=${exp}&sig=${sig}`
   }
 
   presignGet(key: string, ttlS = 900): string {
@@ -98,11 +259,17 @@ export class StorageService {
   }
 
   /**
-   * PUT 入口：签名与 **请求头实际的 Content-Type** 比对后落盘，回 ETag。
+   * PUT 入口：签名与 **请求头实际的 Content-Type** 比对后写入，回 ETag。
    * 签名里签的是票面下发的类型（image/jpeg），这里必须用真实请求头校验 ——
    * 否则小程序用默认 application/json 发二进制也能过，图片会变成一段 JSON 文本。
    */
-  write(key: string, exp: string, contentType: string, sig: string, body: Buffer): { etag: string; bytes: number } {
+  write(
+    key: string,
+    exp: string,
+    contentType: string,
+    sig: string,
+    body: Buffer
+  ): { etag: string; bytes: number } | Promise<{ etag: string; bytes: number }> {
     const expNum = Number(exp)
     if (!Number.isFinite(expNum) || expNum < Date.now()) throw forbidden('URL_EXPIRED', '上传地址已过期')
     const actual = String(contentType || '').split(';')[0].trim().toLowerCase()
@@ -111,18 +278,20 @@ export class StorageService {
     }
     if (!body || body.length === 0) throw forbidden('EMPTY_BODY', '空对象')
 
+    if (this.isCos()) return this.cosPut(key, body, actual)
     const file = this.localPath(key)
     fs.mkdirSync(path.dirname(file), { recursive: true })
     fs.writeFileSync(file, body)
     return { etag: '"' + createHash('md5').update(body).digest('hex') + '"', bytes: body.length }
   }
 
-  read(key: string, exp: string, sig: string): Buffer {
+  read(key: string, exp: string, sig: string): Buffer | Promise<Buffer> {
     const expNum = Number(exp)
     if (!Number.isFinite(expNum) || expNum < Date.now()) throw forbidden('URL_EXPIRED', '下载地址已过期')
     if (!sig || !safeEqual(sign('get', key, expNum, ''), sig)) {
       throw forbidden('SIGNATURE_MISMATCH', '下载签名不匹配')
     }
+    if (this.isCos()) return this.cosGet(key)
     const file = this.localPath(key)
     if (!fs.existsSync(file)) throw notFound('OBJECT_NOT_FOUND', '对象不存在')
     return fs.readFileSync(file)
@@ -136,13 +305,15 @@ export class StorageService {
    * （服务端自己写入的确定性键），localPath 仍会挡 `../` 穿越。
    * 绝不用它去读 L1/L2 或任何原图路径 —— worker 的 claim SQL 只取 L0.key。
    */
-  readByKey(key: string): Buffer {
+  readByKey(key: string): Buffer | Promise<Buffer> {
+    if (this.isCos()) return this.cosGet(key)
     const file = this.localPath(key)
     if (!fs.existsSync(file)) throw notFound('OBJECT_NOT_FOUND', '对象不存在')
     return fs.readFileSync(file)
   }
 
-  head(key: string): ObjectMeta {
+  head(key: string): ObjectMeta | Promise<ObjectMeta> {
+    if (this.isCos()) return this.cosHead(key)
     const file = this.localPath(key)
     if (!fs.existsSync(file)) return { exists: false, etag: null, bytes: 0 }
     const buf = fs.readFileSync(file)
@@ -158,9 +329,19 @@ export class StorageService {
    *
    * 为什么不用 head() 的 ETag：ETag 是 MD5（单段上传），而清单契约给的是 sha256 ——
    * 两者不是一回事，拿 MD5 去比 sha256 只会得到一个永远不等的结论。
-   * 换 S3/COS 时这里改成读 x-amz-checksum-sha256（上传时就要声明），别退回 ETag。
+   * COS 分支同样把字节读回来算 sha256（对象量级很小），不拿 ETag 冒充。
    */
-  digest(key: string): { exists: boolean; bytes: number; sha256: string | null } {
+  digest(key: string): { exists: boolean; bytes: number; sha256: string | null } |
+    Promise<{ exists: boolean; bytes: number; sha256: string | null }> {
+    if (this.isCos()) {
+      return this.cosGet(key).then(
+        (buf) => ({ exists: true, bytes: buf.length, sha256: createHash('sha256').update(buf).digest('hex') }),
+        (err: any) => {
+          if (String(err?.code) === 'OBJECT_NOT_FOUND') return { exists: false, bytes: 0, sha256: null }
+          throw err
+        }
+      )
+    }
     const file = this.localPath(key)
     if (!fs.existsSync(file)) return { exists: false, bytes: 0, sha256: null }
     const buf = fs.readFileSync(file)
@@ -174,7 +355,8 @@ export class StorageService {
    * 记录已经打上 deleted_at、队列也作废了，这时候因为一次 unlink 失败回 500，
    * 用户会看到「删除失败」却再也删不掉（第二次进来是 404）。删不掉就留给 GC 重试。
    */
-  remove(key: string): boolean {
+  remove(key: string): boolean | Promise<boolean> {
+    if (this.isCos()) return this.cosDelete(key)
     const file = this.localPath(key)
     try {
       fs.unlinkSync(file)
@@ -192,11 +374,29 @@ export class StorageService {
    * `layers` 是 `{}`，但对象可能已经 PUT 上去了 —— 只按记录删会留下永远没人认领的孤儿。
    * 单个失败不中断（少删一层也比一层不删强），把失败 key 交回调用方记日志、留待重试。
    */
-  removeAsset(householdId: string, assetId: string, layers: any): { removed: number; failed: string[] } {
+  removeAsset(
+    householdId: string,
+    assetId: string,
+    layers: any
+  ): { removed: number; failed: string[] } | Promise<{ removed: number; failed: string[] }> {
+    const keys = LAYERS.map((layer) => layers?.[layer]?.key || this.keyOf(householdId, assetId, layer))
+    if (this.isCos()) {
+      return (async () => {
+        let removed = 0
+        const failed: string[] = []
+        for (const key of keys) {
+          try {
+            if (await this.remove(key)) removed++
+          } catch {
+            failed.push(key)
+          }
+        }
+        return { removed, failed }
+      })()
+    }
     let removed = 0
     const failed: string[] = []
-    for (const layer of LAYERS) {
-      const key = layers?.[layer]?.key || this.keyOf(householdId, assetId, layer)
+    for (const key of keys) {
       try {
         if (this.remove(key)) removed++
       } catch {

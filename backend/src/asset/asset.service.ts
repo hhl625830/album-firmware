@@ -128,7 +128,7 @@ export class AssetService {
       if (!decl) throw badRequest('INVALID_ARGUMENT', `上传记录缺少 ${layer} 层`)
 
       const key = this.storage.keyOf(householdId, assetId, layer)
-      const head = this.storage.head(key)
+      const head = await this.storage.head(key)
       if (!head.exists) throw badRequest('LAYER_MISSING', `${layer} 层对象不存在，请重新上传`)
 
       const claimed = input.etags[layer]
@@ -276,7 +276,7 @@ export class AssetService {
     )
     if (!row) throw notFound('ASSET_NOT_FOUND', '资产不存在')
     await this.commands.voidPendingForAsset(householdId, assetId)
-    const { removed, failed } = this.storage.removeAsset(householdId, assetId, row.layers)
+    const { removed, failed } = await this.storage.removeAsset(householdId, assetId, row.layers)
     for (const key of failed) {
       this.logger.warn(`对象删除失败，留待 GC：${key}`)
     }

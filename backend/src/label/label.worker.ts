@@ -96,7 +96,7 @@ export class LabelWorker {
       this.guardL0(job)
       let bytes: Buffer
       try {
-        bytes = this.storage.readByKey(job.l0_key as string)
+        bytes = await this.storage.readByKey(job.l0_key as string)
       } catch {
         throw new LabelFailure('L0_MISSING')
       }

@@ -183,7 +183,7 @@ export class OtaService {
     if (!row) throw notFound('RELEASE_NOT_FOUND', '发布记录不存在')
     if (row.yanked_at) throw conflict('RELEASE_YANKED', '该版本已撤回，不能重新发布')
 
-    const actual = this.storage.digest(row.object_key)
+    const actual = await this.storage.digest(row.object_key)
     if (!actual.exists) throw badRequest('OBJECT_MISSING', '镜像还没上传到对象存储')
     if (actual.bytes !== Number(row.size)) {
       throw badRequest(

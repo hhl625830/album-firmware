@@ -96,7 +96,7 @@ export class StorageGcService implements OnModuleInit, OnModuleDestroy {
     let objects = 0
     let deletedRows = 0
     for (const row of rows) {
-      const { removed, failed } = this.storage.removeAsset(row.household_id, row.id, row.layers)
+      const { removed, failed } = await this.storage.removeAsset(row.household_id, row.id, row.layers)
       objects += removed
       if (failed.length) {
         // 对象还在就不删记录：否则下次再也找不到这批 key，孤儿永久留在盘上
