@@ -530,6 +530,17 @@ static void port_emit(void *user, ce_signal_t sig)
         APP_LOGI(TAG, "cmd_exec", "stage=acked");
         return;
 
+    case CE_SIG_PHOTO_LOADING:
+        /* 命令要下载 L1：先把「屏上是哪张」置空，ui_model 才会重画占位。
+         * 不清这一格的话 refresh_asset_from_state 会按旧 asset 再渲染一遍旧图，
+         * 屏幕上什么都不会变 —— 等于没播报。与本地点选 show_asset() 的加载态
+         * 走同一条路径，两处行为必须一致。
+         * 注意：s_cur_asset 故意不清，它记的是 pin 账本，port_show 还要靠它解 pin。 */
+        (void)app_state_set_current_asset("");
+        ev.id = EV_PHOTO_LOADING;
+        (void)app_event_post(&ev);
+        return;
+
     case CE_SIG_PHOTO_READY:
         ev.id = EV_PHOTO_READY;
         (void)app_event_post(&ev);

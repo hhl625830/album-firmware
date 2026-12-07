@@ -359,7 +359,7 @@ int main(void)
         run_to_wait(&f, &ce, &now);
 
         t_eq_int(cmd_exec_next(&ce, 0, &sleep_ms), CE_ACT_WAIT, "1.2 空队列返回 WAIT");
-        t_eq_int(sleep_ms, (long)CE_POLL_INTERVAL_MS, "1.3 下一次轮询在 10s 后");
+        t_eq_int(sleep_ms, (long)CE_POLL_INTERVAL_MS, "1.3 下一次轮询按 CE_POLL_INTERVAL_MS 排");
         t_eq_int(cmd_exec_next(&ce, CE_POLL_INTERVAL_MS - 1, &sleep_ms), CE_ACT_WAIT, "1.4 未到点不拉");
         t_eq_int(sleep_ms, 1, "1.5 剩余 1ms");
         t_eq_int(cmd_exec_next(&ce, CE_POLL_INTERVAL_MS, &sleep_ms), CE_ACT_POLL, "1.6 到点即拉");
@@ -391,12 +391,14 @@ int main(void)
         t_eq_int((long)f.acked_gen[0], 7, "2.4 ack 带 generation");
         t_eq_str(f.shown_id, ASSET_A, "2.5 展示的是命令里的 asset");
         t_eq_int(count_signal(&f, CE_SIG_CMD_ACCEPTED), 1, "2.6 播报准入");
+        /* 真机「点一下没反应最长 12s」的修复点：要下载就必须先播报加载态 */
+        t_eq_int(count_signal(&f, CE_SIG_PHOTO_LOADING), 1, "2.6b 需要下载时播报加载态");
         t_eq_int(count_signal(&f, CE_SIG_PHOTO_READY), 1, "2.7 播报照片就绪");
         t_eq_int(count_signal(&f, CE_SIG_CMD_ACKED), 1, "2.8 播报已闭环");
         t_eq_int((long)ce.stat_acked, 1, "2.9 统计 ack 一条");
         t_eq_int((long)ce.stat_polls, 2, "2.10 排空队列只多一次 poll");
         t_eq_int((long)ce.poll_due_ms, (long)(now + CE_POLL_INTERVAL_MS),
-                 "2.11 队列空了才回到 10s 心跳");
+                 "2.11 队列空了才回到空闲心跳");
     }
 
     /* 3. 命中缓存：跳过换凭证/下载/校验 */
@@ -415,6 +417,8 @@ int main(void)
         run_to_wait(&f, &ce, &now);
         t_true(log_equals(&f, want, 4), "3.1 缓存命中只剩 poll→show→ack");
         t_eq_int(f.acked_n, 1, "3.2 命中缓存也要 ack");
+        /* 命中缓存时下载/校验整段被跳过，此时播报加载态等于让屏白闪一下占位 */
+        t_eq_int(count_signal(&f, CE_SIG_PHOTO_LOADING), 0, "3.3 命中缓存不闪占位");
     }
 
     /* 4. DUP：重投同一条，只补 ack 不重下 */
@@ -784,7 +788,8 @@ int main(void)
 
         uint32_t now = 0;
         run_to_wait(&f, &ce, &now); /* 第一次拉取，空队列 → 10s 后 */
-        t_eq_int((long)ce.poll_due_ms, 10000, "20.1 空队列 10s 后");
+        /* 不写死秒数：轮询间隔是策略参数，写死等于每调一次就修一次测试 */
+        t_eq_int((long)ce.poll_due_ms, (long)CE_POLL_INTERVAL_MS, "20.1 空队列后按空闲间隔心跳");
 
         now = 1000;
         cmd_exec_kick(&ce);

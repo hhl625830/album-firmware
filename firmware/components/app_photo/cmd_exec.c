@@ -116,6 +116,11 @@ static void on_poll(cmd_exec_t *ce, uint32_t now_ms, ce_result_t r)
                 ce->state = CE_SHOW;
                 break;
             }
+            /* 走到这里 = 这张 L1 不在缓存，接下来要换凭证 + 下载 + 校验，
+             * 真机上是 1~3 秒。期间屏幕若一直停在旧图，用户读成「点了没反应」
+             * 就会再点一次。先播报加载态，把「等待」变成「已知在进行」。
+             * 命中缓存的路径在上面直接跳 CE_SHOW，不会闪占位。 */
+            emit(ce, CE_SIG_PHOTO_LOADING);
             ce->state = CE_RESERVE;
             break;
 
