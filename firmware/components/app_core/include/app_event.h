@@ -144,8 +144,32 @@ typedef enum {
     EV_NET_CLAIM_CODE,
     EV_UI_SHOW_QR,
     EV_KEY_ACTION,
+    /* ================= v1.4 只追加：主界面左右滑动浏览已缓存照片 =================
+     * p.raw[0] = 方向：0 = 上一张（更新的一张），1 = 下一张（更旧的一张）。
+     *
+     * 为什么需要一条新事件：此前主界面（SCENE_PHOTO）在**观看态**下对任何手势都不响应
+     * （`touch_policy_swipe` 观看态一律 NONE —— 那是刻意的，防止擦屏把照片擦没了）。
+     * 于是缓存里那几百张照片在设备上根本没有入口：用户左右滑，固件收到手势却什么都不做。
+     *
+     * 发者：app_touch（观看态水平滑动，≥BROWSE_SWIPE_MIN_PX 且不明显偏竖直）。
+     * 收者：**只有 app_photo** —— 它才是缓存的读者与 current_asset 的唯一写者。
+     * 触摸层只知道「用户想往哪个方向翻」，不知道索引里有几张、当前在第几张：
+     * 那两件事要读缓存索引，而索引的主人不是 touch。
+     *
+     * 丢了会怎样：这一下滑动没反应，用户再滑一次即可，不会产生错误状态。
+     * 与 EV_UI_SELECT 的区别：那条带的是**候选表**里的总下标（检索结果，可能未缓存），
+     * 这条只是方向（缓存里已存在的照片，必定能直接上屏）。 */
+    EV_PHOTO_BROWSE,
     EV_ID_MAX
 } app_event_id_t;
+
+/**
+ * EV_PHOTO_BROWSE 的方向常量。**唯一定义在这里**：判据在 touch_policy，
+ * 消费在 app_photo，两处各写一个 0/1 字面量的话，某天改了一处就会变成
+ * 「左滑看更新的那张」—— 而它看起来完全正常，只是方向反了。
+ */
+#define APP_BROWSE_DIR_PREV 0U /* 上一张：更新的一张 */
+#define APP_BROWSE_DIR_NEXT 1U /* 下一张：更旧的一张 */
 
 #define APP_EVENT_PAYLOAD_BYTES 20
 

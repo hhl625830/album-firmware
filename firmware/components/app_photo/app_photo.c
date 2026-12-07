@@ -28,6 +28,7 @@
 
 #include "app_core.h"
 #include "app_json.h"
+#include "browse.h"
 #include "display_config.h"
 #include "slideshow.h"
 #include "app_net.h"
@@ -63,6 +64,16 @@ static char             s_cur_asset[CE_ASSET_ID_MAX]; /* 已钉住的照片，�
  * 所以回调只记账 + 叫醒 photo 任务，真正的取图在任务里做。
  */
 static volatile int16_t s_pending_select = -1;
+
+/**
+ * 待处理的「浏览缓存」请求（EV_PHOTO_BROWSE），-1 = 无。取值即方向
+ * （APP_BROWSE_DIR_*）。
+ *
+ * 与 s_pending_select 同一个理由：事件回调跑在 app_core 分发任务里，而浏览要读
+ * 缓存索引、调用 photo_show（pin/unpin + NVS 写），不能在回调里做。
+ * 用 volatile + __atomic：写者（分发任务）与读者（photo 任务）可能在不同核上。
+ */
+static volatile int16_t s_pending_browse = -1;
 
 /**
  * 解绑请求（用户在确认弹窗上点了「解除」）。
@@ -632,6 +643,60 @@ static void run_select(uint8_t index)
     show_asset(asset_id);
 }
 
+/* ------------------------------------------------- 浏览已缓存照片（左右滑） */
+
+/**
+ * 处理一次「浏览缓存」请求（EV_PHOTO_BROWSE）。
+ *
+ * 与点选的区别只有一处，但很关键：**浏览的对象必定已在缓存里**（索引只记 L1），
+ * 所以这条路径不需要 reserve / ticket / download / ack，`show_asset` 会直接命中
+ * `photo_show` 上屏 —— 滑一下的响应时间是一次 pin/unpin 加一次 NVS 写，
+ * 而不是一次 HTTP。仍然复用 show_asset 而不是直调 photo_show，是为了让「上屏」
+ * 只有一条实现：将来若上屏前要先解码/预热，两处不会走出不同行为。
+ *
+ * 下标推进全部交给纯函数 browse_step（app_photo/include/browse.h，host 上穷举过
+ * 0 张 / 1 张 / 当前不在索引 / 首尾环绕）。本函数只负责「读快照 → 取 asset → 上屏」。
+ */
+static void run_browse(uint8_t dir)
+{
+    /* s_cur_asset 是「屏上目前是哪一张」的唯一 RAM 副本（port_show 写、purge 清）；
+     * 空串表示还没上过图 —— 交给 browse_step 的「无当前」分支（NEXT→最新、PREV→最旧） */
+    const char *cur = s_cur_asset;
+
+    const size_t n = cache_index_count();
+    if (n < 2U) {
+        /* 0 张：没有可看的；1 张：滑了也换不了。都只留痕、不动屏幕 ——
+         * 此刻屏上的东西是对的，不该因为一次滑动把它打成加载态。 */
+        APP_LOGI(TAG, "browse_skip", "count=%u dir=%u", (unsigned)n, (unsigned)dir);
+        return;
+    }
+
+    const int rank = (cur[0] != '\0') ? cache_index_rank(cur) : -1;
+    const int next = browse_step((int)n, rank, dir);
+    if (next < 0) {
+        APP_LOGW(TAG, "browse_step_fail", "count=%u rank=%d dir=%u", (unsigned)n, rank, (unsigned)dir);
+        return;
+    }
+
+    char id[APP_CACHE_ID_MAX];
+    const app_err_t aerr = cache_index_asset_at((uint16_t)next, id, sizeof(id));
+    if (aerr != APP_OK) {
+        /* 刚读完 rank，索引又被淘汰改动过（另一条路径可能正在腾空间）：
+         * 这一下滑动作废。不重试 —— 用户再滑一次就拿到新的快照。 */
+        APP_LOGW(TAG, "browse_miss", "ordinal=%d count=%u err=%d", next, (unsigned)n, (int)aerr);
+        return;
+    }
+    if (cur[0] != '\0' && strcmp(id, cur) == 0) {
+        /* 只有一张有效（或索引在两次读之间变了）：屏上已经就是这张 */
+        APP_LOGI(TAG, "browse_same", "asset=%.8s", id);
+        return;
+    }
+
+    APP_LOGI(TAG, "browse_show", "dir=%u ordinal=%d count=%u cur=%.8s next=%.8s",
+             (unsigned)dir, next, (unsigned)n, cur, id);
+    show_asset(id);
+}
+
 /* ------------------------------------------------ 检索一轮：上屏 + 缩略图预取 */
 
 /**
@@ -810,6 +875,25 @@ static void on_select(const app_event_t *ev, void *ctx)
 }
 
 /**
+ * 观看态左右滑 → 记账 + 叫醒 photo 任务（真正干活在 run_browse）。
+ *
+ * 只认 len >= 1：没有载荷就不知道往哪个方向翻，猜一个方向等于替用户决定看哪张。
+ */
+static void on_browse(const app_event_t *ev, void *ctx)
+{
+    (void)ctx;
+    if (ev == NULL || ev->id != EV_PHOTO_BROWSE) {
+        return;
+    }
+    if (ev->len == 0) {
+        APP_LOGW(TAG, "browse_bad_payload", "len=0");
+        return;
+    }
+    __atomic_store_n(&s_pending_browse, (int16_t)ev->p.raw[0], __ATOMIC_RELEASE);
+    (void)app_task_notify(APP_TASK_PHOTO);
+}
+
+/**
  * 检索事件 → 攒进 inbox，由任务决定怎么用。
  *
  * 为什么不在回调里直接开工：这里跑在事件分发任务（CPU1 / prio15）上，
@@ -982,6 +1066,18 @@ static void photo_task(void *arg)
              * 放在点选之前处理，避免「点了旧一轮的第 3 格」正好撞上换轮。 */
             (void)pf_apply_inbox();
 
+            /* 浏览缓存（观看态左右滑）先于命令与点选处理：它是**纯本地**操作
+             * （对象必定已缓存），让一次翻页排在一条 HTTP 命令后面没有道理。
+             * 先取浏览、后取点选，两者同时挂起时都不会丢：点选那条留到下一拍。 */
+            const int16_t browse = __atomic_exchange_n(&s_pending_browse, -1, __ATOMIC_ACQ_REL);
+            if (browse >= 0) {
+                /* 用户手动翻页：重置轮播节拍，否则下一拍低优先级轮播会把
+                 * 刚翻到的这张覆盖掉 */
+                slideshow_tick(true);
+                run_browse((uint8_t)browse);
+                continue;
+            }
+
             /* 只在空闲时处理点选：命令执行机是单条状态机，中途插进来会把
              * 「下到一半的 Range 起点」和 ack 时序搅乱。可接受的原因是
              * 用户点选最多等当前这一步命令做完（一步 = 一次 HTTP/落盘）。 */
@@ -1091,6 +1187,11 @@ app_err_t photo_init(void)
     }
     if (app_event_subscribe(EV_UI_SELECT, on_select, NULL) != APP_OK) {
         APP_LOGW(TAG, "subscribe_fail", "event=ui_select");
+    }
+    /* 主界面左右滑浏览缓存照片。订阅者只有本域：索引与 current_asset 都在这里，
+     * 让别的域也订阅一次，就会出现「两次上屏」抢同一块帧缓冲。 */
+    if (app_event_subscribe(EV_PHOTO_BROWSE, on_browse, NULL) != APP_OK) {
+        APP_LOGW(TAG, "subscribe_fail", "event=photo_browse");
     }
     if (app_event_subscribe(EV_UI_UNBIND_CHOICE, on_unbind, NULL) != APP_OK) {
         APP_LOGW(TAG, "subscribe_fail", "event=unbind_choice");

@@ -115,6 +115,9 @@ run t_search_cand "$HERE/t_search_cand.c" "$CORE/app_search.c" "$CORE/cand_layou
 run t_cand_table "$HERE/t_cand_table.c" "$CORE/cand_table.c"
 # 触摸判据：点第几张、往哪翻 —— 体感问题，只能靠坐标穷举
 run t_touch_policy "$HERE/t_touch_policy.c" "$TOUCH/touch_policy.c" "$CORE/cand_layout.c" "$CORE/ui_geom.c"
+# 浏览缓存照片的下标推进：首尾环绕、当前不在索引、0/1 张 —— 错法都很安静
+# （环绕错 → 第一张再往右滑就没反应；count==1 也前进 → 原地打转还报「换了一张」）
+run t_browse     "$HERE/t_browse.c"
 # 角标/横条几何：与 touch 命中同源。交集错了的表现是「点第 5 张照片，麦克风被静音了」
 run t_ui_geom  "$HERE/t_ui_geom.c"  "$CORE/ui_geom.c" "$CORE/cand_layout.c"
 # 配对键盘：少一个数字键 = 含它的码永远输不进去，而这件事发生在拆箱第一天

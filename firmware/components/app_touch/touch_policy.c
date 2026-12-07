@@ -110,3 +110,28 @@ uint8_t touch_policy_confirm(int16_t screen_w, int16_t screen_h, int16_t x, int1
 {
     return (uint8_t)ui_confirm_hit(screen_w, screen_h, x, y);
 }
+
+int swipe_to_browse(int16_t dx, int16_t dy, bool selecting)
+{
+    /* 选择态：左右滑归候选条翻页（touch_policy_swipe）。两条判据同时成立的话，
+     * 用户一次滑动会既翻页又换照片 —— 屏上内容连着变两次，看起来像卡了。 */
+    if (selecting) {
+        return -1;
+    }
+
+    /* 用 int32 再做绝对值和比较：int16 的 -(-32768) 会溢出 */
+    const int32_t adx = (dx < 0) ? -(int32_t)dx : (int32_t)dx;
+    const int32_t ady = (dy < 0) ? -(int32_t)dy : (int32_t)dy;
+
+    if (adx < (int32_t)BROWSE_SWIPE_MIN_PX) {
+        return -1; /* 太短：手指抖动，不是翻照片 */
+    }
+    /* 与翻页判据同一个比例（2*|dy| 与 |dx| 比，而不是 |dy| 与 |dx| 比）：
+     * 45° 附近来回跳的边界上不会出现「有时翻有时不翻」。 */
+    if (2 * ady > adx) {
+        return -1; /* 明显偏竖直：这张屏幕上没有竖向浏览，别抢 */
+    }
+
+    /* 内容向左走 = 看更旧的一张：左滑（dx<0）→ 下一张 */
+    return (dx < 0) ? (int)APP_BROWSE_DIR_NEXT : (int)APP_BROWSE_DIR_PREV;
+}

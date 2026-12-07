@@ -13,6 +13,7 @@
 #include <stdbool.h>
 #include <stdint.h>
 
+#include "app_event.h" /* APP_BROWSE_DIR_*：EV_PHOTO_BROWSE 的方向语义 */
 #include "cand_layout.h"
 #include "ui_geom.h"   /* ui_confirm_hit_t：确认弹窗的命中结果类型由几何层定义 */
 
@@ -124,6 +125,31 @@ touch_hold_t touch_policy_hold(uint32_t hold_ms,
  * 「这个坐标意味着什么」，不自己判断按钮在哪儿。
  */
 uint8_t touch_policy_confirm(int16_t screen_w, int16_t screen_h, int16_t x, int16_t y);
+
+/* -------------------------------------------------------------------------
+ * 观看态左右滑 = 浏览已缓存的照片
+ *
+ * 上一节的 touch_policy_swipe 是**选择态**的翻页（翻候选条），观看态一律 NONE ——
+ * 那条规则没有变，也不该变（擦屏不该换掉照片）。但「观看态什么都不做」带来的后果是：
+ * 缓存里的照片在设备上彻底没有入口，用户滑十几次屏幕也纹丝不动。
+ *
+ * 所以把「观看态的左右滑」定义成另一个手势：浏览缓存。它是**独立的判据函数**，
+ * 不是给 touch_policy_swipe 加分支 —— 两个手势的语义、起点约束、后果完全不同
+ * （一个翻候选页、一个换正在看的照片），塞进同一个返回值里迟早有一处判错。
+ *
+ * 判据：
+ *   - 选择态（selecting == true）一律不成立：那时左右滑归候选条翻页，
+ *     两条判据同时成立会让一次滑动换两次内容；
+ *   - 水平位移 ≥ BROWSE_SWIPE_MIN_PX（48px，与翻页门槛同值：人手一次有效滑动的
+ *     下限，低于它的是抖动）；
+ *   - 竖直分量不超过水平的一半（2*|dy| > |dx| 就否定）：斜着划多半是想点别处。
+ *
+ * 返回：APP_BROWSE_DIR_* 之一；不成立返回 -1。方向与「内容向左走 = 看更旧的」一致：
+ *   左滑（dx < 0）→ 下一张（更旧）；右滑 → 上一张（更新）。
+ */
+#define BROWSE_SWIPE_MIN_PX 48
+
+int swipe_to_browse(int16_t dx, int16_t dy, bool selecting);
 
 #ifdef __cplusplus
 }

@@ -116,6 +116,34 @@ int cache_index_oldest_unpinned(uint64_t *out_used_at);
 int cache_index_evict_plan(uint32_t need_bytes, uint32_t need_items,
                            char (*ids)[APP_CACHE_ID_MAX], size_t max_ids);
 
+/* ---------------------------------------------------------------------------
+ * 浏览快照（只读，主界面左右滑动切换照片用）
+ *
+ * 索引此前只暴露 find / pin / stats，没有任何「遍历」能力 —— 于是「缓存里有 300 张、
+ * 屏上只看得到 1 张」这件事在代码层是无解的：谁也说不清第 2 张是哪个 asset。
+ * 这一组三个函数给的就是「按时间排好的那一列照片」，仍然只读、仍然由索引自己
+ * 回答（缓存的唯一主人不变）。
+ *
+ * 顺序 = **used_at 倒序（最新在前）**，并列时按 asset_id 升序。
+ * rank 与 asset_at 必须用同一个比较器，否则「第几个」和「第一个是谁」会互相矛盾，
+ * 表现为「滑一下跳过了两张」或「滑回原地」。
+ *
+ * 成本：rank 是 O(n)；asset_at 是 O(n·ordinal)。选择器的理由见 .c 里的说明 ——
+ * 每次滑动只调用一两次、photo 任务是串行的非实时路径，而 n 被预算上限压到 2000，
+ * 换来的是「不需要为排序另开一块缓冲」（128KB 索引已经是从 PSRAM 抠出来的）。
+ * 条目总数直接用上面的 cache_index_count()（本组不重复声明：同一符号两处原型，
+ * 返回类型一旦不一致就是编译期错误，这类错没有任何运行期价值）。
+ * ------------------------------------------------------------------------- */
+
+/** asset 在浏览顺序里的位次（0 = 最新）；未 attach / 不在索引里返回 -1 */
+int cache_index_rank(const char *asset_id);
+
+/**
+ * 浏览顺序里第 `ordinal` 位（0 = 最新）的 asset_id 写进 out。
+ * ordinal 越界返回 APP_ERR_NOT_FOUND，out 保持不动（不写半截字符串）。
+ */
+app_err_t cache_index_asset_at(uint16_t ordinal, char *out, size_t cap);
+
 #ifdef __cplusplus
 }
 #endif

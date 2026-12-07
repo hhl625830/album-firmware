@@ -226,5 +226,35 @@ int main(void)
                  UI_CONFIRM_HIT_NONE, "屏幕左上角 → 不命中");
     }
 
+    /* ================= 观看态左右滑 = 浏览缓存照片 =================
+     * 现场表现：用户在照片页滑了十几次，固件每场都收到手势（act=0 strip=0 sel=0），
+     * 屏幕纹丝不动 —— 观看态的滑动判据返回 NONE，缓存里的照片没有任何入口。
+     * 这条判据的门槛/朝向必须和「翻候选页」严格分开测：两者共用阈值但语义不同，
+     * 合在一起写就会在「选择态还该不该换照片」上悄悄判错。 */
+    {
+        /* 现场实测的一对坐标：x0=508 y0=317 x1=360 y1=343 → dx=-148 dy=26 左滑 */
+        t_eq_int(swipe_to_browse(-148, 26, false), APP_BROWSE_DIR_NEXT, "实测左滑 → 下一张（更旧）");
+        t_eq_int(swipe_to_browse(148, -26, false), APP_BROWSE_DIR_PREV, "右滑 → 上一张（更新）");
+
+        /* 选择态：左右滑归候选条翻页，不能同时换照片 */
+        t_eq_int(swipe_to_browse(-148, 26, true), -1, "选择态不判浏览");
+        t_eq_int(swipe_to_browse(148, 0, true), -1, "选择态右滑也不判浏览");
+
+        /* 门槛：48px 含在内，47px 不成立（手指抖动） */
+        t_eq_int(swipe_to_browse(-BROWSE_SWIPE_MIN_PX, 0, false), APP_BROWSE_DIR_NEXT,
+                 "恰好 48px 算滑动（门槛含在内）");
+        t_eq_int(swipe_to_browse(-(BROWSE_SWIPE_MIN_PX - 1), 0, false), -1, "47px 不成立");
+        t_eq_int(swipe_to_browse(0, 0, false), -1, "没有位移不成立（那是点击）");
+
+        /* 朝向：明显偏竖直不成立；45° 边界按「水平分量是否占优」一刀切 */
+        t_eq_int(swipe_to_browse(-40, 200, false), -1, "竖向滑动不判浏览");
+        t_eq_int(swipe_to_browse(-100, 51, false), -1, "2*|dy| 超过 |dx| 不判浏览");
+        t_eq_int(swipe_to_browse(-100, 49, false), APP_BROWSE_DIR_NEXT, "刚过一半仍算水平");
+
+        /* int16 极值不溢出：abs(-32768) 在 int16 里是 UB，实现必须先升到 int32 */
+        t_eq_int(swipe_to_browse(INT16_MIN, 0, false), APP_BROWSE_DIR_NEXT, "dx=INT16_MIN → NEXT 且不溢出");
+        t_eq_int(swipe_to_browse(INT16_MAX, 0, false), APP_BROWSE_DIR_PREV, "dx=INT16_MAX 正常");
+    }
+
     return t_summary();
 }

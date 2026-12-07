@@ -198,6 +198,37 @@ app_err_t touch_handle_gesture(int16_t x0, int16_t y0, int16_t x1, int16_t y1)
      * 否则「条子看不见却点得中」—— 用户点一下照片底部就静悄悄换了张图。 */
     const bool selecting = app_cand_selecting();
 
+    /*
+     * 观看态左右滑 = 浏览缓存里的照片（EV_PHOTO_BROWSE）。
+     *
+     * 为什么判在这里、判在 tap 之前：这场手势在观看态**不可能**同时是点击
+     * （判据门槛 48px 与水平朝向，点击的位移只有几个像素）。而观看态此前对滑动
+     * 完全不响应，于是缓存里那几百张照片在设备上没有入口 —— 用户滑十几次，
+     * 固件每场手势都收到、每次都返回 NONE，屏幕上纹丝不动。
+     *
+     * 只发方向不发下标：索引里有哪些照片、当前在第几张，都属于 storage / photo 域，
+     * 触摸层不该去读缓存索引（读缓存的主人是 app_photo）。
+     */
+    const int browse_dir = swipe_to_browse((int16_t)(x1 - x0), (int16_t)(y1 - y0), selecting);
+    if (browse_dir >= 0) {
+        app_event_t ev = {0};
+        ev.id  = EV_PHOTO_BROWSE;
+        ev.len = 1;
+        ev.p.raw[0] = (uint8_t)browse_dir;
+        const app_err_t err = app_event_post(&ev);
+        /* 这条日志是「滑动到底有没有被认出来」的唯一证据：
+         * 之前现场只有 act=0 strip=0 sel=0 的 gesture 行，看不出手势是被判掉了
+         * 还是根本没收到。msg 里带 dx/dy，能直接对上门槛与朝向。 */
+        APP_LOGI(TAG, "browse_swipe", "dx=%d dy=%d dir=%d err=%d",
+                 (int)(x1 - x0), (int)(y1 - y0), browse_dir, (int)err);
+        if (err != APP_OK) {
+            /* 总线满：这一下滑动丢了。不重试 —— 用户再滑一次即可，
+             * 在这里重试等于把 LVGL 任务拖成阻塞路径。 */
+            APP_LOGW(TAG, "browse_dropped", "dir=%d", browse_dir);
+        }
+        return APP_OK;
+    }
+
     /* 先判滑，不成再判点：翻页门槛（≥48px 且偏水平）比点选严得多，
      * 两条判据不会同时成立，顺序只影响可读性不影响结果。 */
     touch_action_t a = touch_policy_swipe(&s, selecting, x0, y0, x1, y1);

@@ -238,6 +238,87 @@ static void test_oldest(void)
     t_eq_int(cache_index_oldest_unpinned(NULL), cache_index_find("new"), "8.6 输出指针可为空");
 }
 
+/**
+ * 浏览快照：主界面左右滑时，「第几张是谁」必须与「这张是第几张」完全一致。
+ *
+ * 这两件事分别由 asset_at 和 rank 回答。它们算错的方式都很安静：
+ *   - 顺序反了 → 往右滑看到的是更**新**的照片（看起来正常，只是相册倒着翻）；
+ *   - 两者的并列处理不一致 → 滑一下跳过两张，或滑回原地；
+ *   - asset_at 越界写半截字符串 → 下一个上屏的 asset_id 是垃圾，photo_show 报
+ *     NOT_CACHED，屏上停住不动。
+ */
+static void test_browse_snapshot(void)
+{
+    attach();
+    char id[APP_CACHE_ID_MAX];
+
+    /* 空表：位次查不到，取第 0 位也不存在 */
+    t_eq_int(cache_index_rank("a-1"), -1, "9.1 空表位次为 -1");
+    t_eq_int(cache_index_asset_at(0, id, sizeof(id)), APP_ERR_NOT_FOUND, "9.2 空表取第 0 位失败");
+
+    /* 三张，时间键 100 < 200 < 300 → 浏览顺序（最新在前）= mid? 注意命名：按 used_at 排 */
+    (void)cache_index_admit_at("oldest", 10, 100);
+    (void)cache_index_admit_at("newest", 10, 300);
+    (void)cache_index_admit_at("middle", 10, 200);
+
+    t_eq_int(cache_index_rank("newest"), 0, "9.3 最新的一张位次 0");
+    t_eq_int(cache_index_rank("middle"), 1, "9.4 中间那张位次 1");
+    t_eq_int(cache_index_rank("oldest"), 2, "9.5 最旧的一张位次 2");
+    t_eq_int(cache_index_rank("nope"), -1, "9.6 不在索引里位次 -1");
+    t_eq_int(cache_index_rank(NULL), -1, "9.7 NULL 位次 -1");
+
+    t_eq_int(cache_index_asset_at(0, id, sizeof(id)), APP_OK, "9.8 取第 0 位成功");
+    t_eq_str(id, "newest", "9.9 第 0 位是最新的");
+    t_eq_int(cache_index_asset_at(1, id, sizeof(id)), APP_OK, "9.10 取第 1 位成功");
+    t_eq_str(id, "middle", "9.11 第 1 位是中间那张");
+    t_eq_int(cache_index_asset_at(2, id, sizeof(id)), APP_OK, "9.12 取第 2 位成功");
+    t_eq_str(id, "oldest", "9.13 第 2 位是最旧的");
+
+    /* 越界：不许写半截字符串（屏上会拿它去 photo_show） */
+    id[0] = 'X';
+    id[1] = '\0';
+    t_eq_int(cache_index_asset_at(3, id, sizeof(id)), APP_ERR_NOT_FOUND, "9.14 越界返回 NOT_FOUND");
+    t_eq_str(id, "X", "9.15 越界时不写出参");
+    t_eq_int(cache_index_asset_at(0, NULL, sizeof(id)), APP_ERR_INVALID_ARG, "9.16 NULL 出参拒绝");
+    t_eq_int(cache_index_asset_at(0, id, 0), APP_ERR_INVALID_ARG, "9.17 容量 0 拒绝");
+
+    /* rank 与 asset_at 必须自洽：对每个位次取出来再查位次，应回到原位次。
+     * 这条同时钉住了并列处理 —— 两处若用不同的次级键，这里立刻不同。 */
+    for (uint16_t k = 0; k < 3; k++) {
+        char got[APP_CACHE_ID_MAX];
+        t_eq_int(cache_index_asset_at(k, got, sizeof(got)), APP_OK, "9.18 asset_at 往返");
+        t_eq_int(cache_index_rank(got), (long)k, "9.19 rank(asset_at(k)) == k");
+    }
+
+    /* 并列（used_at 相同）：按 asset_id 升序，保证位次稳定、与槽位顺序无关。
+     * 用槽位下标当次级键的话，淘汰后新图入住同一格，同一张照片的位次会突变。 */
+    attach();
+    (void)cache_index_admit_at("bb", 10, 500);
+    (void)cache_index_admit_at("aa", 10, 500);
+    (void)cache_index_admit_at("cc", 10, 500);
+    t_eq_int(cache_index_asset_at(0, id, sizeof(id)), APP_OK, "9.20 并列也可取");
+    t_eq_str(id, "aa", "9.21 并列按 asset_id 升序：第 0 位是 aa");
+    t_eq_int(cache_index_asset_at(2, id, sizeof(id)), APP_OK, "9.22 并列取末位");
+    t_eq_str(id, "cc", "9.23 并列末位是 cc");
+    t_eq_int(cache_index_rank("aa"), 0, "9.24 并列时 rank 与 asset_at 一致");
+    t_eq_int(cache_index_rank("cc"), 2, "9.25 并列末位 rank 一致");
+
+    /* 被淘汰掉的条目不该出现在快照里（否则滑到一张已经删掉的图） */
+    t_eq_int(cache_index_drop("aa"), APP_OK, "9.26 淘汰一张");
+    t_eq_int(cache_index_asset_at(0, id, sizeof(id)), APP_OK, "9.27 淘汰后仍可取");
+    t_eq_str(id, "bb", "9.28 被淘汰的不会出现在快照里");
+
+    /* pin 不改变浏览顺序：正在看的那张不该因为被 pin 就跳到最前 */
+    attach();
+    (void)cache_index_admit_at("p1", 10, 100);
+    (void)cache_index_admit_at("p2", 10, 200);
+    (void)cache_index_pin("p1", true);
+    t_eq_int(cache_index_rank("p2"), 0, "9.29 pin 不影响位次（更新的仍在最前）");
+    t_eq_int(cache_index_rank("p1"), 1, "9.30 被 pin 的仍在原位次");
+    /* 未 attach 的分支由 test_attach() 在文件开头覆盖（那里还没有 attach 过），
+     * 这里不再造一次 —— attach(NULL,0) 只是返回 INVALID_ARG，并不会真的解绑。 */
+}
+
 int main(void)
 {
     t_begin("cache_index");
@@ -250,5 +331,6 @@ int main(void)
     test_capacity_and_drop();
     test_thresholds();
     test_oldest();
+    test_browse_snapshot();
     return t_summary();
 }

@@ -86,6 +86,24 @@ app_err_t cache_purge_household(void);
 
 app_err_t cache_stats(uint16_t *count, uint32_t *bytes, uint32_t *free_bytes);
 
+/* ---------------------------------------------------------------------------
+ * 浏览缓存照片（主界面左右滑动）需要的只读索引快照 —— 由 cache_index 提供：
+ *     cache_index_count()
+ *     cache_index_asset_at(ordinal, out, cap)   按 used_at 倒序的第 ordinal 位
+ *     cache_index_rank(asset_id)                该 asset 的位次（0 = 最新）
+ *
+ * 声明放在 cache_index.h 而不是这里，是本组件既有的分工：本头文件只导出
+ * 「文件/挂载/淘汰」这层门面，索引的形状与查询在 cache_index.h。这里再写一遍
+ * 同一个符号的原型只有坏处 —— `cache_index_count` 已经在 cache_index.h 以
+ * `size_t` 声明，两处返回类型一旦不一致就是编译期错误（而 app_photo 同时包含两个头）。
+ *
+ * 三条不变量（与索引其它接口一致，调用方必须当契约看）：
+ *   1. 只读：快照不改 used_at、不动 pin、不产生淘汰；
+ *   2. 索引只记 L1（APP_CACHE_LAYER_L1），所以「能浏览到的」== 「能直接上屏的」，
+ *      浏览不需要任何下载；
+ *   3. 已解钉/被淘汰的条目不会出现 —— 快照永远与「文件真的在」一致。
+ * ------------------------------------------------------------------------- */
+
 #ifdef __cplusplus
 }
 #endif

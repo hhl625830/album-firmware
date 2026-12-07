@@ -234,6 +234,93 @@ uint32_t cache_index_pinned_bytes(void)
     return sum;
 }
 
+/* ------------------------------------------------------- 浏览快照（只读） */
+
+/**
+ * 浏览顺序的严格弱序：used_at 倒序（最新在前），并列时 asset_id 升序。
+ *
+ * 并列绝不能用「槽位下标」当次级键：槽位会被重复利用（淘汰后新图入住同一格），
+ * 于是同一张照片的位次会在一次淘汰之后突然改变 —— 表现是「滑一下跳过了两张」，
+ * 而且只在缓存满了以后才出现。用 asset_id 是稳定的：只取决于照片本身。
+ */
+static bool browse_before(const cache_index_entry_t *a, const cache_index_entry_t *b)
+{
+    if (a->used_at != b->used_at) {
+        return a->used_at > b->used_at;
+    }
+    return strcmp(a->asset_id, b->asset_id) < 0;
+}
+
+int cache_index_rank(const char *asset_id)
+{
+    if (!ready() || !id_valid(asset_id)) {
+        return -1;
+    }
+    const int self = cache_index_find(asset_id);
+    if (self < 0) {
+        return -1;
+    }
+    /* 位次 = 严格排在它前面的条目数。O(n) 单趟，不构造任何中间结构 ——
+     * 这个函数每次滑动只调一次，而中间结构（排序副本）要 80KB，放不下。 */
+    int rank = 0;
+    for (size_t i = 0; i < s_cap; i++) {
+        const cache_index_entry_t *e = &s_slots[i];
+        if (!e->used || (int)i == self) {
+            continue;
+        }
+        if (browse_before(e, &s_slots[self])) {
+            rank++;
+        }
+    }
+    return rank;
+}
+
+/**
+ * 第 ordinal 位（0 = 最新）。
+ *
+ * 用「逐趟取下一个更大的元素」的选择法，而不是先排序再取：排序要一份 n 条的副本
+ * （2000 × 64B ≈ 128KB，正是索引本身从 PSRAM 抠出来的量），为一次滑动不值得。
+ * 代价是 O(n·ordinal)：ordinal 是**当前照片的位次 ±1**，用户滑到很深处才会到千位，
+ * 而那一次多花十几毫秒在 photo 任务的串行路径上完全可接受（屏幕此刻显示着上一张）。
+ */
+app_err_t cache_index_asset_at(uint16_t ordinal, char *out, size_t cap)
+{
+    if (!ready()) {
+        return APP_ERR_INVALID_STATE;
+    }
+    if (out == NULL || cap == 0U) {
+        return APP_ERR_INVALID_ARG;
+    }
+
+    const cache_index_entry_t *prev = NULL; /* 上一趟选出的元素，下一趟必须严格排在它之后 */
+    for (uint32_t k = 0; k <= (uint32_t)ordinal; k++) {
+        const cache_index_entry_t *best = NULL;
+        for (size_t i = 0; i < s_cap; i++) {
+            const cache_index_entry_t *e = &s_slots[i];
+            if (!e->used) {
+                continue;
+            }
+            if (prev != NULL && !browse_before(prev, e)) {
+                continue; /* 不比上一趟的更大 → 已经用过了 */
+            }
+            if (best == NULL || browse_before(e, best)) {
+                best = e;
+            }
+        }
+        if (best == NULL) {
+            return APP_ERR_NOT_FOUND; /* ordinal 越界：不写半截字符串 */
+        }
+        prev = best;
+    }
+
+    const size_t need = strlen(prev->asset_id) + 1U;
+    if (need > cap) {
+        return APP_ERR_INVALID_ARG;
+    }
+    memcpy(out, prev->asset_id, need);
+    return APP_OK;
+}
+
 int cache_index_oldest_unpinned(uint64_t *out_used_at)
 {
     if (!ready()) {
