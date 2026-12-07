@@ -974,6 +974,40 @@ app_err_t net_ensure_token(void)
     return now_fresh ? APP_OK : rotate_token();
 }
 
+/**
+ * 锁内拷贝当前令牌快照；刻意不调用 net_ensure_token()：
+ * 「取一份密码」不该隐式变成一次阻塞数秒的 HTTP 续期。调用方先显式确保有票。
+ * 空 token 返回 APP_ERR_AUTH，让 MQTT 客户端把「没票」当成正常的退避重试条件。
+ */
+app_err_t net_token_copy(char *out, size_t cap)
+{
+    if (out == NULL || cap == 0U) {
+        return APP_ERR_INVALID_ARG;
+    }
+    if (s_lock == NULL) {
+        return APP_ERR_INVALID_STATE;
+    }
+    if (xSemaphoreTake(s_lock, pdMS_TO_TICKS(2000)) != pdTRUE) {
+        return APP_ERR_BUSY;
+    }
+
+    app_err_t out_err;
+    if (s_cred.token[0] == '\0') {
+        out_err = APP_ERR_AUTH;
+    } else {
+        const size_t len = strlen(s_cred.token);
+        if (len >= cap) {
+            out_err = APP_ERR_NO_MEM;
+        } else {
+            memcpy(out, s_cred.token, len + 1U);
+            out_err = APP_OK;
+        }
+    }
+
+    (void)xSemaphoreGive(s_lock);
+    return out_err;
+}
+
 /* --------------------------------------------------------------- 配对 */
 
 app_err_t net_claim(const char *code, const char *name, pair_result_t *out_result)

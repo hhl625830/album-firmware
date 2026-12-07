@@ -1,4 +1,14 @@
 dependencies:
+  espressif/mqtt:
+    component_hash: fb18bc3b65aa8c94693a9811ffc322cca8a65d92d5ec84983d3e385080e3969c
+    dependencies:
+    - name: idf
+      require: private
+      version: '>=5.3'
+    source:
+      registry_url: https://components.espressif.com/
+      type: service
+    version: 1.1.0
   espressif/button:
     component_hash: 26345e8700d3c6435925f9a8f246d224f9c1b99f937c243fe400844eec514b4a
     dependencies:
@@ -397,6 +407,7 @@ dependencies:
       type: service
     version: 9.6.0~1
 direct_dependencies:
+- espressif/mqtt
 - espressif/esp-sr
 - espressif/esp_board_manager
 - espressif/esp_lcd_touch_gt1151
@@ -404,6 +415,6 @@ direct_dependencies:
 - espressif/esp_new_jpeg
 - idf
 - lvgl/lvgl
-manifest_hash: fca9d775975c8830a79ff7d9d95fe449688ef851160681f521ecf25ec512b023
+manifest_hash: 7ed29c854afea0c9c0a64de32bc78dd337c625f8f58c35157462712ba0ebc093
 target: esp32s31
 version: 3.0.0

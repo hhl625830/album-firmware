@@ -100,6 +100,9 @@ run t_cmd_gate  "$HERE/t_cmd_gate.c" "$CORE/cmd_gate.c"
 run t_net_retry "$HERE/t_net_retry.c" "$NET/net_retry.c"
 # HTTP 槽位判据：任务串线 / 代际失效 / Range 残留，现场极难复现，纯逻辑穷举
 run t_http_slot "$HERE/t_http_slot.c" "$NET/http_slot.c"
+# MQTT broker 地址派生：从 base_url 取 host + 固定 1883，错了加速器名存实亡。
+# -DAPP_MQTT_HOST_ONLY 让 app_mqtt.c 只编纯函数半部，不拉进 esp-mqtt / FreeRTOS。
+run t_mqtt_url "$HERE/t_mqtt_url.c" "$MQTT/app_mqtt.c" -DAPP_MQTT_HOST_ONLY
 # Wi-Fi PS 判据：配网 APSTA 误开 modem sleep 会让手机连不上热点，纯逻辑穷举
 run t_wifi_ps "$HERE/t_wifi_ps_policy.c" "$NET/wifi_ps_policy.c"
 run t_pair_flow "$HERE/t_pair_flow.c" "$NET/pair_flow.c" "$CORE/app_json.c" "$CORE/app_pair_text.c"

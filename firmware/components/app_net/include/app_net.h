@@ -200,6 +200,20 @@ app_err_t net_status(net_status_t *out);
  */
 app_err_t net_ensure_token(void);
 
+/**
+ * 把当前设备令牌拷一份到调用方缓冲（**锁内** memcpy，不触发任何 HTTP）。
+ *
+ * 与 net_ensure_token() 的分工：M2 的 MQTT 客户端需要在自己的任务里把令牌作为
+ * CONNECT password 交给 esp-mqtt（它会在内部长期持有这份字符串）。若在这里隐式
+ * 调用 net_ensure_token()，就会让「取一份密码快照」变成一次可能阻塞数秒的 HTTP
+ * 往返，且会把续期逻辑藏进一个看似无害的 getter —— 因此对调用方的约定是：
+ *   **先显式 net_ensure_token() 确认有票，再 net_token_copy() 取快照。**
+ *
+ * 空 token 返回 APP_ERR_AUTH（调用方据此跳过本轮连接、按退避重试）；
+ * 缓冲不足返回 APP_ERR_NO_MEM；拿不到 s_cred 锁返回 APP_ERR_BUSY。
+ */
+app_err_t net_token_copy(char *out, size_t cap);
+
 /** 强制丢弃当前令牌（401 后调用），下次请求会自动换新 */
 void net_invalidate_token(void);
 
