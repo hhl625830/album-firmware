@@ -1,0 +1,29 @@
+# 构建上下文是仓库根，这份白/黑名单决定往 Docker daemon 传多少东西。
+#
+# firmware/ 必须排除：里面有 LVGL 的 managed_components，几万个文件。
+# 不排除的话在 NAS 上 build 会先花十几分钟只做「传上下文」这一件事，
+# 而镜像里一个固件文件都用不到。
+
+firmware/
+docs/
+ai-service/
+miniprogram/
+scripts/
+
+**/node_modules
+**/dist
+**/var
+**/.git
+**/.DS_Store
+**/*.log
+**/.env
+**/.env.*
+!**/.env.example
+
+# 反向放行：镜像里真正需要的东西（.dockerignore 的排除优先于放行，
+# 所以这里只是显式标注，避免以后有人把上面几条改成通配后误伤）
+!backend/package.json
+!backend/package-lock.json
+!backend/tsconfig.json
+!backend/src/**
+!infra/migrations/**

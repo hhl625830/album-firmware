@@ -1,0 +1,106 @@
+# docker-compose.nas.yml — 后端整套落在 NAS / 单机服务器上
+#
+# 与同目录 docker-compose.yml 的区别：那份只起「本机开发用的依赖服务」，
+# 这份是**完整部署**（后端容器 + Postgres + 可选 ai-service），带重启策略、
+# 健康检查、数据卷落盘。
+#
+# 用法（**必须在本目录执行**，compose 的 .env 插值只认当前工作目录）：
+#   cd infra/compose
+#   cp .env.example .env              # 然后按里面的注释填
+#   docker compose -f docker-compose.nas.yml up -d --build
+#   curl http://127.0.0.1:8000/healthz
+#
+# 为什么配置文件就叫 `.env` 而不是别的名字：
+#   compose 文件里 `${POSTGRES_PASSWORD}` 这类插值**只读**项目目录下的 `.env`
+#   或 shell 环境变量，`env_file:` 指定的文件不参与插值。
+#   两处用同一个文件，才不会出现「容器里密码是 A、连接串里是 B」。
+#
+# 数据落在 ./data/ 下（pgdata / objects），跟着这个 compose 目录走。
+# 备份只需停服后打包 ./data，或对 pgdata 做 pg_dump。
+
+name: album
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: album-postgres
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: album
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?缺少 POSTGRES_PASSWORD，请在 infra/compose/.env 里设置}
+      POSTGRES_DB: album
+      TZ: Asia/Shanghai
+    volumes:
+      - ./data/pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ['CMD-SHELL', 'pg_isready -U album -d album']
+      interval: 10s
+      timeout: 3s
+      retries: 10
+    # 刻意不映射端口：数据库只在 album-net 内可达，NAS 所在局域网也连不进来
+    expose:
+      - '5432'
+
+  backend:
+    build:
+      context: ../..
+      dockerfile: backend/Dockerfile
+      args:
+        # 国内网络建议改成 https://registry.npmmirror.com
+        NPM_REGISTRY: ${NPM_REGISTRY:-https://registry.npmjs.org}
+    image: album-backend:latest
+    container_name: album-backend
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    env_file:
+      - ./.env
+    environment:
+      NODE_ENV: production
+      DB_DRIVER: postgres
+      # 库在同一 compose 网络里的服务名，不用 127.0.0.1
+      DATABASE_URL: postgres://album:${POSTGRES_PASSWORD}@postgres:5432/album
+      MIGRATIONS_DIR: /app/infra/migrations
+    ports:
+      # 左边是 NAS 上的端口。要换 8080 之类只改左边
+      - '8000:8000'
+    volumes:
+      # 照片三层派生副本（L0/L1/L2）落在这里，也是 /dev/storage 的实际落盘点
+      - ./data/objects:/app/backend/var/objects
+    # 镜像默认以 root 跑。家用 NAS 是单租户，bind mount 的宿主机目录属主不可控，
+    # 用 1000:1000 会直接因 EACCES 起不来。若要收紧，先在宿主机
+    # `chown -R 1000:1000 data/objects` 再放开下面两行。
+    # user: '1000:1000'
+    healthcheck:
+      test:
+        [
+          'CMD-SHELL',
+          'node -e "fetch(\"http://127.0.0.1:8000/healthz\").then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"'
+        ]
+      interval: 15s
+      timeout: 4s
+      retries: 4
+      start_period: 30s
+
+  # 语音识别 / VLM 打标 / 向量检索。只有后端 ASR_MODE=http 或 INDEX_MODE=real 才需要。
+  #   docker compose -f docker-compose.nas.yml --profile ai up -d
+  ai-service:
+    profiles: ['ai']
+    build:
+      context: ../../ai-service
+    container_name: album-ai-service
+    restart: unless-stopped
+    environment:
+      TZ: Asia/Shanghai
+      ASR_PROVIDER: ${ASR_PROVIDER:-mock}
+      ASR_BASE_URL: ${ASR_BASE_URL:-}
+      ASR_API_KEY: ${ASR_API_KEY:-}
+      ASR_MODEL: ${ASR_MODEL:-whisper-1}
+      ASR_TIMEOUT_MS: ${ASR_TIMEOUT_MS:-2500}
+    env_file:
+      - ./.env
+    expose:
+      - '8100'
+    # 不映射端口：只给 backend 用。需要在 Mac 上直连调试时再临时加 ports
+
