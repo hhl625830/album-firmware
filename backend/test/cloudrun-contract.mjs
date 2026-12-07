@@ -123,3 +123,46 @@ test('4. container_path 中 key 含 / 与 + 时编码正确且能还原', () => 
     )
   })
 })
+
+/** 从绝对 URL 或容器相对路径里取 exp */
+function expOf(url) {
+  return Number(new URL(url).searchParams.get('exp'))
+}
+
+test('5. 假时钟：临近到期的换票必须重签，票面剩余与 expires_in 对齐', () => {
+  withEnv(BASE_ENV, () => {
+    const realNow = Date.now
+    let now = 1800000000000
+    try {
+      Date.now = () => now
+      const storage = new StorageService()
+      const key = 'h/ttl/asset/L0.jpg'
+      const ttlS = 900
+      const base = 'https://demo.ap-shanghai.run.tcloudbase.com'
+
+      // t0：同一张票的 url / container_path 必须同源
+      const first = storage.presignPut(key, 'image/jpeg', ttlS)
+      const exp1 = expOf(first)
+      assert.equal(exp1, now + ttlS * 1000)
+      assert.equal(first, base + storage.presignPutPath(key, 'image/jpeg', ttlS))
+
+      // t+895s：key 不变（换票/续传），但旧票只剩 5s —— 必须重签
+      now += 895_000
+      const second = storage.presignPut(key, 'image/jpeg', ttlS)
+      const exp2 = expOf(second)
+      assert.notEqual(exp2, exp1, '临近到期的换票不能沿用旧 exp')
+      assert.equal(exp2, now + ttlS * 1000)
+      assert.equal(exp2 - now, ttlS * 1000, '剩余时间必须等于票面 expires_in×1000')
+
+      // 重签后这一次的 url / path 仍然同源，sig 对应新 exp
+      const path2 = storage.presignPutPath(key, 'image/jpeg', ttlS)
+      assert.equal(second, base + path2)
+      assert.equal(
+        new URL(second).searchParams.get('sig'),
+        sign('put', key, exp2, 'image/jpeg')
+      )
+    } finally {
+      Date.now = realNow
+    }
+  })
+})

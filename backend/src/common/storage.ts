@@ -104,7 +104,7 @@ export class StorageService {
   private cosBucket = ''
   private cosRegion = ''
   /** 同一把票只算一次 exp/sig：presignPut() 与 presignPutPath() 必须逐字节一致 */
-  private putCache = new Map<string, { exp: number; sig: string }>()
+  private putCache = new Map<string, { exp: number; sig: string; issuedAt: number }>()
 
   mode(): string {
     const m = process.env.STORAGE_DRIVER || 'local'
@@ -218,17 +218,20 @@ export class StorageService {
   /**
    * 一次算 exp/sig，供 presignPut 与 presignPutPath 共用。
    *
-   * 为什么缓存：upload.service 会先取 url、再取 container_path，两次调用相隔几毫秒。
-   * 若各算一次，票面 URL 与容器路径的 exp/sig 就不同 —— callContainer 那条会 403。
-   * 同一个 (key, contentType, ttl) 在有效期内复用同一张票，语义上本来就该如此。
+   * 两条复用窗口，缺一不可：
+   *   1. 同一次发票（微秒级）：upload.service 先取 url、再取 container_path，必须命中同一
+   *      exp/sig，否则 callContainer 那条会 403。这个窗口与 TTL 长度无关（短 TTL 也成立）。
+   *   2. 常规复用：票还剩 >60s 时才沿用，避免换票/续传拿到一张「expires_in 写着 900s、
+   *      实际只剩几秒」的旧票（key 由 householdId+assetId+layer 确定性拼出，换票时不变）。
+   *      临近到期一律重签，让票面剩余时间与 expires_in 重新对齐。
    */
   private putParams(key: string, contentType: string, ttlS: number): { exp: number; sig: string } {
     const cacheKey = `${ttlS}|${contentType}|${key}`
     const now = Date.now()
     const hit = this.putCache.get(cacheKey)
-    if (hit && hit.exp > now + 1000) return hit
+    if (hit && (now - hit.issuedAt < 1000 || hit.exp > now + 60_000)) return hit
     const exp = now + ttlS * 1000
-    const params = { exp, sig: sign('put', key, exp, contentType) }
+    const params = { exp, sig: sign('put', key, exp, contentType), issuedAt: now }
     this.putCache.set(cacheKey, params)
     if (this.putCache.size > 1024) {
       for (const [k, v] of this.putCache) {
