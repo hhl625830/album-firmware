@@ -57,12 +57,10 @@ static const ble_uuid128_t s_pair_uuid = BLE_UUID128_INIT(
     0x01, 0x00, 0x2c, 0x3a, 0x6f, 0x8b, 0x8d, 0x9f,
     0x6b, 0x4f, 0x5a, 0x3d, 0x24, 0x00, 0x7d, 0x9f);
 
-/** 特征标识。用 arg 传指针而不是靠 UUID 比对：回调里少一次 128 位比较 */
-enum { CH_INFO = 1, CH_CRED, CH_STATUS, CH_PAIR };
-static const int k_ch_info   = CH_INFO;
-static const int k_ch_cred   = CH_CRED;
-static const int k_ch_status = CH_STATUS;
-static const int k_ch_pair   = CH_PAIR;
+/* 特征读写用 attr_handle 区分（NimBLE 回调直接给属性句柄，最可靠）。
+ * 早先用 arg 传指针区分，但取值写成了 (int)(intptr_t)arg —— 取的是指针地址值
+ * 而非其所指的值，which 永不等于枚举 → WRITE 一律回 BLE_ATT_ERR_UNLIKELY(0x0F)，
+ * 微信译成 10008「Unlikely error」。 */
 
 /* 凭据分片缓冲：SSID(32) + '\0' + PSK(63) + 长度字节 */
 #define CRED_CAP (PROV_SSID_MAX + 1 + PROV_PSK_MAX + 1)
@@ -238,12 +236,11 @@ static int chr_access(uint16_t conn_handle, uint16_t attr_handle,
                       struct ble_gatt_access_ctxt *ctxt, void *arg)
 {
     (void)conn_handle;
-    (void)attr_handle;
-    const int which = (int)(intptr_t)arg;
+    (void)arg;
 
     switch (ctxt->op) {
     case BLE_GATT_ACCESS_OP_READ_CHR:
-        if (which == CH_INFO) {
+        if (attr_handle == s_h_info) {
             /* wifi 决定小程序出不出「选 Wi-Fi / 输密码」屏；sn 是设备身份。
              * 两者都必须在单次 ATT 帧内（20~61B），故布尔量前置、不塞 fw/model。
              * read 结果同时经 GATT 响应与 NOTIFY 两路给出，覆盖 iOS 微信丢 read 的问题。 */
@@ -265,7 +262,7 @@ static int chr_access(uint16_t conn_handle, uint16_t attr_handle,
             info_notify();
             return 0;
         }
-        if (which == CH_STATUS) {
+        if (attr_handle == s_h_status) {
             return (os_mbuf_append(ctxt->om, s_status, sizeof(s_status)) == 0)
                        ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
         }
@@ -280,12 +277,12 @@ static int chr_access(uint16_t conn_handle, uint16_t attr_handle,
         if (ble_hs_mbuf_to_flat(ctxt->om, tmp, sizeof(tmp), &len) != 0) {
             return BLE_ATT_ERR_UNLIKELY;
         }
-        if (which == CH_CRED) {
+        if (attr_handle == s_h_cred) {
             /* 诊断：真机 iOS 微信写凭据 10008 时字节根本不出手机，串口必须能区分
              * 「手机没发」和「固件收到但拼错」——前者这里一条都没有。 */
             APP_LOGI(TAG, "cred_write", "len=%u", (unsigned)len);
             cred_append(tmp, len);
-        } else if (which == CH_PAIR) {
+        } else if (attr_handle == s_h_pair) {
             APP_LOGI(TAG, "pair_write", "len=%u", (unsigned)len);
             pair_write(tmp, len);
         } else {
@@ -307,7 +304,6 @@ static const struct ble_gatt_svc_def s_svcs[] = {
             {
                 .uuid = &s_info_uuid.u,
                 .access_cb = chr_access,
-                .arg = (void *)&k_ch_info,
                 /* READ 之外必须带 NOTIFY：iOS 微信对只读特征的 read 结果可能不上报 */
                 .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY,
                 .val_handle = &s_h_info,
@@ -317,21 +313,18 @@ static const struct ble_gatt_svc_def s_svcs[] = {
                  * 走的是带响应写，而部分安卓机在长包时会降级成 no-rsp */
                 .uuid = &s_cred_uuid.u,
                 .access_cb = chr_access,
-                .arg = (void *)&k_ch_cred,
                 .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP,
                 .val_handle = &s_h_cred,
             },
             {
                 .uuid = &s_status_uuid.u,
                 .access_cb = chr_access,
-                .arg = (void *)&k_ch_status,
                 .flags = BLE_GATT_CHR_F_READ | BLE_GATT_CHR_F_NOTIFY,
                 .val_handle = &s_h_status,
             },
             {
                 .uuid = &s_pair_uuid.u,
                 .access_cb = chr_access,
-                .arg = (void *)&k_ch_pair,
                 .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP,
                 .val_handle = &s_h_pair,
             },
