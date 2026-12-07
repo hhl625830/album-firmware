@@ -17,6 +17,7 @@ import {
 import { AlbumService } from '../album/album.service'
 import { Db } from '../common/db'
 import { badRequest, notFound } from '../common/http'
+import { MqttNudgeService } from '../mqtt/mqtt-nudge.service'
 
 const ONLINE_WINDOW_S = Number(process.env.DEVICE_ONLINE_WINDOW_S || 120)
 const MAX_TTL_S = 7 * 24 * 3600
@@ -57,7 +58,8 @@ export interface DisplayInput {
 export class CommandService {
   constructor(
     private readonly db: Db,
-    private readonly albums: AlbumService
+    private readonly albums: AlbumService,
+    private readonly nudge: MqttNudgeService
   ) {}
 
   /**
@@ -178,7 +180,7 @@ export class CommandService {
     if (policy !== 'single') throw badRequest('INVALID_ARGUMENT', '本期只支持 display_policy=single')
     const ttl = input.ttl_s && input.ttl_s > 0 ? Math.min(input.ttl_s, MAX_TTL_S) : DEFAULT_TTL_S
 
-    return this.db.tx(async (q) => {
+    const result = await this.db.tx(async (q) => {
       const device = (
         await q<{ id: string; last_seen_at: Date | null }>(
           `SELECT id, last_seen_at FROM devices
@@ -254,6 +256,10 @@ export class CommandService {
         duplicate: false
       }
     })
+
+    // 加速链路：事务已提交，202 已定局。nudge 绝不 await，duplicate 也发（旧 nudge 可能丢了）。
+    void this.nudge.publish(deviceId)
+    return result
   }
 
   private isOnline(lastSeen: Date | null): boolean {

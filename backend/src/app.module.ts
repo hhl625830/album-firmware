@@ -12,6 +12,7 @@ import { HouseholdModule } from './household/household.module'
 import { MaintenanceModule } from './maintenance/maintenance.module'
 import { OtaModule } from './ota/ota.module'
 import { LabelModule } from './label/label.module'
+import { MqttModule } from './mqtt/mqtt.module'
 import { IndexerModule } from './search/indexer.module'
 import { UploadModule } from './upload/upload.module'
 import { VoiceModule } from './voice/voice.module'
@@ -36,7 +37,8 @@ import { HealthController } from './dev/health.controller'
     IndexerModule,
     LabelModule,
     AlbumModule,
-    DedupModule
+    DedupModule,
+    MqttModule
   ],
   controllers: [HealthController, DevStorageController],
   providers: [
