@@ -1,7 +1,13 @@
-import { Body, Controller, HttpCode, Param, Post, Req, UseGuards } from '@nestjs/common'
+import { Body, Controller, HttpCode, Param, Post, Put, Req, UseGuards } from '@nestjs/common'
 import { CtxRequest, DeviceGuard, SessionGuard, ctxOf } from '../common/auth'
-import { asObject, optString, reqString, reqUuid, requestIp } from '../common/http'
+import { asObject, badRequest, optString, reqString, reqUuid, requestIp } from '../common/http'
 import { DeviceService } from './device.service'
+
+/** 与 reqUuid 同一正则；这里校验的是 path param，不是 body 字段 */
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+
+/** 名字上限。设备屏幕只有 4.3"，家里口语称呼 8 个汉字足够，留一倍余量 */
+const NAME_MAX = 16
 
 @Controller('v1/devices')
 export class DeviceController {
@@ -59,6 +65,27 @@ export class DeviceController {
   @UseGuards(DeviceGuard)
   selfUnbind(@Req() req: CtxRequest) {
     return this.devices.selfUnbind(ctxOf(req).deviceId as string)
+  }
+
+  /**
+   * 给相框改名（小程序侧）。
+   *
+   * 用 PUT 而不是 PATCH：微信小程序的 `wx.request` 合法 method 只有
+   * OPTIONS / GET / HEAD / POST / PUT / DELETE / TRACE / CONNECT —— **没有 PATCH**。
+   * 接口按语义本该是 PATCH（部分更新），但客户端根本发不出来，只能选 PUT。
+   * 资源是整台设备、只覆盖 name 一个字段，PUT 的幂等性也成立。
+   */
+  @Put(':deviceId')
+  @HttpCode(200)
+  @UseGuards(SessionGuard)
+  rename(@Req() req: CtxRequest, @Param('deviceId') deviceId: string, @Body() body: unknown) {
+    if (!UUID_RE.test(deviceId)) throw badRequest('INVALID_ARGUMENT', 'deviceId 必须是 uuid')
+    const b = asObject(body)
+    /* 先放宽读入上限再 trim，否则「  16 个字  」这种带空格的合法名字会被判过长 */
+    const name = reqString(b, 'name', 64).trim()
+    if (!name) throw badRequest('INVALID_ARGUMENT', 'name 不能是空白')
+    if (name.length > NAME_MAX) throw badRequest('INVALID_ARGUMENT', `name 最多 ${NAME_MAX} 个字`)
+    return this.devices.rename(ctxOf(req).householdId, deviceId, name)
   }
 
   /** 解除绑定（小程序侧） */

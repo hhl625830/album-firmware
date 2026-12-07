@@ -238,6 +238,28 @@ export class DeviceService {
   }
 
   /**
+   * 给相框改名（小程序侧）。
+   *
+   * 为什么这条不是「锦上添花」：`devices.name` 唯一的写入点是 claim，而名字来自
+   * **设备**上报的 body —— 固件从来没传过 name，于是每台相框都叫默认值「相框」。
+   * 一户只有一台时无所谓；一旦有两台，小程序的多台选择器里就是两行
+   * 「相框（在线）」「相框（在线）」，用户根本没法定点选哪一台。
+   *
+   * 归属由会话派生（householdId 来自令牌，不从 body 取），`unbound_at IS NULL`
+   * 保证改不到已解绑的设备。改名不影响 `bound_at`，家庭内排序不变。
+   */
+  async rename(householdId: string, deviceId: string, name: string) {
+    const row = await this.db.one(
+      `UPDATE devices SET name = $3
+        WHERE id = $1 AND household_id = $2 AND unbound_at IS NULL
+        RETURNING id, name`,
+      [deviceId, householdId, name]
+    )
+    if (!row) throw notFound('DEVICE_NOT_FOUND', '设备不存在或已解绑')
+    return { device_id: row.id, name: row.name }
+  }
+
+  /**
    * 设备自我解绑（长按屏幕 → 确认后由相框发起）。
    *
    * 不需要 householdId：调用方已经用设备令牌证明了「我是这台设备」，

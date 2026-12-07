@@ -710,6 +710,36 @@ async function run() {
   eq(nf.body.asr?.status, 'ok', '13c.30 识别本身是成功的（没听清 ≠ 没找到）')
   eq(nf.body.result?.status, 'not_found', '13c.31 库里没照片 → not_found')
 
+  /* ---------- 13d. 给相框改名（多台用户能区分的前提） ----------
+   * name 唯一的写入点是 claim，且来自设备上报 —— 固件从不传，所以每台都叫「相框」。
+   * 一户两台时选择器里就是两行「相框」，这条接口是让它们能被区分开的唯一途径。 */
+  const renamed = await api(`/v1/devices/${deviceId}`, { method: 'PUT', token, body: { name: '  客厅相框  ' } })
+  eq(renamed.status, 200, '13d.1 改名成功')
+  eq(renamed.body.name, '客厅相框', '13d.2 首尾空格被 trim')
+
+  const hhRenamed = await api('/v1/households/me', { token })
+  eq(hhRenamed.body.devices[0].name, '客厅相框', '13d.3 家庭接口读到的是新名字')
+
+  const blankName = await api(`/v1/devices/${deviceId}`, { method: 'PUT', token, body: { name: '   ' } })
+  eq(blankName.status, 400, '13d.4 纯空白被拒（存下来就是一个看不见的名字）')
+
+  const longName = await api(`/v1/devices/${deviceId}`, {
+    method: 'PUT',
+    token,
+    body: { name: '一二三四五六七八九十一二三四五六七' }
+  })
+  eq(longName.status, 400, '13d.5 超过 16 字被拒')
+
+  const badDeviceId = await api('/v1/devices/not-a-uuid', { method: 'PUT', token, body: { name: '随便' } })
+  eq(badDeviceId.status, 400, '13d.6 非法 deviceId → 400（不是 500）')
+
+  const crossRename = await api(`/v1/devices/${deviceId}`, {
+    method: 'PUT',
+    token: emptyHouse.body.token,
+    body: { name: '抢名字' }
+  })
+  eq(crossRename.status, 404, '13d.7 别的家庭改不动这台（归属由会话派生，不从 body 取）')
+
   /* ---------- 14. 解绑：凭据同步作废 ---------- */
   const unbind = await api(`/v1/devices/${deviceId}/unbind`, { method: 'POST', token, body: {} })
   eq(unbind.status, 200, '14.1 解绑成功')
