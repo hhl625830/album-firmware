@@ -24,7 +24,8 @@ export interface PlaceInput {
   name: string
   city: string
   district: string
-  source: 'exif'
+  /** exif = 自动逆地理；manual = iOS 无 EXIF 时用户批量补录 */
+  source: 'exif' | 'manual'
 }
 
 export interface TicketInput {
@@ -69,8 +70,17 @@ export function checkPlace(raw: unknown): PlaceInput | null {
   const name = read('name')
   const city = read('city')
   const district = read('district')
+  const rawSource = p.source
+  if (rawSource !== undefined && rawSource !== 'exif' && rawSource !== 'manual') {
+    throw badRequest('INVALID_ARGUMENT', 'place.source 只允许 exif | manual')
+  }
   if (!name && !city && !district) return null
-  return { name: name || (city + district), city, district, source: 'exif' }
+  return {
+    name: name || (city + district),
+    city,
+    district,
+    source: rawSource === 'manual' ? 'manual' : 'exif'
+  }
 }
 
 @Injectable()

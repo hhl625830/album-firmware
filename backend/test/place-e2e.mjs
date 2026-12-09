@@ -193,6 +193,23 @@ test('V1.6 粗地名与时间检索端到端', async (t) => {
   assert.equal(badPlace.status, 400)
   assert.equal(badPlace.body.code, 'PLACE_COORDINATES_FORBIDDEN')
 
+  // iOS 兜底：用户整批补录的 manual 地名必须被接受
+  const manual = await api('/v1/uploads/tickets', {
+    method: 'POST',
+    token: a.token,
+    body: {
+      content_sha256: 'b'.repeat(64),
+      bytes: 10,
+      layers: [
+        { layer: 'L0', width: 10, height: 10 },
+        { layer: 'L1', width: 800, height: 480 },
+        { layer: 'L2', width: 320, height: 192 }
+      ],
+      place: { name: '杭州市', city: '杭州市', source: 'manual' }
+    }
+  })
+  assert.ok([200, 201].includes(manual.status), JSON.stringify(manual.body))
+
   const geo = await api('/v1/geo/reverse', {
     method: 'POST',
     token: a.token,
