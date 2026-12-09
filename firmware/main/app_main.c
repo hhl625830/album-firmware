@@ -66,14 +66,21 @@ static void stage(const char *name, app_err_t err)
 {
     /* 内部 RAM 剩余量跟着每个阶段一起报：I2S DMA 描述符与大栈任务都只能落在
      * 内部 RAM，缺内存时的表现是「某个外设莫名其妙初始化失败」，看错误码根本
-     * 指不到内存上。带上这个数，谁吃掉的、在哪一步吃掉的，一眼就分期。 */
-    const size_t inner = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+     * 指不到内存上。带上这些数，谁吃掉的、在哪一步吃掉的，一眼就分期。
+     *
+     * 总量与连续块分开报（S31 手记第十篇）：I2S DMA 描述符、voice 8~12KB 连续栈
+     * 要的是「一块够大的」，不是「总量够」。只看 inner_free 会得出「还剩几十 KB
+     * 怎么会失败」的错误结论——碎片化时 largest 才是真相。这里与 60s 遥测的
+     * heap_int / heap_int_largest 同一口径，启动期与稳态期能对账。 */
+    const size_t inner  = heap_caps_get_free_size(MALLOC_CAP_INTERNAL);
+    const size_t largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
 
     if (err == APP_OK) {
-        APP_LOGI(TAG, "stage_ok", "name=%s inner_free=%u", name, (unsigned)inner);
+        APP_LOGI(TAG, "stage_ok", "name=%s inner_free=%u inner_largest=%u",
+                 name, (unsigned)inner, (unsigned)largest);
     } else {
-        APP_LOGW(TAG, "stage_degraded", "name=%s err=%d inner_free=%u", name, (int)err,
-                 (unsigned)inner);
+        APP_LOGW(TAG, "stage_degraded", "name=%s err=%d inner_free=%u inner_largest=%u",
+                 name, (int)err, (unsigned)inner, (unsigned)largest);
     }
 }
 

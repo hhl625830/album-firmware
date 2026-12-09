@@ -182,6 +182,23 @@ app_err_t app_task_wdt_self_join(void)
     return APP_OK;
 }
 
+/* eTaskGetState 的字符串化：只有状态名进日志，不改任何调度行为。
+ * S31 手记第九篇的判读纪律——低优先级任务被饿死时它是静默的，光看栈水位
+ * 「没下降」会误判成还活着；态位才能区分 eReady（就绪却没轮到，= 饥饿）
+ * 与 eBlocked（在 socket/通知上合法等待）。连续两拍 eReady 才是饿死信号，
+ * 单拍 eReady 只是采样瞬间，别急着归因。 */
+static const char *task_state_name(eTaskState st)
+{
+    switch (st) {
+    case eRunning:   return "RUN";
+    case eReady:     return "READY";
+    case eBlocked:   return "BLOCK";
+    case eSuspended: return "SUSPEND";
+    case eDeleted:   return "DELETED";
+    default:         return "INVALID";
+    }
+}
+
 size_t app_task_stack_report(void)
 {
     size_t min_free = SIZE_MAX;
@@ -197,8 +214,9 @@ size_t app_task_stack_report(void)
         if (free_bytes < min_free) {
             min_free = free_bytes;
         }
-        APP_LOGI(TAG, "stack_water", "name=%s free=%u total=%u",
-                 s_tasks[i].name, (unsigned)free_bytes, (unsigned)s_tasks[i].stack_bytes);
+        APP_LOGI(TAG, "stack_water", "name=%s free=%u total=%u state=%s",
+                 s_tasks[i].name, (unsigned)free_bytes, (unsigned)s_tasks[i].stack_bytes,
+                 task_state_name(eTaskGetState(s_handles[i])));
     }
     return (min_free == SIZE_MAX) ? 0U : min_free;
 }
