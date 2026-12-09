@@ -6,6 +6,7 @@
  */
 #include <stdio.h>
 
+#include "esp_app_desc.h"
 #include "esp_chip_info.h"
 #include "esp_flash.h"
 #include "esp_heap_caps.h"
@@ -52,9 +53,12 @@ static void boot_banner(void)
     uint32_t flash_size = 0;
     (void)esp_flash_get_size(NULL, &flash_size);
 
-    APP_LOGI(TAG, "boot", "idf=%s target=%s cores=%d flash=%u psram=%u",
+    /* 固件身份只认 ELF SHA。Compile time 不作数：ccache 会把它冻结，同一串能
+     * 横跨不同源码轮次。真机证据按 elf= 分组，跨组数字不做减法（S31 手记口径）。 */
+    APP_LOGI(TAG, "boot", "idf=%s target=%s cores=%d flash=%u psram=%u elf=%s",
              IDF_VER, CONFIG_IDF_TARGET, chip.cores,
-             (unsigned)flash_size, (unsigned)esp_psram_get_size());
+             (unsigned)flash_size, (unsigned)esp_psram_get_size(),
+             esp_app_get_elf_sha256_str());
 }
 
 /* 非致命阶段：失败只降级，不阻断启动（屏幕是唯一强制载体） */
