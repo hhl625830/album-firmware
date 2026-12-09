@@ -67,7 +67,7 @@ function fakeDb(store, leak = {}) {
     async query(sql, params = []) {
       const s = String(sql).replace(/\s+/g, ' ').trim()
       calls.push({ sql: s, params })
-      if (s.startsWith('SELECT id, layers FROM assets')) {
+      if (s.startsWith('SELECT id, layers')) {
         const hh = params[0]
         const ids = params.slice(1)
         return store.assets
@@ -81,7 +81,7 @@ function fakeDb(store, leak = {}) {
           )
           .map((a) => ({ id: a.id, layers: a.layers }))
       }
-      if (s.startsWith('SELECT id FROM assets')) {
+      if (s.startsWith('SELECT id FROM assets') || s.startsWith('SELECT a.id FROM assets')) {
         return store.assets.filter((a) => ready(a, params[0])).sort(byCreatedDesc).slice(0, params[1]).map((a) => ({ id: a.id }))
       }
       if (s.includes('ai.embedding')) {

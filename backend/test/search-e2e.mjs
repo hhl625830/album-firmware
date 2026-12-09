@@ -217,7 +217,10 @@ test('返回体 6 字段与 result.status 二值枚举不变', async () => {
   assert.deepEqual(Object.keys(r.body.result).sort(), ['items', 'status'])
   assert.ok(['matched', 'not_found'].includes(r.body.result.status))
   const item = r.body.result.items[0]
-  assert.deepEqual(Object.keys(item).sort(), ['asset_id', 'low_confidence', 'score', 'thumb_url'])
+  assert.deepEqual(
+    Object.keys(item).sort(),
+    ['asset_id', 'capture_time', 'low_confidence', 'place_name', 'score', 'thumb_url']
+  )
   assert.equal(r.body.engine, 'mock-lexical')
   assert.equal(r.body.degraded_from, null)
   assert.ok(Number.isFinite(r.body.latency_ms))

@@ -38,7 +38,9 @@ export class UploadController {
       layers: parseLayers(b.layers),
       // A02 可选元数据：不传就不加键/不写列，既有票据请求体逐字节不变
       media_type: optString(b, 'media_type', 80),
-      perceptual_hash: optString(b, 'perceptual_hash', 16)
+      perceptual_hash: optString(b, 'perceptual_hash', 16),
+      // V1.6：可选粗地名；checkPlace 会拒绝任何经纬度字段
+      place: b.place
     })
   }
 }

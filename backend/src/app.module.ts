@@ -8,6 +8,7 @@ import { CommonModule } from './common/common.module'
 import { ConversationModule } from './conversation/conversation.module'
 import { DedupModule } from './dedup/dedup.module'
 import { DeviceModule } from './device/device.module'
+import { GeoModule } from './geo/geo.module'
 import { HouseholdModule } from './household/household.module'
 import { MaintenanceModule } from './maintenance/maintenance.module'
 import { OtaModule } from './ota/ota.module'
@@ -38,6 +39,7 @@ import { HealthController } from './dev/health.controller'
     LabelModule,
     AlbumModule,
     DedupModule,
+    GeoModule,
     MqttModule
   ],
   controllers: [HealthController, DevStorageController],

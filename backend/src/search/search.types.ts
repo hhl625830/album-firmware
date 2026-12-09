@@ -41,6 +41,16 @@ export interface SearchHit {
   score: number
   low_confidence: boolean
   thumb_url: string
+  /** V1.6：拍摄时间缺失为 null，绝不用上传时间兜底 */
+  capture_time: string | null
+  /** V1.6：粗地名；无地点为空串 */
+  place_name: string
+}
+
+export interface SearchParsed {
+  top_k?: number
+  time_range?: [string, string]
+  place?: string
 }
 
 export interface SearchResult {
@@ -49,6 +59,8 @@ export interface SearchResult {
   items: SearchHit[]
   engine: Engine
   degraded_from: DegradedFrom
+  /** 查询解析结果（top_k / time_range / place），由 Conversation 原样透传 */
+  parsed?: SearchParsed
 }
 
 export interface SearchConfig {

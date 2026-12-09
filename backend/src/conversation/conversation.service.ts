@@ -69,7 +69,7 @@ export class ConversationService {
     return {
       turn_id: turnId,
       engine: sr.engine,
-      parsed: { top_k: this.search.effectiveTopKFor(topK) },
+      parsed: Object.assign({ top_k: this.search.effectiveTopKFor(topK) }, sr.parsed || {}),
       result: { status, items },
       latency_ms: latency,
       degraded_from: sr.degraded_from

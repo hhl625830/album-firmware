@@ -8,7 +8,7 @@
     "start": "node dist/main.js",
     "dev": "npm run build && npm run start",
     "migrate": "node dist/tools/migrate.js",
-    "test": "npm run build && node test/e2e.mjs && node test/claim-throttle.mjs && node test/claim-cross-household.mjs && node --test test/idempotency-inflight.mjs && node --test test/provider-mode.mjs && node --test test/index-reconcile.mjs && node test/maintenance.mjs && node test/search-lexical.mjs && node test/search-service.mjs && node test/search-e2e.mjs && node test/labels.mjs && node test/labels-e2e.mjs && node scripts/eval_voice.mjs && node test/label-worker.mjs && node test/asset-semantics-e2e.mjs && node test/run-if-exists.mjs test/albums-e2e.mjs test/label-e2e.mjs test/dedup.mjs test/dedup-e2e.mjs && node --test test/cloudrun-contract.mjs && node --test test/mqtt-nudge.mjs",
+    "test": "npm run build && node --test test/intent-geo.mjs && node test/e2e.mjs && node test/place-e2e.mjs && node test/claim-throttle.mjs && node test/claim-cross-household.mjs && node --test test/idempotency-inflight.mjs && node --test test/provider-mode.mjs && node --test test/index-reconcile.mjs && node test/maintenance.mjs && node test/search-lexical.mjs && node test/search-service.mjs && node test/search-e2e.mjs && node test/labels.mjs && node test/labels-e2e.mjs && node scripts/eval_voice.mjs && node test/label-worker.mjs && node test/asset-semantics-e2e.mjs && node test/run-if-exists.mjs test/albums-e2e.mjs test/label-e2e.mjs test/dedup.mjs test/dedup-e2e.mjs && node --test test/cloudrun-contract.mjs && node --test test/mqtt-nudge.mjs",
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {

@@ -20,6 +20,13 @@ const LAYER_SPEC: Record<Layer, { width: number; height: number }> = {
   L2: { width: 320, height: 192 }
 }
 
+export interface PlaceInput {
+  name: string
+  city: string
+  district: string
+  source: 'exif'
+}
+
 export interface TicketInput {
   filename: string | null
   content_sha256: string
@@ -30,6 +37,40 @@ export interface TicketInput {
   media_type?: string | null
   /** A02 可选 64bit dHash（16 位 hex），由手机端对归一后的 L0 计算 */
   perceptual_hash?: string | null
+  /** V1.6 可选粗地名；禁止坐标，只接受 EXIF 逆地理文本 */
+  place?: unknown
+}
+
+const PLACE_FIELD_MAX = 32
+
+/**
+ * V1.6 粗地名校验：只允许 name/city/district 三个文本字段。
+ * 显式拒绝 lat/lng/latitude/longitude —— 坐标不落库是产品硬边界。
+ */
+export function checkPlace(raw: unknown): PlaceInput | null {
+  if (raw === null || raw === undefined) return null
+  if (typeof raw !== 'object' || Array.isArray(raw)) {
+    throw badRequest('INVALID_ARGUMENT', 'place 必须是对象')
+  }
+  const p = raw as Record<string, unknown>
+  for (const banned of ['lat', 'lng', 'latitude', 'longitude']) {
+    if (banned in p) throw badRequest('PLACE_COORDINATES_FORBIDDEN', 'place 禁止包含经纬度')
+  }
+  const read = (key: string): string => {
+    const v = p[key]
+    if (v === undefined || v === null) return ''
+    if (typeof v !== 'string') throw badRequest('INVALID_ARGUMENT', `place.${key} 必须是字符串`)
+    const s = v.trim()
+    if (s.length > PLACE_FIELD_MAX) {
+      throw badRequest('INVALID_ARGUMENT', `place.${key} 不能超过 ${PLACE_FIELD_MAX} 字`)
+    }
+    return s
+  }
+  const name = read('name')
+  const city = read('city')
+  const district = read('district')
+  if (!name && !city && !district) return null
+  return { name: name || (city + district), city, district, source: 'exif' }
 }
 
 @Injectable()
@@ -43,6 +84,7 @@ export class UploadService {
     // A02 元数据与 confirm 共用 asset.service 的校验口径（纯函数，不产生模块循环依赖）
     const mediaType = checkMediaType(input.media_type)
     const phash = checkPhash(input.perceptual_hash)
+    const place = checkPlace(input.place)
     const got = new Set(input.layers.map((l) => l.layer))
     for (const layer of LAYERS) {
       if (!got.has(layer)) throw badRequest('INVALID_ARGUMENT', `缺少 ${layer} 层`)
@@ -63,6 +105,18 @@ export class UploadService {
       [householdId, sha]
     )
     if (verified) {
+      // 同 sha 重传时若这次带了地名，只补空值，不覆盖用户已看到的地名
+      if (place) {
+        await this.db.query(
+          `UPDATE assets
+              SET place_name = CASE WHEN place_name = '' THEN $3 ELSE place_name END,
+                  place_city = CASE WHEN place_city = '' THEN $4 ELSE place_city END,
+                  place_district = CASE WHEN place_district = '' THEN $5 ELSE place_district END,
+                  place_source = CASE WHEN place_source = '' THEN $6 ELSE place_source END
+            WHERE id = $1 AND household_id = $2 AND deleted_at IS NULL`,
+          [verified.id, householdId, place.name, place.city, place.district, place.source]
+        )
+      }
       return { upload_id: null, asset_id: verified.id, deduped: true, puts: [] }
     }
 
@@ -83,17 +137,44 @@ export class UploadService {
        * confirm 再用 COALESCE 回写可选覆盖值；不传时这里的值原样保留。
        */
       await this.db.query(
-        `INSERT INTO assets (id, household_id, content_sha256, bytes, captured_at, media_type, perceptual_hash)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-        [assetId, householdId, sha, input.bytes, input.captured_at, mediaType, phash]
+        `INSERT INTO assets
+           (id, household_id, content_sha256, bytes, captured_at, media_type, perceptual_hash,
+            place_name, place_city, place_district, place_source)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+        [
+          assetId,
+          householdId,
+          sha,
+          input.bytes,
+          input.captured_at,
+          mediaType,
+          phash,
+          place?.name || '',
+          place?.city || '',
+          place?.district || '',
+          place?.source || ''
+        ]
       )
-    } else if (mediaType || phash) {
+    } else if (mediaType || phash || place) {
       // 换票续传：只刷新新传入的元数据，不碰 upload_status / layers 等既有状态
       await this.db.query(
         `UPDATE assets SET media_type = COALESCE($3, media_type),
-                           perceptual_hash = COALESCE($4, perceptual_hash)
+                           perceptual_hash = COALESCE($4, perceptual_hash),
+                           place_name = CASE WHEN place_name = '' THEN $5 ELSE place_name END,
+                           place_city = CASE WHEN place_city = '' THEN $6 ELSE place_city END,
+                           place_district = CASE WHEN place_district = '' THEN $7 ELSE place_district END,
+                           place_source = CASE WHEN place_source = '' THEN $8 ELSE place_source END
           WHERE id = $1 AND household_id = $2`,
-        [assetId, householdId, mediaType, phash]
+        [
+          assetId,
+          householdId,
+          mediaType,
+          phash,
+          place?.name || '',
+          place?.city || '',
+          place?.district || '',
+          place?.source || ''
+        ]
       )
     }
 

@@ -78,7 +78,8 @@ export class AssetService {
     params.push(limit + 1)
 
     const rows = await this.db.query<any>(
-      `SELECT id, layers, upload_status, index_status, created_at, captured_at, favorite, media_type
+      `SELECT id, layers, upload_status, index_status, created_at, captured_at, favorite, media_type,
+              place_name, place_city, place_district
          FROM assets WHERE ${where}
         ORDER BY created_at DESC, id DESC
         LIMIT $${params.length}`,
@@ -105,7 +106,11 @@ export class AssetService {
         /** 上传时间：created_at 的对外别名，不新增 DB 列 */
         upload_time: new Date(r.created_at).toISOString(),
         favorite: r.favorite === true,
-        media_type: r.media_type ?? null
+        media_type: r.media_type ?? null,
+        /** V1.6：只给粗地名文本，不返回坐标 */
+        place_name: r.place_name || '',
+        place_city: r.place_city || '',
+        place_district: r.place_district || ''
       })),
       next_cursor: rows.length > limit ? this.encodeCursor(last.created_at, last.id) : null
     }

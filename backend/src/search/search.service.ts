@@ -17,6 +17,7 @@ import { Db } from '../common/db'
 import { StorageService } from '../common/storage'
 import { EmbeddingClient } from './embedding-client'
 import { rank, tokenize, type LexicalRow, type RankedHit } from './lexical'
+import { parseIntent, type PlaceOption, type QueryIntent } from './query-intent'
 import {
   DEGRADED_FROM,
   DEFAULT_TOP_K,
@@ -78,26 +79,29 @@ export class SearchService {
   /** householdId 只能由 guard 注入；text 消费；topK 在内核 clamp */
   async search(householdId: string, text: string, topK: number, requestId = ''): Promise<SearchResult> {
     const k = this.effectiveTopKFor(topK)
+    const intent = await this.parseIntent(householdId, text)
     if (this.config.index_mode === 'mock') {
-      return this.lexicalSearch(householdId, text, k)
+      return this.lexicalSearch(householdId, intent, k)
     }
-    return this.hybridSearch(householdId, text, k, requestId)
+    return this.hybridSearch(householdId, intent, k, requestId)
   }
 
   /* ---------------- mock：进程内词面匹配 ---------------- */
 
-  private async lexicalSearch(householdId: string, text: string, k: number): Promise<SearchResult> {
-    const tokens = tokenize(text)
+  private async lexicalSearch(householdId: string, intent: QueryIntent, k: number): Promise<SearchResult> {
+    const tokens = tokenize(intent.text)
+    const filter = this.assetFilter(intent)
     const rows = await this.db.query<any>(
-      `SELECT a.id, a.created_at, a.content_sha256, ai.search_text
+      `SELECT a.id, a.created_at, a.content_sha256, a.captured_at, ai.search_text
          FROM assets a
          LEFT JOIN asset_index ai
            ON ai.asset_id = a.id AND ai.household_id = a.household_id
         WHERE a.household_id = $1 AND a.deleted_at IS NULL
           AND a.upload_status = 'verified' AND a.index_status = 'ready'
+          ${filter.sql}
         ORDER BY a.created_at DESC, a.id DESC
-        LIMIT $2`,
-      [householdId, MAX_CANDIDATES]
+        LIMIT $${filter.params.length + 2}`,
+      [householdId, ...filter.params, MAX_CANDIDATES]
     )
     const lexicalRows: LexicalRow[] = rows.map((r) => ({
       id: String(r.id),
@@ -105,13 +109,21 @@ export class SearchService {
       // 真实标签优先；未标注资产只在非生产环境按 sha 确定性兜底
       search_text: this.textOf(r)
     }))
-    const candidates = rank(tokens, lexicalRows, k)
+    // 只有时间/地点、没有内容词：按时间倒序给过滤后的全部候选
+    const candidates: Candidate[] = tokens.length
+      ? rank(tokens, lexicalRows, k)
+      : rows.slice(0, k).map((r) => ({
+          id: String(r.id),
+          score: 1,
+          low_confidence: false
+        }))
     const items = await this.toHits(householdId, candidates)
     return {
       status: items.length ? 'matched' : 'not_found',
       items,
       engine: ENGINE.MOCK_LEXICAL,
-      degraded_from: DEGRADED_FROM.NONE
+      degraded_from: DEGRADED_FROM.NONE,
+      parsed: this.parsedOf(intent)
     }
   }
 
@@ -119,10 +131,25 @@ export class SearchService {
 
   private async hybridSearch(
     householdId: string,
-    text: string,
+    intent: QueryIntent,
     k: number,
     requestId: string
   ): Promise<SearchResult> {
+    const text = intent.text
+    const filter = this.assetFilter(intent)
+    // 只有时间/地点：没有内容词可向量化，直接按时间倒序返回过滤结果
+    if (!text.trim()) {
+      const candidates = await this.recentFallback(householdId, k, intent)
+      const items = await this.toHits(householdId, candidates)
+      return {
+        status: items.length ? 'matched' : 'not_found',
+        items,
+        engine: ENGINE.HYBRID,
+        degraded_from: DEGRADED_FROM.NONE,
+        parsed: this.parsedOf(intent)
+      }
+    }
+
     let queryVector: number[]
     try {
       const embedded = await this.embedder.embedQuery(text, householdId, requestId)
@@ -130,13 +157,14 @@ export class SearchService {
     } catch {
       // 超时 / 5xx / 熔断 / 429：有候选就出图 + 角标，没候选就 not_found，契约不变
       this.logDegraded(ENGINE.RECENT_FALLBACK, householdId, requestId)
-      const candidates = await this.recentFallback(householdId, k)
+      const candidates = await this.recentFallback(householdId, k, intent)
       const items = await this.toHits(householdId, candidates)
       return {
         status: items.length ? 'matched' : 'not_found',
         items,
         engine: ENGINE.RECENT_FALLBACK,
-        degraded_from: DEGRADED_FROM.HYBRID
+        degraded_from: DEGRADED_FROM.HYBRID,
+        parsed: this.parsedOf(intent)
       }
     }
 
@@ -149,15 +177,16 @@ export class SearchService {
      * 词面兜底仍然能命中；等 indexer 补齐向量后自动进入 hybrid。
      */
     const rows = await this.db.query<any>(
-      `SELECT a.id, a.created_at, a.content_sha256, ai.search_text, ai.embedding
+      `SELECT a.id, a.created_at, a.content_sha256, a.captured_at, ai.search_text, ai.embedding
          FROM assets a
          LEFT JOIN asset_index ai
            ON ai.asset_id = a.id AND ai.household_id = a.household_id
         WHERE a.household_id = $1 AND a.deleted_at IS NULL
           AND a.upload_status = 'verified' AND a.index_status = 'ready'
+          ${filter.sql}
         ORDER BY a.created_at DESC, a.id DESC
-        LIMIT $2`,
-      [householdId, MAX_CANDIDATES]
+        LIMIT $${filter.params.length + 2}`,
+      [householdId, ...filter.params, MAX_CANDIDATES]
     )
 
     const vectorHits: Candidate[] = rows
@@ -182,7 +211,8 @@ export class SearchService {
         status: items.length ? 'matched' : 'not_found',
         items,
         engine: ENGINE.HYBRID,
-        degraded_from: DEGRADED_FROM.NONE
+        degraded_from: DEGRADED_FROM.NONE,
+        parsed: this.parsedOf(intent)
       }
     }
 
@@ -198,7 +228,13 @@ export class SearchService {
     // 词面更强或相等 → 标记 keyword_fallback；向量本来就更好则不必假降级。
     // 两边都空 = 真无匹配：按 PRD §4.3 记 not_found + degraded_from=null。
     if (keywordHits.length === 0 && vectorHits.length === 0) {
-      return { status: 'not_found', items: [], engine: ENGINE.HYBRID, degraded_from: DEGRADED_FROM.NONE }
+      return {
+        status: 'not_found',
+        items: [],
+        engine: ENGINE.HYBRID,
+        degraded_from: DEGRADED_FROM.NONE,
+        parsed: this.parsedOf(intent)
+      }
     }
     const useKeyword = keywordHits.length >= vectorHits.length
     if (useKeyword) this.logDegraded(ENGINE.KEYWORD_FALLBACK, householdId, requestId)
@@ -208,21 +244,74 @@ export class SearchService {
       status: items.length ? 'matched' : 'not_found',
       items,
       engine: useKeyword ? ENGINE.KEYWORD_FALLBACK : ENGINE.HYBRID,
-      degraded_from: useKeyword ? DEGRADED_FROM.HYBRID : DEGRADED_FROM.NONE
+      degraded_from: useKeyword ? DEGRADED_FROM.HYBRID : DEGRADED_FROM.NONE,
+      parsed: this.parsedOf(intent)
     }
   }
 
   /** 上游故障兜底：本户最近 ready 资产，score 固定 0.3、low_confidence 恒 true */
-  private async recentFallback(householdId: string, k: number): Promise<Candidate[]> {
+  private async recentFallback(householdId: string, k: number, intent: QueryIntent): Promise<Candidate[]> {
+    const filter = this.assetFilter(intent)
     const rows = await this.db.query<any>(
-      `SELECT id FROM assets
-        WHERE household_id = $1 AND deleted_at IS NULL
-          AND upload_status = 'verified' AND index_status = 'ready'
-        ORDER BY created_at DESC, id DESC
-        LIMIT $2`,
-      [householdId, k]
+      `SELECT a.id FROM assets a
+        WHERE a.household_id = $1 AND a.deleted_at IS NULL
+          AND a.upload_status = 'verified' AND a.index_status = 'ready'
+          ${filter.sql}
+        ORDER BY a.captured_at DESC NULLS LAST, a.created_at DESC, a.id DESC
+        LIMIT $${filter.params.length + 2}`,
+      [householdId, ...filter.params, k]
     )
     return rows.map((r) => ({ id: String(r.id), score: 0.3, low_confidence: true }))
+  }
+
+  /** 解析查询：时间/地点来自本户已落库的数据，不猜、不调外部服务 */
+  private async parseIntent(householdId: string, text: string): Promise<QueryIntent> {
+    const places = await this.knownPlaces(householdId)
+    return parseIntent(text, places)
+  }
+
+  /** 本户已落库的粗地名（只取文本，不取坐标）；限量防止大库把内存吃满 */
+  private async knownPlaces(householdId: string): Promise<PlaceOption[]> {
+    const rows = await this.db.query<any>(
+      `SELECT DISTINCT place_name, place_city, place_district
+         FROM assets
+        WHERE household_id = $1 AND deleted_at IS NULL
+          AND (place_name <> '' OR place_city <> '' OR place_district <> '')
+        LIMIT 200`,
+      [householdId]
+    )
+    return rows.map((r) => ({
+      name: String(r.place_name || ''),
+      city: String(r.place_city || ''),
+      district: String(r.place_district || '')
+    }))
+  }
+
+  /** 时间 + 地点过滤；参数占位从 $2 开始，调用方负责补 householdId 与 LIMIT */
+  private assetFilter(intent: QueryIntent): { sql: string; params: any[] } {
+    const clauses: string[] = []
+    const params: any[] = []
+    let n = 2
+    if (intent.timeRange) {
+      clauses.push(`a.captured_at >= $${n} AND a.captured_at < $${n + 1}`)
+      params.push(intent.timeRange.start.toISOString(), intent.timeRange.end.toISOString())
+      n += 2
+    }
+    if (intent.place) {
+      clauses.push(`(a.place_city LIKE $${n} OR a.place_name LIKE $${n})`)
+      params.push(`%${intent.place}%`)
+      n += 1
+    }
+    return { sql: clauses.length ? 'AND ' + clauses.join(' AND ') : '', params }
+  }
+
+  private parsedOf(intent: QueryIntent): { time_range?: [string, string]; place?: string } {
+    const out: { time_range?: [string, string]; place?: string } = {}
+    if (intent.timeRange) {
+      out.time_range = [intent.timeRange.start.toISOString(), intent.timeRange.end.toISOString()]
+    }
+    if (intent.place) out.place = intent.place
+    return out
   }
 
   /**
@@ -234,7 +323,7 @@ export class SearchService {
     const ids = Array.from(new Set(candidates.map((c) => String(c.id))))
     const placeholders = ids.map((_, i) => `$${i + 2}`).join(',')
     const rows = await this.db.query<any>(
-      `SELECT id, layers FROM assets
+      `SELECT id, layers, captured_at, place_name FROM assets
         WHERE household_id = $1 AND id IN (${placeholders})
           AND deleted_at IS NULL AND upload_status = 'verified' AND index_status = 'ready'`,
       [householdId, ...ids]
@@ -249,7 +338,9 @@ export class SearchService {
         asset_id: String(row.id),
         score: candidate.score,
         low_confidence: candidate.low_confidence,
-        thumb_url: key ? this.storage.presignGet(key, GET_TTL_S) : ''
+        thumb_url: key ? this.storage.presignGet(key, GET_TTL_S) : '',
+        capture_time: row.captured_at ? new Date(row.captured_at).toISOString() : null,
+        place_name: String(row.place_name || '')
       })
     }
     return items
