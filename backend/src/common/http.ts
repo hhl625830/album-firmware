@@ -56,6 +56,25 @@ export function traceMiddleware(req: Request & { traceId?: string }, res: Respon
   next()
 }
 
+const httpAccessLogger = new Logger('http.access')
+
+/**
+ * 请求访问日志：真机联调时判断「请求有没有到后端」的唯一直接证据。
+ *
+ * 只记 path，不记 query：/dev/storage 的预签名 URL 带签名参数，整条打出来等于把
+ * 临时上传/下载凭据写进日志。body 也不记（可能有语音/图片二进制）。
+ */
+export function requestLogMiddleware(req: Request & { traceId?: string }, res: Response, next: NextFunction) {
+  const started = process.hrtime.bigint()
+  res.on('finish', () => {
+    const ms = Number(process.hrtime.bigint() - started) / 1e6
+    httpAccessLogger.log(
+      `${req.method} ${req.path} ${res.statusCode} ${ms.toFixed(1)}ms ip=${requestIp(req)} trace=${req.traceId || ''}`
+    )
+  })
+  next()
+}
+
 @Catch()
 export class ApiExceptionFilter implements ExceptionFilter {
   private readonly logger = new Logger('http')

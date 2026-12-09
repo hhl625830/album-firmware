@@ -14,7 +14,7 @@ import { AppModule } from './app.module'
 import { attestAiService, logAttestation } from './common/ai-attest'
 import { assertSecureConfig, checkConfig, isProduction, providerModes } from './common/config'
 import { Db, migrate } from './common/db'
-import { ApiExceptionFilter, traceMiddleware } from './common/http'
+import { ApiExceptionFilter, requestLogMiddleware, traceMiddleware } from './common/http'
 
 dotenv.config({ path: process.env.ENV_FILE || path.resolve(__dirname, '../.env') })
 
@@ -97,6 +97,7 @@ async function bootstrap() {
     express.raw({ type: ['audio/wav', 'audio/x-wav', 'audio/wave', 'application/octet-stream'], limit: '512kb' })
   )
   app.use(traceMiddleware)
+  app.use(requestLogMiddleware)
   app.useGlobalFilters(new ApiExceptionFilter())
 
   const db = app.get(Db)
