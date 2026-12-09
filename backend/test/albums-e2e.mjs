@@ -506,6 +506,51 @@ test('pending.display_config：来自 devices.prefs 的免打扰 + 骨架轮播 
   }
 })
 
+/* ==================== G07：轮播分档（运维开关，非产品接口） ==================== */
+
+test('prefs.slideshow_interval_ms 覆盖固件常量；坏值/缺省回到 0', async () => {
+  await stopServer()
+  process.env.DB_DRIVER = 'pglite'
+  process.env.PGLITE_PATH = DB_DIR
+  const { Db } = require(path.join(ROOT, 'dist', 'common', 'db.js'))
+  const { slideshowIntervalOf } = require(path.join(ROOT, 'dist', 'command', 'command.service.js'))
+
+  /* 夹紧规则：与固件 DISPLAY_INTERVAL_MIN_MS/MAX_MS 同口径，坏值回 0 */
+  assert.equal(slideshowIntervalOf({ slideshow_interval_ms: 15000 }), 15000)
+  assert.equal(slideshowIntervalOf({ slideshow_interval_ms: 500 }), 1000, '低于下限夹到 1000')
+  assert.equal(slideshowIntervalOf({ slideshow_interval_ms: 999999 }), 600000, '高于上限夹到 600000')
+  assert.equal(slideshowIntervalOf({ slideshow_interval_ms: 'abc' }), 0, '坏值回 0（走固件常量）')
+  assert.equal(slideshowIntervalOf({}), 0)
+  assert.equal(slideshowIntervalOf(null), 0)
+
+  const db = await Db.open()
+  try {
+    await db.query(
+      `UPDATE devices SET prefs = COALESCE(prefs, '{}'::jsonb) || $2::jsonb WHERE id = $1`,
+      [S.deviceId, JSON.stringify({ slideshow_interval_ms: 15000 })]
+    )
+  } finally {
+    await db.close()
+  }
+
+  await startServer()
+  const on = await api('/v1/devices/pending', { device: S.deviceToken })
+  assert.equal(on.status, 200, JSON.stringify(on.body))
+  assert.deepEqual(on.body.display_config.slideshow, { interval_ms: 15000 }, '运维开关生效')
+  assert.deepEqual(on.body.display_config.quiet_hours, { start: '23:30', end: '06:15' }, '免打扰不受影响')
+
+  await stopServer()
+  const db2 = await Db.open()
+  try {
+    await db2.query(`UPDATE devices SET prefs = prefs - 'slideshow_interval_ms' WHERE id = $1`, [S.deviceId])
+  } finally {
+    await db2.close()
+  }
+  await startServer()
+  const off = await api('/v1/devices/pending', { device: S.deviceToken })
+  assert.deepEqual(off.body.display_config.slideshow, { interval_ms: 0 }, '删掉开关回到固件常量')
+})
+
 test('display_config 不写库：pending_commands 仍只有那条 display 命令', async () => {
   await stopServer()
   process.env.DB_DRIVER = 'pglite'

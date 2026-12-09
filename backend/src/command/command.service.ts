@@ -12,7 +12,9 @@ import { randomUUID } from 'node:crypto'
 import {
   DEFAULT_QUIET_HOURS,
   PLAYLIST_MAX,
-  SLIDESHOW_INTERVAL_MS
+  SLIDESHOW_INTERVAL_MS,
+  SLIDESHOW_MAX_MS,
+  SLIDESHOW_MIN_MS
 } from '../album/album.config'
 import { AlbumService } from '../album/album.service'
 import { Db } from '../common/db'
@@ -45,6 +47,29 @@ function quietHoursOf(prefs: unknown): QuietHours {
     return { start: raw.start, end: raw.end }
   }
   return { start: DEFAULT_QUIET_HOURS.start, end: DEFAULT_QUIET_HOURS.end }
+}
+
+/**
+ * 轮播间隔的**运维分档开关**：`devices.prefs.slideshow_interval_ms`。
+ *
+ * 为什么需要：G07 的轮播标定要在同一台真机上逐档观测（15s / 30s / 60s）。
+ * 若只能改固件常量，每档都要重编译重烧录，观测一次要几分钟且换档过程本身
+ * 会干扰「手动翻页后是否被覆盖」的判断。而「云端覆盖固件默认值」本来就是
+ * 已设计好的路径（display_config.slideshow.interval_ms，0 = 走固件常量），
+ * 这里只是把它接上一个可写入口 —— **不改产品接口、不加用户可见设置**。
+ *
+ * 缺省/坏值一律回到 0（走固件常量），非零夹紧到与固件同一区间，
+ * 绝不让云端下发一个设备会静默夹紧到别处的值。
+ *
+ * 导出仅为单测：夹紧规则属「云端与固件必须同口径」的契约，值得单独钉死。
+ */
+export function slideshowIntervalOf(prefs: unknown): number {
+  const raw = (prefs as { slideshow_interval_ms?: unknown } | null)?.slideshow_interval_ms
+  const n = typeof raw === 'number' ? raw : Number(raw)
+  if (!Number.isFinite(n) || n <= 0) {
+    return SLIDESHOW_INTERVAL_MS
+  }
+  return Math.min(Math.max(Math.floor(n), SLIDESHOW_MIN_MS), SLIDESHOW_MAX_MS)
 }
 
 export interface DisplayInput {
@@ -109,8 +134,8 @@ export class CommandService {
       })),
       display_config: {
         quiet_hours: quietHoursOf(device.prefs),
-        // 待 T04 真机标定后写回固件常量（架构 §8.2 / G07）：云端先给骨架默认值 0
-        slideshow: { interval_ms: SLIDESHOW_INTERVAL_MS },
+        // 0 = 走固件常量；G07 分档实测时由 devices.prefs 覆盖（见 slideshowIntervalOf）
+        slideshow: { interval_ms: slideshowIntervalOf(device.prefs) },
         album: { template_id: templateId, playlist },
         // 缺省空组 = 回退完整适配；只有 asset_id，无 URL / 字节
         portrait_pairs: []

@@ -1,0 +1,72 @@
+{
+  "_what": "SLIDESHOW_INTERVAL_MS 真机实测原始证据（G07 第二项）。只记录机器可判定的时间戳，不做「来得不及看清」这类人的判断。",
+  "_device": "ESP32-S31-Korvo-1 V1.1 / 4.3in 800x480 / 固件含 2026-12-09 轮播接线修复",
+  "_method": [
+    "1. 分档：backend/scripts/set_slideshow_tier.mjs 写 devices.prefs.slideshow_interval_ms，设备下次轮询（≤3s）生效，无需重烧录",
+    "2. 采集：scripts/frame_serial_log.sh 只读串口，时间戳取固件 uptime_ms（非主机时间，不受 USB 延迟影响）",
+    "3. 换图判据：app_photo: event=slideshow tick=advance interval=<档位> 紧跟 event=browse_show dir=1 即发生一次真实换图",
+    "4. 间隔 = 相邻两次 tick=advance 的 uptime 差"
+  ],
+  "_blockers_fixed_the_same_day": [
+    "轮播此前只打日志不换图（SLIDESHOW_ADVANCE 分支无任何消费方），真机上从未发生过自动换图 —— 没有可观测对象，标定无法开始",
+    "pending 每 3s 重发同一份 display_config，旧实现解析成功即投 EV_DISPLAY_CONFIG，消费方每次 slideshow_init → 节拍每 3s 归零，即使接线也不可能到点"
+  ],
+  "tiers": [
+    {
+      "interval_ms": 15000,
+      "phase": "pre_fix_wiring_only",
+      "advance_uptime_ms": [68656, 84484, 99844, 115031, 130570],
+      "gaps_ms": [15828, 15360, 15187, 15539],
+      "note": "仅完成接线、尚未夹住空闲等待；抖动 0.19~0.83s"
+    },
+    {
+      "interval_ms": 15000,
+      "phase": "post_fix",
+      "advance_uptime_ms": [21170, 36170, 51940, 66940, 81940],
+      "gaps_ms": [15000, 15770, 15000, 15000],
+      "note": "含手动翻页前置；抖动 0~0.77s"
+    },
+    {
+      "interval_ms": 30000,
+      "phase": "post_fix",
+      "advance_uptime_ms": [102253, 132903, 163349, 193968],
+      "gaps_ms": [30650, 30446, 30619]
+    },
+    {
+      "interval_ms": 60000,
+      "phase": "post_fix",
+      "advance_uptime_ms": [232690, 292690],
+      "gaps_ms": [60000]
+    }
+  ],
+  "manual_not_overridden": {
+    "criterion": "手动翻页后，自动换图不得在间隔内覆盖用户刚翻到的画面",
+    "tier_ms": 15000,
+    "swipe_uptime_ms": 3290,
+    "swipe_log": "app_touch: event=browse_swipe dx=-500 dy=0 dir=1 / app_photo: event=browse_show dir=1 ordinal=3",
+    "next_auto_advance_uptime_ms": 21170,
+    "delta_ms": 17880,
+    "verdict": true,
+    "evidence_note": "翻页后 17.9s 内没有自动换图，≥ 档位 15s；策略层另有 host 断言 t_slideshow 覆盖「手动操作重置节拍」全部分支。局限：本次注入时刻距旧节拍仅差约 1s，未做「临界 2s 前翻页」的对抗性验证。",
+    "not_covered": "未用真人手指手势（走的是 touch→EV_PHOTO_BROWSE 同一条链路）"
+  },
+  "offline_continues": {
+    "criterion": "断网时本地轮播不中断",
+    "method": "停掉本地后端（设备侧 poll 全失败、MQTT 重连失败），设备仍插着卡、缓存 10 张",
+    "tier_ms": 30000,
+    "advance_uptime_ms": [33471, 63471, 93471, 123471, 153471],
+    "gaps_ms": [30000, 30000, 30000, 30000],
+    "verdict": true,
+    "evidence_note": "全程 step_fail act=poll r=2（请求失败）与轮播交替出现，换图间隔仍准点为 30.0s",
+    "pre_fix_counter_evidence": "同条件下未修复时实测 235695→290803 = 55108ms：轮询退避的 sleep 覆盖了轮播节拍，30s 档被拉到 55s。修复方式：空闲等待取 min(轮询退避, slideshow_ms_to_next)"
+  },
+  "readable": {
+    "criterion": "长辈来得及看清一张",
+    "tier_ms": null,
+    "verdict": null,
+    "status": "UNMEASURED",
+    "why": "「来得及看清」是人眼判断，工具与日志都不能替代；必须由真实长辈/实测人在真机前逐档判定并署名"
+  },
+  "calibrated": false,
+  "summary": "轮播已真正在真机上换图，15s/30s/60s 三档准点（抖动 ≤0.8s）；manual_not_overridden 与 offline_continues 两项有真机机器证据；readable 待人工判定后方可写回 SLIDESHOW_INTERVAL_MS。G07 第二项仍未冻结。"
+}

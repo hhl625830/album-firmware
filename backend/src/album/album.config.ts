@@ -77,3 +77,11 @@ export const DEFAULT_QUIET_HOURS: Readonly<{ start: string; end: string }> = Obj
 
 /** 轮播间隔：架构 §8.2 要求 T04 真机标定后写回，云端先给骨架默认值 0 */
 export const SLIDESHOW_INTERVAL_MS = 0
+
+/**
+ * 云端下发值的合法区间，与固件 `DISPLAY_INTERVAL_MIN_MS / MAX` 同一口径
+ * （firmware/components/app_core/include/display_config.h）。两边不一致时，
+ * 设备会静默夹紧到另一个值 —— 标定记录就对不上了。
+ */
+export const SLIDESHOW_MIN_MS = 1000
+export const SLIDESHOW_MAX_MS = 600000

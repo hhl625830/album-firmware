@@ -175,5 +175,50 @@ int main(void)
     t_eq_int(display_config_parse("{\"commands\":[]}", 15, &t), APP_ERR_NOT_FOUND, "缺 display_config");
     t_eq_int(display_config_parse(NULL, 0, &t), APP_ERR_INVALID_ARG, "NULL 输入拒绝");
 
+    /* display_config_changed：pending 每 3s 重发同一份配置，必须判「没变」，
+     * 否则消费方每次重init，轮播节拍永远攒不够（真机 0 次自动换图的根因之一）。 */
+    t_begin("display_config_changed 只认真变化");
+    {
+        display_config_t a;
+        display_config_t b;
+        good(body, sizeof(body), 3, 30000U);
+        (void)display_config_parse(body, strlen(body), &a);
+        (void)display_config_parse(body, strlen(body), &b);
+        t_true(!display_config_changed(&a, &b), "同一份报文重复解析 = 没变");
+
+        good(body, sizeof(body), 3, 60000U);
+        (void)display_config_parse(body, strlen(body), &b);
+        t_true(display_config_changed(&a, &b), "interval 变了要通知");
+
+        good(body, sizeof(body), 2, 30000U);
+        (void)display_config_parse(body, strlen(body), &b);
+        t_true(display_config_changed(&a, &b), "playlist 变短要通知");
+
+        good(body, sizeof(body), 3, 30000U);
+        (void)display_config_parse(body, strlen(body), &b);
+        {
+            /* 顺序变了但内容相同：模板顺序即云端排序语义，必须算变化 */
+            char swapped[DISPLAY_ASSET_ID_MAX];
+            memcpy(swapped, b.album.playlist[0], sizeof(swapped));
+            memcpy(b.album.playlist[0], b.album.playlist[1], DISPLAY_ASSET_ID_MAX);
+            memcpy(b.album.playlist[1], swapped, DISPLAY_ASSET_ID_MAX);
+        }
+        t_true(display_config_changed(&a, &b), "playlist 顺序变了要通知");
+
+        good(body, sizeof(body), 3, 30000U);
+        (void)display_config_parse(body, strlen(body), &b);
+        b.quiet.end_hour = 8U;
+        t_true(display_config_changed(&a, &b), "免打扰时段变了要通知");
+
+        {
+            display_config_t d;
+            display_config_default(&d);
+            t_true(display_config_changed(&d, &a), "缺省 → 首次成功解析要通知");
+            t_true(!display_config_changed(&d, &d), "两份都未解析过 = 不通知");
+            t_true(display_config_changed(NULL, &a), "NULL 与有效快照 = 变化");
+            t_true(!display_config_changed(NULL, NULL), "同指针 NULL = 没变");
+        }
+    }
+
     return t_summary();
 }

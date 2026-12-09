@@ -226,8 +226,53 @@ app_err_t display_config_parse(const char *json, size_t len, display_config_t *o
     return APP_OK;
 }
 
-bool display_config_in_quiet(const display_config_t *cfg, uint8_t hour, uint8_t minute)
+/** 逐字段比较，不 memcmp 整块：结构体有 padding，未写到的字节不能算「变了」。 */
+bool display_config_changed(const display_config_t *a, const display_config_t *b)
 {
+    if (a == b) {
+        return false;
+    }
+    if (a == NULL || b == NULL) {
+        return true;
+    }
+    if (a->valid != b->valid) {
+        return true;
+    }
+    if (!a->valid) {
+        /* 两份都还没成功解析过：等同缺省，没有可通知的内容 */
+        return false;
+    }
+    if (a->quiet.start_hour != b->quiet.start_hour ||
+        a->quiet.start_min != b->quiet.start_min ||
+        a->quiet.end_hour != b->quiet.end_hour ||
+        a->quiet.end_min != b->quiet.end_min) {
+        return true;
+    }
+    if (a->slideshow.interval_ms != b->slideshow.interval_ms) {
+        return true;
+    }
+    if (strcmp(a->album.template_id, b->album.template_id) != 0 ||
+        a->album.count != b->album.count) {
+        return true;
+    }
+    for (uint8_t i = 0; i < a->album.count; i++) {
+        if (strcmp(a->album.playlist[i], b->album.playlist[i]) != 0) {
+            return true;
+        }
+    }
+    if (a->pairs.count != b->pairs.count) {
+        return true;
+    }
+    for (uint8_t i = 0; i < a->pairs.count; i++) {
+        if (strcmp(a->pairs.pairs[i][0], b->pairs.pairs[i][0]) != 0 ||
+            strcmp(a->pairs.pairs[i][1], b->pairs.pairs[i][1]) != 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool display_config_in_quiet(const display_config_t *cfg, uint8_t hour, uint8_t minute){
     if (cfg == NULL || hour > 23U || minute > 59U) {
         return false;
     }

@@ -81,6 +81,18 @@ app_err_t display_config_parse(const char *json, size_t len, display_config_t *o
 /** 取当前 RAM 快照（只读，调用方不得改）。始终返回非空指针。 */
 const display_config_t *display_config_snapshot(void);
 
+/**
+ * 两份快照**语义**是否不同（逐字段比较，padding/未使用字节不参与）。
+ *
+ * 为什么需要：pending 每 3s 回一次，`display_config` 几乎每次都原样重发。
+ * 若每次解析成功都当「配置变了」，消费方（轮播 / UI / 竖屏配对）就被反复
+ * 重新初始化 —— 轮播尤其致命：每 3s 重置一次节拍，间隔永远攒不够，
+ * 「到点换图」永远不会发生。只有真变化才通知。
+ *
+ * @param a,b 任一为 NULL 按「与空配置不同」处理（首次解析即视为变化）。
+ */
+bool display_config_changed(const display_config_t *a, const display_config_t *b);
+
 /** 仅供 host 单测复位：把模块内快照清回缺省值。 */
 void display_config_reset_for_test(void);
 

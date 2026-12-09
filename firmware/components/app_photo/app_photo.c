@@ -169,8 +169,14 @@ static ce_result_t port_poll(void *user, cmd_exec_job_t *out)
 
     /* display_config 是 pending 的可选展示配置快照：非命令、不 ack、存 RAM。
      * 解析失败（非法整份作废）由 display_config 自己保留上次有效值，这里不产事件；
-     * 成功才投 EV_DISPLAY_CONFIG，让 UI / 轮播 / 竖屏配对重新读快照。 */
-    if (display_config_parse(body, len, NULL) == APP_OK) {
+     * 成功**且内容真变了**才投 EV_DISPLAY_CONFIG。
+     *
+     * 为什么必须判变化：pending 每 3s 轮询一次，云端几乎每次都原样重发这份配置。
+     * 旧实现「解析成功就投事件」，消费方（轮播）每次重init → 节拍每 3s 归零，
+     * 自动换图间隔永远攒不够，轮播名存实亡。 */
+    const display_config_t before = *display_config_snapshot();
+    if (display_config_parse(body, len, NULL) == APP_OK &&
+        display_config_changed(&before, display_config_snapshot())) {
         app_event_t ev = {0};
         ev.id = EV_DISPLAY_CONFIG;
         (void)app_event_post(&ev);
@@ -1027,8 +1033,17 @@ static void run_unbind_local(void)
 /** 低频轮播策略实例：只产决策，不产命令（命令链仍由 cmd_exec 独占）。 */
 static slideshow_t s_slideshow;
 
-/** 在空闲拍里跑一次策略：手动操作 / 免打扰 / 操作中三分支，全部纯逻辑。 */
-static void slideshow_tick(bool user_action)
+/**
+ * 在空闲拍里跑一次策略：手动操作 / 免打扰 / 操作中三分支，全部纯逻辑。
+ *
+ * @return true = 本拍到点，请调用方走**既有 browse 路径**换下一张。
+ *
+ * 为什么不在本函数里直接换图：手动翻页与自动轮播必须是**同一条**上屏路径
+ * （同一个 pin/unpin 账本、同一个「屏上现在是哪一张」的副本 s_cur_asset）。
+ * 各写一份迟早会出现「自动换的下一张」与「手滑的下一张」不是同一序列，
+ * 用户滑到的和自动跳到的对不上，账本也会分叉。
+ */
+static bool slideshow_tick(bool user_action)
 {
     const display_config_t *cfg = display_config_snapshot();
     uint8_t hour = 0U;
@@ -1036,22 +1051,28 @@ static void slideshow_tick(bool user_action)
     const bool quiet = time_ok && display_config_in_quiet(cfg, hour, 0U);
 
     app_state_t st;
-    bool busy = false;
+    bool busy = true; /* 拿不到状态 = 不换图：宁可不转，也不在未知界面上乱切 */
+    bool watching = false;
     if (app_state_get(&st) == APP_OK) {
+        watching = (st.scene == (uint8_t)SCENE_PHOTO);
         busy = (st.scene == (uint8_t)SCENE_PAIR || st.scene == (uint8_t)SCENE_OTA ||
                 st.scene == (uint8_t)SCENE_CONFIRM_UNBIND ||
                 st.scene == (uint8_t)SCENE_LISTENING ||
                 st.scene == (uint8_t)SCENE_VOICE_RECORDING);
     }
+    /* 只有「正在看照片」才轮播：思考中 / 没找到 / 配网引导 / 故障提示这些界面上
+     * 自动换图会把用户正在读的信息直接冲掉。 */
+    if (!watching) {
+        busy = true;
+    }
 
     const slideshow_action_t act = slideshow_update(&s_slideshow, app_core_uptime_ms(),
                                                      user_action, quiet, busy);
     if (act == SLIDESHOW_ADVANCE) {
-        /* 到点也只做「下一步该换」的记录：真正的换图由既有 show_assets /
-         * photo_show 端口执行，这里不产生命令、不 ack，与 cmd_exec 解耦。 */
-        APP_LOGI(TAG, "slideshow", "tick=advance interval=%u",
-                 (unsigned)s_slideshow.interval_ms);
+        APP_LOGI(TAG, "slideshow", "tick=advance interval=%u", (unsigned)s_slideshow.interval_ms);
+        return true;
     }
+    return false;
 }
 
 static void photo_task(void *arg)
@@ -1084,7 +1105,7 @@ static void photo_task(void *arg)
             if (browse >= 0) {
                 /* 用户手动翻页：重置轮播节拍，否则下一拍低优先级轮播会把
                  * 刚翻到的这张覆盖掉 */
-                slideshow_tick(true);
+                (void)slideshow_tick(true);
                 run_browse((uint8_t)browse);
                 continue;
             }
@@ -1094,9 +1115,15 @@ static void photo_task(void *arg)
              * 用户点选最多等当前这一步命令做完（一步 = 一次 HTTP/落盘）。 */
             const int16_t sel = __atomic_exchange_n(&s_pending_select, -1, __ATOMIC_ACQ_REL);
             /* 手动点选先喂给轮播策略：它要重置节拍，用户刚点的画面不能被下一拍覆盖 */
-            slideshow_tick(sel >= 0);
+            const bool advance = slideshow_tick(sel >= 0);
             if (sel >= 0) {
                 run_select((uint8_t)sel);
+                continue;
+            }
+            /* 自动轮播到点：与手动翻页共用 run_browse，只取本地缓存里的下一张，
+             * 不产生命令、不 ack、不联网（断网时照样轮播，这正是 G07 判据之一）。 */
+            if (advance) {
+                run_browse(APP_BROWSE_DIR_NEXT);
                 continue;
             }
             /* 一轮检索的收尾（先上屏、再补缩略图）。一次一件，做完回来看命令 */
@@ -1104,7 +1131,18 @@ static void photo_task(void *arg)
                 continue;
             }
             /* 可被 app_task_notify() 提前打断：配对完成 / MQTT 通知 / 点选 / 检索都靠它 */
-            (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(sleep_ms));
+            /**
+             * 空闲等待要同时满足两个节拍：命令轮询的退避 sleep 与轮播的到下张剩余时间。
+             *
+             * 只用 sleep_ms 会漏掉后半个：断网时轮询退回长 sleep（真机实测 30s 档被拉到
+             * 55s 才换一张），而轮播本该保持准点。所以取两者较小值 —— 只提前醒，不多等。
+             */
+            const uint32_t adv_ms = slideshow_ms_to_next(&s_slideshow, app_core_uptime_ms());
+            uint32_t wait_ms = sleep_ms;
+            if (adv_ms > 0U && adv_ms < wait_ms) {
+                wait_ms = adv_ms;
+            }
+            (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(wait_ms));
             continue;
         }
 
