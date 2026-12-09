@@ -81,9 +81,10 @@
 | 项 | 方案 |
 |---|---|
 | 位置 | 列表项副行 / 预览信息行 |
-| 格式 | 「拍摄：{{capture_time 或 未知}} · 上传：{{upload_time}}」 |
-| 缺失 | `capture_time` 为 null → 显示「未知」（`time-unknown` `#6C6C70`），字重正常 |
-| 硬规则 | **禁止用 upload_time 冒充 capture_time**；字段标签必须写全「拍摄」「上传」二字 |
+| 格式 | 「拍摄：{{capture_time 或 未知}} · {{place_name}} · 上传：{{upload_time}}」；无地点时省略 `place_name`，不显示「未知地点」 |
+| 缺失 | `capture_time` 为 null → 显示「未知」（`time-unknown` `#6C6C70`），字重正常；`place_name` 为空 → 整段地点省略 |
+| 硬规则 | **禁止用 upload_time 冒充 capture_time**；字段标签必须写全「拍摄」「上传」二字；地点只展示粗地名，不展示精确地址 |
+| 数据来源 | `capture_time` 来自 EXIF；`place_name` 来自 EXIF GPS 逆地理（V1.6）；无 GPS 不猜 |
 | Token | 26px `font-footnote`，正常 `#6C6C70`；「未知」同色，不用警示色 |
 
 ---
