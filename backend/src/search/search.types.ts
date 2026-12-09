@@ -70,6 +70,25 @@ export interface SearchConfig {
   effective_top_k: number
   /** 后端不直连向量供应商，仅用于配置展示与自检 */
   embed_dim: number
+  /**
+   * real 模式全库扫描的批大小。峰值内存 ≈ 一批 embedding（512 维 × 8B × batch）。
+   * 太小则往返多，太大则单批吃内存；500 条约 3MB，是实测可接受值。
+   */
+  scan_batch: number
+  /**
+   * 单次查询扫描行数上限。超限停止扫描、返回已算 topK 并标 low_confidence ——
+   * 宁可给「可能不全但相关」的结果，也不给 0 结果。防十万级库拖死单次请求。
+   */
+  scan_max_rows: number
+  /** 单次查询扫描时间上限（ms）。与行数上限先到先停。 */
+  scan_budget_ms: number
+}
+
+/** env 数值夹紧：手滑配 0 / 负数 / 超大值都不能让检索崩溃 */
+function clampInt(raw: string | undefined, fallback: number, min: number, max: number): number {
+  const n = Number(raw)
+  if (!Number.isFinite(n)) return fallback
+  return Math.min(max, Math.max(min, Math.floor(n)))
 }
 
 function normalizeMode(raw: string | undefined, fallback: string): string {
@@ -108,10 +127,18 @@ export function resolveSearchConfig(env: NodeJS.ProcessEnv = process.env): Searc
   const rawDim = Number(env.EMBED_DIM || 512)
   const embedDim = Number.isFinite(rawDim) && rawDim > 0 ? Math.floor(rawDim) : 512
 
+  /* 批大小与总行数上限必须自洽：batch > max_rows 时永远扫不完一批，直接抬到同值，
+   * 避免「配了 batch=2000 / rows=500 就一条都不返回」这种静默错误。 */
+  const scanBatch = clampInt(env.SCAN_BATCH, 500, 50, 2000)
+  const scanMaxRows = Math.max(scanBatch, clampInt(env.SCAN_MAX_ROWS, 20000, 100, 100000))
+
   return {
     index_mode: indexMode,
     search_engine: engineRaw as Engine,
     effective_top_k: MAX_EFFECTIVE_TOP_K,
-    embed_dim: embedDim
+    embed_dim: embedDim,
+    scan_batch: scanBatch,
+    scan_max_rows: scanMaxRows,
+    scan_budget_ms: clampInt(env.SCAN_BUDGET_MS, 800, 50, 5000)
   }
 }

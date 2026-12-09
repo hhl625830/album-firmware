@@ -39,6 +39,11 @@ const INDEX_VERSION = 'v1'
 
 interface Candidate extends RankedHit {}
 
+/** 向量命中额外带 created（时间序 tie-break）；词面 RankedHit 没有这一列。 */
+interface VecHit extends Candidate {
+  created: number
+}
+
 @Injectable()
 export class SearchService {
   private readonly logger = new Logger('search')
@@ -129,6 +134,74 @@ export class SearchService {
 
   /* ---------------- real：query 向量 → 余弦 → 降级 ---------------- */
 
+  /**
+   * keyset 分页扫描本户全部可检索资产（real 模式）。
+   *
+   * 为什么不再 `LIMIT 200`：按 `created_at DESC` 截断会让**上传早的老照片永远
+   * 进不了候选集**——用户搜「去年夏天」，去年那批恰好最早传，返回 0 且无报错。
+   * 全库可检索是 V1.6 R17「时间进入检索」的前提，不是性能优化。
+   *
+   * 为什么要有双预算：十万级库把全部 embedding 传进内存会拖死单次请求。行数
+   * （scan_max_rows）与时间（scan_budget_ms）先到先停；超限由调用方把结果标
+   * low_confidence 并照常返回，不假称「全库都看过了」。
+   *
+   * 为什么 keyset 而不是 OFFSET：深翻页不会越翻越慢；pglite 与 postgres 同一条 SQL。
+   */
+  private async scanCandidates(
+    householdId: string,
+    filter: { sql: string; params: any[] },
+    budget: { batch: number; maxRows: number; budgetMs: number }
+  ): Promise<{ rows: any[]; truncated: boolean }> {
+    const rows: any[] = []
+    const started = Date.now()
+    let cursorAt: string | null = null
+    let cursorId: string | null = null
+    let truncated = false
+
+    while (rows.length < budget.maxRows) {
+      if (Date.now() - started > budget.budgetMs) {
+        truncated = true
+        break
+      }
+      const limit = Math.min(budget.batch, budget.maxRows - rows.length)
+      const params: any[] = [householdId, ...filter.params]
+      let keyset = ''
+      if (cursorAt !== null) {
+        // 占位从 filter 之后开始：householdId=$1，filter 占 $2..$n，游标接在后面
+        const n = filter.params.length + 2
+        keyset = `AND (a.created_at, a.id) < ($${n}, $${n + 1})`
+        params.push(cursorAt, cursorId)
+      }
+      const limitIdx = params.length + 1
+      params.push(limit)
+
+      const batchRows = await this.db.query<any>(
+        `SELECT a.id, a.created_at, a.content_sha256, ai.search_text, ai.embedding
+           FROM assets a
+           LEFT JOIN asset_index ai
+             ON ai.asset_id = a.id AND ai.household_id = a.household_id
+          WHERE a.household_id = $1 AND a.deleted_at IS NULL
+            AND a.upload_status = 'verified' AND a.index_status = 'ready'
+            ${filter.sql}
+            ${keyset}
+          ORDER BY a.created_at DESC, a.id DESC
+          LIMIT $${limitIdx}`,
+        params
+      )
+      if (batchRows.length === 0) break
+
+      rows.push(...batchRows)
+      const last = batchRows[batchRows.length - 1]
+      cursorAt = isoOf(last.created_at)
+      cursorId = String(last.id)
+      // 不足一批 = 到底了，不用再发一轮空查询
+      if (batchRows.length < limit) break
+    }
+
+    if (rows.length >= budget.maxRows) truncated = true
+    return { rows, truncated }
+  }
+
   private async hybridSearch(
     householdId: string,
     intent: QueryIntent,
@@ -176,37 +249,39 @@ export class SearchService {
      * 改成 LEFT JOIN 后：没有向量的行 cosine 恒 0（自然被过滤），但只要它有真实标签，
      * 词面兜底仍然能命中；等 indexer 补齐向量后自动进入 hybrid。
      */
-    const rows = await this.db.query<any>(
-      `SELECT a.id, a.created_at, a.content_sha256, a.captured_at, ai.search_text, ai.embedding
-         FROM assets a
-         LEFT JOIN asset_index ai
-           ON ai.asset_id = a.id AND ai.household_id = a.household_id
-        WHERE a.household_id = $1 AND a.deleted_at IS NULL
-          AND a.upload_status = 'verified' AND a.index_status = 'ready'
-          ${filter.sql}
-        ORDER BY a.created_at DESC, a.id DESC
-        LIMIT $${filter.params.length + 2}`,
-      [householdId, ...filter.params, MAX_CANDIDATES]
-    )
+    const { rows, truncated } = await this.scanCandidates(householdId, filter, {
+      batch: this.config.scan_batch,
+      maxRows: this.config.scan_max_rows,
+      budgetMs: this.config.scan_budget_ms
+    })
 
-    const vectorHits: Candidate[] = rows
-      .map((r) => ({
+    /* 向量命中：跳过没有向量的行（mock→real 切换期的存量资产），它们交给下面的
+     * 词面兜底。扫描被预算截断时，结果一律标 low_confidence —— 用户拿到的是
+     * 「已扫描范围内最相关的 k 张」，而不是假装全库都看过了。 */
+    const vectorHits: VecHit[] = []
+    for (const r of rows) {
+      const vec = toVector(r.embedding)
+      if (vec.length === 0) continue // mock→real 切换期：有标签无向量，交给词面兜底
+      const raw = cosine(queryVector, vec)
+      if (raw <= 0) continue
+      const score = round4(raw)
+      vectorHits.push({
         id: String(r.id),
         created: timeOf(r.created_at),
-        raw: cosine(queryVector, toVector(r.embedding))
-      }))
-      .filter((r) => r.raw > 0)
-      .map((r) => ({
-        id: r.id,
-        created: r.created,
-        score: round4(r.raw),
-        low_confidence: round4(r.raw) < 0.5
-      }))
-      .sort(compareCandidates)
-      .slice(0, k)
+        score,
+        low_confidence: score < 0.5
+      })
+    }
+    vectorHits.sort(compareCandidates)
 
-    if (vectorHits.length >= k) {
-      const items = await this.toHits(householdId, vectorHits)
+    if (truncated) {
+      for (const hit of vectorHits) hit.low_confidence = true
+    }
+
+    const topVector = vectorHits.slice(0, k)
+
+    if (topVector.length >= k) {
+      const items = await this.toHits(householdId, topVector)
       return {
         status: items.length ? 'matched' : 'not_found',
         items,
@@ -216,7 +291,8 @@ export class SearchService {
       }
     }
 
-    // 按设计 §4.1：召回不足 topK → 在同批行上重跑词面匹配
+    // 按设计 §4.1：召回不足 topK → 在**已扫描的行**上重跑词面匹配。
+    // 流式扫描后 rows 不再是单批，但语义不变：仍覆盖本轮实际看过的全部候选。
     const tokens = tokenize(text)
     const lexicalRows: LexicalRow[] = rows.map((r) => ({
       id: String(r.id),
@@ -224,10 +300,13 @@ export class SearchService {
       search_text: this.textOf(r)
     }))
     const keywordHits = rank(tokens, lexicalRows, k)
+    if (truncated) {
+      for (const hit of keywordHits) hit.low_confidence = true
+    }
 
     // 词面更强或相等 → 标记 keyword_fallback；向量本来就更好则不必假降级。
     // 两边都空 = 真无匹配：按 PRD §4.3 记 not_found + degraded_from=null。
-    if (keywordHits.length === 0 && vectorHits.length === 0) {
+    if (keywordHits.length === 0 && topVector.length === 0) {
       return {
         status: 'not_found',
         items: [],
@@ -236,9 +315,9 @@ export class SearchService {
         parsed: this.parsedOf(intent)
       }
     }
-    const useKeyword = keywordHits.length >= vectorHits.length
+    const useKeyword = keywordHits.length >= topVector.length
     if (useKeyword) this.logDegraded(ENGINE.KEYWORD_FALLBACK, householdId, requestId)
-    const chosen = useKeyword ? keywordHits : vectorHits
+    const chosen = useKeyword ? keywordHits : topVector
     const items = await this.toHits(householdId, chosen)
     return {
       status: items.length ? 'matched' : 'not_found',
@@ -379,6 +458,16 @@ function compareCandidates(
   if (a.score !== b.score) return b.score - a.score
   if (a.created !== b.created) return b.created - a.created
   return a.id === b.id ? 0 : a.id < b.id ? 1 : -1
+}
+
+/**
+ * 游标时间归一化：pg 返回 Date，fakeDb / pglite 可能返回字符串。
+ * keyset 比较要可比的 ISO 串；解析失败时原样返回（宁可下一页空，不要错序）。
+ */
+function isoOf(raw: unknown): string {
+  if (raw instanceof Date) return raw.toISOString()
+  const d = new Date(String(raw))
+  return Number.isNaN(d.getTime()) ? String(raw) : d.toISOString()
 }
 
 /** pg / pglite 对 float8[] 的返回形态可能是 number[] 或 '{...}' 字符串，两种都吃 */

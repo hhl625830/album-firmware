@@ -85,7 +85,20 @@ function fakeDb(store, leak = {}) {
         return store.assets.filter((a) => ready(a, params[0])).sort(byCreatedDesc).slice(0, params[1]).map((a) => ({ id: a.id }))
       }
       if (s.includes('ai.embedding')) {
-        return candidateRows(params[0]).map((a) => ({
+        // 尊重 LIMIT 与 keyset 游标：不模拟这两条，原「最近 200 条截断」的覆盖 bug
+        // 在测试里根本复现不出来（假 Db 会把全库一次返回，问题被掩盖）。
+        const limit = Number(params[params.length - 1]) || 200
+        const hasKeyset = s.includes('(a.created_at, a.id) <')
+        let list = candidateRows(params[0])
+        if (hasKeyset) {
+          const at = Date.parse(String(params[params.length - 3]))
+          const id = String(params[params.length - 2])
+          list = list.filter((a) => {
+            const t = Date.parse(a.created_at)
+            return t < at || (t === at && String(a.id) < id)
+          })
+        }
+        return list.slice(0, limit).map((a) => ({
           id: a.id,
           created_at: a.created_at,
           content_sha256: a.content_sha256,
@@ -439,4 +452,44 @@ test('删除（tombstone）后即时不命中：召回 SQL 恒定带 deleted_at 
   assert.ok(sql.includes("upload_status = 'verified'"), sql)
   assert.ok(sql.includes("index_status = 'ready'"), sql)
   assert.ok(sql.includes('household_id = $1') || sql.includes('a.household_id = $1'), sql)
+})
+
+test('覆盖：200 条之外的老照片也能被向量召回（keyset 全库扫描，非 LIMIT 200）', async () => {
+  // 构造：最近 200 张「城市」照片（向量与 query 正交），更早 100 张「海边」照片（同向）。
+  // 旧实现按 created_at DESC 截断 200 → 只看得到「城市」那批 → cosine 全 0 → not_found。
+  // 新实现 keyset 全库扫描 → 老照片 cosine=1 → 命中。这正是「搜去年夏天返回 0」的根因。
+  const assets = []
+  const indexEntries = {}
+  for (let i = 0; i < 200; i++) {
+    const id = `new-${String(i).padStart(3, '0')}`
+    assets.push(asset(id, HH_A, {
+      created_at: `2025-06-01T00:${String(Math.floor(i / 60)).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}Z`
+    }))
+    indexEntries[id] = { search_text: '城市', embedding: catVec }
+  }
+  for (let i = 0; i < 100; i++) {
+    const id = `old-${String(i).padStart(3, '0')}`
+    assets.push(asset(id, HH_A, {
+      created_at: `2024-01-01T00:${String(Math.floor(i / 60)).padStart(2, '0')}:${String(i % 60).padStart(2, '0')}Z`
+    }))
+    indexEntries[id] = { search_text: '海边', embedding: seaVec }
+  }
+  const store = storeOf(assets, indexEntries)
+  const db = fakeDb(store)
+  const svc = buildSearch(db, embedderOk(seaVec), {
+    INDEX_MODE: 'real',
+    SEARCH_ENGINE: 'hybrid',
+    SCAN_BATCH: 50
+  })
+  const out = await svc.search(HH_A, '找海边', 9)
+  assert.equal(out.status, 'matched')
+  assert.equal(out.items.length, 9)
+  for (const it of out.items) {
+    assert.ok(it.asset_id.startsWith('old-'), `应只命中 200 条之外的老照片，实得 ${it.asset_id}`)
+  }
+  // 300 条 / 每批 50 → 必须多轮扫描；第二批起带 keyset，且不得用 OFFSET
+  const scans = db.calls.filter((c) => c.sql.includes('ai.embedding'))
+  assert.ok(scans.length >= 6, `应多批扫描，实得 ${scans.length} 次`)
+  assert.ok(scans.some((c) => c.sql.includes('(a.created_at, a.id) <')), '应从第二批起带 keyset 游标')
+  assert.ok(!scans.some((c) => c.sql.toUpperCase().includes('OFFSET')), '不得用 OFFSET 深翻页')
 })
