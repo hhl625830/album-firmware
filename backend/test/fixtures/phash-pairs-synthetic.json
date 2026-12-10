@@ -1,0 +1,448 @@
+{
+  "_readme": "SYNTHETIC-PROXY eval set: positives are deterministic transforms of a subset of real L0 photos whose dHash is exactly reproducible by this script; they are NOT genuine family duplicates. Negatives are real distinct photos. For distribution probing only — do NOT write back phash.config.ts from this report.",
+  "eval_set": "合成变换代理集（真实 L0 子集+确定性变换，非真实家庭 duplicate 标注，禁止写回）",
+  "calibrated_at": "2026-12-09",
+  "pairs": [
+    {
+      "a": "53756883c8c98613",
+      "b": "53756883c8c98613",
+      "label": "duplicate",
+      "category": "synth_reencode_q92",
+      "note": "SYNTHETIC transform of a real L0 photo, NOT a genuine family re-upload/burst/crop. Proxy only — NOT a G07 freeze basis. asset=779fd066-abe7-4d82-acd6-d8a8a258c49c d=0"
+    },
+    {
+      "a": "53756883c8c98613",
+      "b": "53756883c8c98613",
+      "label": "duplicate",
+      "category": "synth_reencode_q75",
+      "note": "SYNTHETIC transform of a real L0 photo, NOT a genuine family re-upload/burst/crop. Proxy only — NOT a G07 freeze basis. asset=779fd066-abe7-4d82-acd6-d8a8a258c49c d=0"
+    },
+    {
+      "a": "53756883c8c98613",
+      "b": "4dad9aa7aa48db09",
+      "label": "duplicate",
+      "category": "synth_center_crop_96",
+      "note": "SYNTHETIC transform of a real L0 photo, NOT a genuine family re-upload/burst/crop. Proxy only — NOT a G07 freeze basis. asset=779fd066-abe7-4d82-acd6-d8a8a258c49c d=28"
+    },
+    {
+      "a": "53756883c8c98613",
+      "b": "638aaa268a8b49a9",
+      "label": "duplicate",
+      "category": "synth_center_crop_90",
+      "note": "SYNTHETIC transform of a real L0 photo, NOT a genuine family re-upload/burst/crop. Proxy only — NOT a G07 freeze basis. asset=779fd066-abe7-4d82-acd6-d8a8a258c49c d=32"
+    },
+    {
+      "a": "53756883c8c98613",
+      "b": "ab5ba70786aa89a5",
+      "label": "duplicate",
+      "category": "synth_center_crop_85",
+      "note": "SYNTHETIC transform of a real L0 photo, NOT a genuine family re-upload/burst/crop. Proxy only — NOT a G07 freeze basis. asset=779fd066-abe7-4d82-acd6-d8a8a258c49c d=34"
+    },
+    {
+      "a": "53756883c8c98613",
+      "b": "d3256d03ccc98611",
+      "label": "duplicate",
+      "category": "synth_downscale_60",
+      "note": "SYNTHETIC transform of a real L0 photo, NOT a genuine family re-upload/burst/crop. Proxy only — NOT a G07 freeze basis. asset=779fd066-abe7-4d82-acd6-d8a8a258c49c d=8"
+    },
+    {
+      "a": "79b5b1a9cab7d585",
+      "b": "79b5b1a9cab7d585",
+      "label": "duplicate",
+      "category": "synth_reencode_q92",
+      "note": "SYNTHETIC transform of a real L0 photo, NOT a genuine family re-upload/burst/crop. Proxy only — NOT a G07 freeze basis. asset=78e61866-4cf4-41f6-8f85-01b842498b79 d=0"
+    },
+    {
+      "a": "79b5b1a9cab7d585",
+      "b": "79b5b1a9cab7d585",
+      "label": "duplicate",
+      "category": "synth_reencode_q75",
+      "note": "SYNTHETIC transform of a real L0 photo, NOT a genuine family re-upload/burst/crop. Proxy only — NOT a G07 freeze basis. asset=78e61866-4cf4-41f6-8f85-01b842498b79 d=0"
+    },
+    {
+      "a": "79b5b1a9cab7d585",
+      "b": "b895b9a9eeafd185",
+      "label": "duplicate",
+      "category": "synth_center_crop_96",
+      "note": "SYNTHETIC transform of a real L0 photo, NOT a genuine family re-upload/burst/crop. Proxy only — NOT a G07 freeze basis. asset=78e61866-4cf4-41f6-8f85-01b842498b79 d=10"
+    },
+    {
+      "a": "79b5b1a9cab7d585",
+      "b": "d1d69289cd91d181",
+      "label": "duplicate",
+      "category": "synth_center_crop_90",
+      "note": "SYNTHETIC transform of a real L0 photo, NOT a genuine family re-upload/burst/crop. Proxy only — NOT a G07 freeze basis. asset=78e61866-4cf4-41f6-8f85-01b842498b79 d=19"
+    },
+    {
+      "a": "79b5b1a9cab7d585",
+      "b": "b2c292eba590d1a1",
+      "label": "duplicate",
+      "category": "synth_center_crop_85",
+      "note": "SYNTHETIC transform of a real L0 photo, NOT a genuine family re-upload/burst/crop. Proxy only — NOT a G07 freeze basis. asset=78e61866-4cf4-41f6-8f85-01b842498b79 d=29"
+    },
+    {
+      "a": "79b5b1a9cab7d585",
+      "b": "79b5a1a9eaa7d585",
+      "label": "duplicate",
+      "category": "synth_downscale_60",
+      "note": "SYNTHETIC transform of a real L0 photo, NOT a genuine family re-upload/burst/crop. Proxy only — NOT a G07 freeze basis. asset=78e61866-4cf4-41f6-8f85-01b842498b79 d=3"
+    },
+    {
+      "a": "3a1a06263f570e4a",
+      "b": "3a1a06263f570e4a",
+      "label": "duplicate",
+      "category": "synth_reencode_q92",
+      "note": "SYNTHETIC transform of a real L0 photo, NOT a genuine family re-upload/burst/crop. Proxy only — NOT a G07 freeze basis. asset=79b461a2-a14d-400a-b5a9-f70b9c7cd515 d=0"
+    },
+    {
+      "a": "3a1a06263f570e4a",
+      "b": "3a1a06263f570e4a",
+      "label": "duplicate",
+      "category": "synth_reencode_q75",
+      "note": "SYNTHETIC transform of a real L0 photo, NOT a genuine family re-upload/burst/crop. Proxy only — NOT a G07 freeze basis. asset=79b461a2-a14d-400a-b5a9-f70b9c7cd515 d=0"
+    },
+    {
+      "a": "3a1a06263f570e4a",
+      "b": "99911896164e0fb5",
+      "label": "duplicate",
+      "category": "synth_center_crop_96",
+      "note": "SYNTHETIC transform of a real L0 photo, NOT a genuine family re-upload/burst/crop. Proxy only — NOT a G07 freeze basis. asset=79b461a2-a14d-400a-b5a9-f70b9c7cd515 d=30"
+    },
+    {
+      "a": "3a1a06263f570e4a",
+      "b": "2be59c16966e0685",
+      "label": "duplicate",
+      "category": "synth_center_crop_90",
+      "note": "SYNTHETIC transform of a real L0 photo, NOT a genuine family re-upload/burst/crop. Proxy only — NOT a G07 freeze basis. asset=79b461a2-a14d-400a-b5a9-f70b9c7cd515 d=31"
+    },
+    {
+      "a": "3a1a06263f570e4a",
+      "b": "bea9da17077e1282",
+      "label": "duplicate",
+      "category": "synth_center_crop_85",
+      "note": "SYNTHETIC transform of a real L0 photo, NOT a genuine family re-upload/burst/crop. Proxy only — NOT a G07 freeze basis. asset=79b461a2-a14d-400a-b5a9-f70b9c7cd515 d=27"
+    },
+    {
+      "a": "3a1a06263f570e4a",
+      "b": "1a120e221f570e4b",
+      "label": "duplicate",
+      "category": "synth_downscale_60",
+      "note": "SYNTHETIC transform of a real L0 photo, NOT a genuine family re-upload/burst/crop. Proxy only — NOT a G07 freeze basis. asset=79b461a2-a14d-400a-b5a9-f70b9c7cd515 d=6"
+    },
+    {
+      "a": "0f0af92b2b1b6d8c",
+      "b": "0f0af92b2b1b6d8c",
+      "label": "duplicate",
+      "category": "synth_reencode_q92",
+      "note": "SYNTHETIC transform of a real L0 photo, NOT a genuine family re-upload/burst/crop. Proxy only — NOT a G07 freeze basis. asset=84a20056-6531-4635-9304-bbb220d8769e d=0"
+    },
+    {
+      "a": "0f0af92b2b1b6d8c",
+      "b": "0f0af92b2b1b6d8c",
+      "label": "duplicate",
+      "category": "synth_reencode_q75",
+      "note": "SYNTHETIC transform of a real L0 photo, NOT a genuine family re-upload/burst/crop. Proxy only — NOT a G07 freeze basis. asset=84a20056-6531-4635-9304-bbb220d8769e d=0"
+    },
+    {
+      "a": "0f0af92b2b1b6d8c",
+      "b": "0e0af52b2a1b498a",
+      "label": "duplicate",
+      "category": "synth_center_crop_96",
+      "note": "SYNTHETIC transform of a real L0 photo, NOT a genuine family re-upload/burst/crop. Proxy only — NOT a G07 freeze basis. asset=84a20056-6531-4635-9304-bbb220d8769e d=8"
+    },
+    {
+      "a": "0f0af92b2b1b6d8c",
+      "b": "0d0af12b2a1b4d86",
+      "label": "duplicate",
+      "category": "synth_center_crop_90",
+      "note": "SYNTHETIC transform of a real L0 photo, NOT a genuine family re-upload/burst/crop. Proxy only — NOT a G07 freeze basis. asset=84a20056-6531-4635-9304-bbb220d8769e d=6"
+    },
+    {
+      "a": "0f0af92b2b1b6d8c",
+      "b": "0f0aec2b2a1b598e",
+      "label": "duplicate",
+      "category": "synth_center_crop_85",
+      "note": "SYNTHETIC transform of a real L0 photo, NOT a genuine family re-upload/burst/crop. Proxy only — NOT a G07 freeze basis. asset=84a20056-6531-4635-9304-bbb220d8769e d=8"
+    },
+    {
+      "a": "0f0af92b2b1b6d8c",
+      "b": "0f0af12b2b1b6d8c",
+      "label": "duplicate",
+      "category": "synth_downscale_60",
+      "note": "SYNTHETIC transform of a real L0 photo, NOT a genuine family re-upload/burst/crop. Proxy only — NOT a G07 freeze basis. asset=84a20056-6531-4635-9304-bbb220d8769e d=1"
+    },
+    {
+      "a": "8396cd56314b6e6f",
+      "b": "8396cd56314b6e6f",
+      "label": "duplicate",
+      "category": "synth_reencode_q92",
+      "note": "SYNTHETIC transform of a real L0 photo, NOT a genuine family re-upload/burst/crop. Proxy only — NOT a G07 freeze basis. asset=d315ac0f-ea5e-47c7-bdc4-5a10ab7fe1ff d=0"
+    },
+    {
+      "a": "8396cd56314b6e6f",
+      "b": "8396cd56314b6e6f",
+      "label": "duplicate",
+      "category": "synth_reencode_q75",
+      "note": "SYNTHETIC transform of a real L0 photo, NOT a genuine family re-upload/burst/crop. Proxy only — NOT a G07 freeze basis. asset=d315ac0f-ea5e-47c7-bdc4-5a10ab7fe1ff d=0"
+    },
+    {
+      "a": "8396cd56314b6e6f",
+      "b": "27537f577b5a3b9e",
+      "label": "duplicate",
+      "category": "synth_center_crop_96",
+      "note": "SYNTHETIC transform of a real L0 photo, NOT a genuine family re-upload/burst/crop. Proxy only — NOT a G07 freeze basis. asset=d315ac0f-ea5e-47c7-bdc4-5a10ab7fe1ff d=26"
+    },
+    {
+      "a": "8396cd56314b6e6f",
+      "b": "879377eb5b48abd6",
+      "label": "duplicate",
+      "category": "synth_center_crop_90",
+      "note": "SYNTHETIC transform of a real L0 photo, NOT a genuine family re-upload/burst/crop. Proxy only — NOT a G07 freeze basis. asset=d315ac0f-ea5e-47c7-bdc4-5a10ab7fe1ff d=29"
+    },
+    {
+      "a": "8396cd56314b6e6f",
+      "b": "8fa7e5ab59db4dab",
+      "label": "duplicate",
+      "category": "synth_center_crop_85",
+      "note": "SYNTHETIC transform of a real L0 photo, NOT a genuine family re-upload/burst/crop. Proxy only — NOT a G07 freeze basis. asset=d315ac0f-ea5e-47c7-bdc4-5a10ab7fe1ff d=25"
+    },
+    {
+      "a": "8396cd56314b6e6f",
+      "b": "8796cdd6394f6e2e",
+      "label": "duplicate",
+      "category": "synth_downscale_60",
+      "note": "SYNTHETIC transform of a real L0 photo, NOT a genuine family re-upload/burst/crop. Proxy only — NOT a G07 freeze basis. asset=d315ac0f-ea5e-47c7-bdc4-5a10ab7fe1ff d=6"
+    },
+    {
+      "a": "3be686341b9f6b97",
+      "b": "3be686341b9f6b97",
+      "label": "duplicate",
+      "category": "synth_reencode_q92",
+      "note": "SYNTHETIC transform of a real L0 photo, NOT a genuine family re-upload/burst/crop. Proxy only — NOT a G07 freeze basis. asset=da20ce7e-95ce-4d80-b1f4-7ab7ecda55d1 d=0"
+    },
+    {
+      "a": "3be686341b9f6b97",
+      "b": "3be686341b9f6b97",
+      "label": "duplicate",
+      "category": "synth_reencode_q75",
+      "note": "SYNTHETIC transform of a real L0 photo, NOT a genuine family re-upload/burst/crop. Proxy only — NOT a G07 freeze basis. asset=da20ce7e-95ce-4d80-b1f4-7ab7ecda55d1 d=0"
+    },
+    {
+      "a": "3be686341b9f6b97",
+      "b": "246a953217068a77",
+      "label": "duplicate",
+      "category": "synth_center_crop_96",
+      "note": "SYNTHETIC transform of a real L0 photo, NOT a genuine family re-upload/burst/crop. Proxy only — NOT a G07 freeze basis. asset=da20ce7e-95ce-4d80-b1f4-7ab7ecda55d1 d=26"
+    },
+    {
+      "a": "3be686341b9f6b97",
+      "b": "4eaf5c341f0f4626",
+      "label": "duplicate",
+      "category": "synth_center_crop_90",
+      "note": "SYNTHETIC transform of a real L0 photo, NOT a genuine family re-upload/burst/crop. Proxy only — NOT a G07 freeze basis. asset=da20ce7e-95ce-4d80-b1f4-7ab7ecda55d1 d=24"
+    },
+    {
+      "a": "3be686341b9f6b97",
+      "b": "4e32a9261217074d",
+      "label": "duplicate",
+      "category": "synth_center_crop_85",
+      "note": "SYNTHETIC transform of a real L0 photo, NOT a genuine family re-upload/burst/crop. Proxy only — NOT a G07 freeze basis. asset=da20ce7e-95ce-4d80-b1f4-7ab7ecda55d1 d=29"
+    },
+    {
+      "a": "3be686341b9f6b97",
+      "b": "3bea96361f9f4b96",
+      "label": "duplicate",
+      "category": "synth_downscale_60",
+      "note": "SYNTHETIC transform of a real L0 photo, NOT a genuine family re-upload/burst/crop. Proxy only — NOT a G07 freeze basis. asset=da20ce7e-95ce-4d80-b1f4-7ab7ecda55d1 d=7"
+    },
+    {
+      "a": "d6f7e5998f844fac",
+      "b": "d6f7e5998f844fac",
+      "label": "duplicate",
+      "category": "synth_reencode_q92",
+      "note": "SYNTHETIC transform of a real L0 photo, NOT a genuine family re-upload/burst/crop. Proxy only — NOT a G07 freeze basis. asset=ffa00afa-36b8-459d-aae8-5fd5c00ef917 d=0"
+    },
+    {
+      "a": "d6f7e5998f844fac",
+      "b": "d6f7e5998f844fac",
+      "label": "duplicate",
+      "category": "synth_reencode_q75",
+      "note": "SYNTHETIC transform of a real L0 photo, NOT a genuine family re-upload/burst/crop. Proxy only — NOT a G07 freeze basis. asset=ffa00afa-36b8-459d-aae8-5fd5c00ef917 d=0"
+    },
+    {
+      "a": "d6f7e5998f844fac",
+      "b": "9dbdf4dd8f04aad7",
+      "label": "duplicate",
+      "category": "synth_center_crop_96",
+      "note": "SYNTHETIC transform of a real L0 photo, NOT a genuine family re-upload/burst/crop. Proxy only — NOT a G07 freeze basis. asset=ffa00afa-36b8-459d-aae8-5fd5c00ef917 d=23"
+    },
+    {
+      "a": "d6f7e5998f844fac",
+      "b": "8dece43f57e54dd7",
+      "label": "duplicate",
+      "category": "synth_center_crop_90",
+      "note": "SYNTHETIC transform of a real L0 photo, NOT a genuine family re-upload/burst/crop. Proxy only — NOT a G07 freeze basis. asset=ffa00afa-36b8-459d-aae8-5fd5c00ef917 d=28"
+    },
+    {
+      "a": "d6f7e5998f844fac",
+      "b": "c559a4495747a7a3",
+      "label": "duplicate",
+      "category": "synth_center_crop_85",
+      "note": "SYNTHETIC transform of a real L0 photo, NOT a genuine family re-upload/burst/crop. Proxy only — NOT a G07 freeze basis. asset=ffa00afa-36b8-459d-aae8-5fd5c00ef917 d=29"
+    },
+    {
+      "a": "d6f7e5998f844fac",
+      "b": "d5f7e5998f844fad",
+      "label": "duplicate",
+      "category": "synth_downscale_60",
+      "note": "SYNTHETIC transform of a real L0 photo, NOT a genuine family re-upload/burst/crop. Proxy only — NOT a G07 freeze basis. asset=ffa00afa-36b8-459d-aae8-5fd5c00ef917 d=3"
+    },
+    {
+      "a": "53756883c8c98613",
+      "b": "79b5b1a9cab7d585",
+      "label": "distinct",
+      "category": "real_distinct",
+      "note": "real assets 779fd066-abe7-4d82-acd6-d8a8a258c49c vs 78e61866-4cf4-41f6-8f85-01b842498b79 d=28"
+    },
+    {
+      "a": "53756883c8c98613",
+      "b": "3a1a06263f570e4a",
+      "label": "distinct",
+      "category": "real_distinct",
+      "note": "real assets 779fd066-abe7-4d82-acd6-d8a8a258c49c vs 79b461a2-a14d-400a-b5a9-f70b9c7cd515 d=37"
+    },
+    {
+      "a": "53756883c8c98613",
+      "b": "0f0af92b2b1b6d8c",
+      "label": "distinct",
+      "category": "real_distinct",
+      "note": "real assets 779fd066-abe7-4d82-acd6-d8a8a258c49c vs 84a20056-6531-4635-9304-bbb220d8769e d=38"
+    },
+    {
+      "a": "53756883c8c98613",
+      "b": "8396cd56314b6e6f",
+      "label": "distinct",
+      "category": "real_distinct",
+      "note": "real assets 779fd066-abe7-4d82-acd6-d8a8a258c49c vs d315ac0f-ea5e-47c7-bdc4-5a10ab7fe1ff d=34"
+    },
+    {
+      "a": "53756883c8c98613",
+      "b": "3be686341b9f6b97",
+      "label": "distinct",
+      "category": "real_distinct",
+      "note": "real assets 779fd066-abe7-4d82-acd6-d8a8a258c49c vs da20ce7e-95ce-4d80-b1f4-7ab7ecda55d1 d=36"
+    },
+    {
+      "a": "53756883c8c98613",
+      "b": "d6f7e5998f844fac",
+      "label": "distinct",
+      "category": "real_distinct",
+      "note": "real assets 779fd066-abe7-4d82-acd6-d8a8a258c49c vs ffa00afa-36b8-459d-aae8-5fd5c00ef917 d=31"
+    },
+    {
+      "a": "79b5b1a9cab7d585",
+      "b": "3a1a06263f570e4a",
+      "label": "distinct",
+      "category": "real_distinct",
+      "note": "real assets 78e61866-4cf4-41f6-8f85-01b842498b79 vs 79b461a2-a14d-400a-b5a9-f70b9c7cd515 d=41"
+    },
+    {
+      "a": "79b5b1a9cab7d585",
+      "b": "0f0af92b2b1b6d8c",
+      "label": "distinct",
+      "category": "real_distinct",
+      "note": "real assets 78e61866-4cf4-41f6-8f85-01b842498b79 vs 84a20056-6531-4635-9304-bbb220d8769e d=30"
+    },
+    {
+      "a": "79b5b1a9cab7d585",
+      "b": "8396cd56314b6e6f",
+      "label": "distinct",
+      "category": "real_distinct",
+      "note": "real assets 78e61866-4cf4-41f6-8f85-01b842498b79 vs d315ac0f-ea5e-47c7-bdc4-5a10ab7fe1ff d=46"
+    },
+    {
+      "a": "79b5b1a9cab7d585",
+      "b": "3be686341b9f6b97",
+      "label": "distinct",
+      "category": "real_distinct",
+      "note": "real assets 78e61866-4cf4-41f6-8f85-01b842498b79 vs da20ce7e-95ce-4d80-b1f4-7ab7ecda55d1 d=30"
+    },
+    {
+      "a": "79b5b1a9cab7d585",
+      "b": "d6f7e5998f844fac",
+      "label": "distinct",
+      "category": "real_distinct",
+      "note": "real assets 78e61866-4cf4-41f6-8f85-01b842498b79 vs ffa00afa-36b8-459d-aae8-5fd5c00ef917 d=27"
+    },
+    {
+      "a": "3a1a06263f570e4a",
+      "b": "0f0af92b2b1b6d8c",
+      "label": "distinct",
+      "category": "real_distinct",
+      "note": "real assets 79b461a2-a14d-400a-b5a9-f70b9c7cd515 vs 84a20056-6531-4635-9304-bbb220d8769e d=29"
+    },
+    {
+      "a": "3a1a06263f570e4a",
+      "b": "8396cd56314b6e6f",
+      "label": "distinct",
+      "category": "real_distinct",
+      "note": "real assets 79b461a2-a14d-400a-b5a9-f70b9c7cd515 vs d315ac0f-ea5e-47c7-bdc4-5a10ab7fe1ff d=27"
+    },
+    {
+      "a": "3a1a06263f570e4a",
+      "b": "3be686341b9f6b97",
+      "label": "distinct",
+      "category": "real_distinct",
+      "note": "real assets 79b461a2-a14d-400a-b5a9-f70b9c7cd515 vs da20ce7e-95ce-4d80-b1f4-7ab7ecda55d1 d=25"
+    },
+    {
+      "a": "3a1a06263f570e4a",
+      "b": "d6f7e5998f844fac",
+      "label": "distinct",
+      "category": "real_distinct",
+      "note": "real assets 79b461a2-a14d-400a-b5a9-f70b9c7cd515 vs ffa00afa-36b8-459d-aae8-5fd5c00ef917 d=38"
+    },
+    {
+      "a": "0f0af92b2b1b6d8c",
+      "b": "8396cd56314b6e6f",
+      "label": "distinct",
+      "category": "real_distinct",
+      "note": "real assets 84a20056-6531-4635-9304-bbb220d8769e vs d315ac0f-ea5e-47c7-bdc4-5a10ab7fe1ff d=28"
+    },
+    {
+      "a": "0f0af92b2b1b6d8c",
+      "b": "3be686341b9f6b97",
+      "label": "distinct",
+      "category": "real_distinct",
+      "note": "real assets 84a20056-6531-4635-9304-bbb220d8769e vs da20ce7e-95ce-4d80-b1f4-7ab7ecda55d1 d=30"
+    },
+    {
+      "a": "0f0af92b2b1b6d8c",
+      "b": "d6f7e5998f844fac",
+      "label": "distinct",
+      "category": "real_distinct",
+      "note": "real assets 84a20056-6531-4635-9304-bbb220d8769e vs ffa00afa-36b8-459d-aae8-5fd5c00ef917 d=31"
+    },
+    {
+      "a": "8396cd56314b6e6f",
+      "b": "3be686341b9f6b97",
+      "label": "distinct",
+      "category": "real_distinct",
+      "note": "real assets d315ac0f-ea5e-47c7-bdc4-5a10ab7fe1ff vs da20ce7e-95ce-4d80-b1f4-7ab7ecda55d1 d=28"
+    },
+    {
+      "a": "8396cd56314b6e6f",
+      "b": "d6f7e5998f844fac",
+      "label": "distinct",
+      "category": "real_distinct",
+      "note": "real assets d315ac0f-ea5e-47c7-bdc4-5a10ab7fe1ff vs ffa00afa-36b8-459d-aae8-5fd5c00ef917 d=33"
+    },
+    {
+      "a": "3be686341b9f6b97",
+      "b": "d6f7e5998f844fac",
+      "label": "distinct",
+      "category": "real_distinct",
+      "note": "real assets da20ce7e-95ce-4d80-b1f4-7ab7ecda55d1 vs ffa00afa-36b8-459d-aae8-5fd5c00ef917 d=31"
+    }
+  ]
+}

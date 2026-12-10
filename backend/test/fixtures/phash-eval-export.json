@@ -1,0 +1,57 @@
+{
+  "household_id": "bdc76ada-7165-46a0-88f3-53502c7d5eee",
+  "exported_at": "2026-12-09T09:46:16.628Z",
+  "note": "人工配对标注：把 genuinely 相同的照片组成 duplicate 对，不同照片组成 distinct 对；a/b 填下方 hash。",
+  "assets": [
+    {
+      "id": "4df4551e-77b4-43cc-bfd1-bc803f9447df",
+      "hash": "00000037ebdce5e5",
+      "bytes": 154243
+    },
+    {
+      "id": "779fd066-abe7-4d82-acd6-d8a8a258c49c",
+      "hash": "53756883c8c98613",
+      "bytes": 591078
+    },
+    {
+      "id": "78e61866-4cf4-41f6-8f85-01b842498b79",
+      "hash": "79b5b1a9cab7d585",
+      "bytes": 299299
+    },
+    {
+      "id": "79b461a2-a14d-400a-b5a9-f70b9c7cd515",
+      "hash": "3a1a06263f570e4a",
+      "bytes": 545596
+    },
+    {
+      "id": "82264fbe-b952-4af5-8c88-9ed2269202cb",
+      "hash": "f9b99abcdd4c57ac",
+      "bytes": 375358
+    },
+    {
+      "id": "84a20056-6531-4635-9304-bbb220d8769e",
+      "hash": "0f0af92b2b1b6d8c",
+      "bytes": 168346
+    },
+    {
+      "id": "d315ac0f-ea5e-47c7-bdc4-5a10ab7fe1ff",
+      "hash": "8396cd56314b6e6f",
+      "bytes": 468770
+    },
+    {
+      "id": "da20ce7e-95ce-4d80-b1f4-7ab7ecda55d1",
+      "hash": "3be686341b9f6b97",
+      "bytes": 380084
+    },
+    {
+      "id": "ec727687-b04f-42e8-9e6f-631585976d8f",
+      "hash": "5428633d66d07652",
+      "bytes": 281496
+    },
+    {
+      "id": "ffa00afa-36b8-459d-aae8-5fd5c00ef917",
+      "hash": "d6f7e5998f844fac",
+      "bytes": 197909
+    }
+  ]
+}
