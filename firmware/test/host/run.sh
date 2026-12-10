@@ -152,6 +152,9 @@ run t_disp_hint "$HERE/t_disp_hint.c" "$DISPLAY/disp_policy.c"
 run t_app_key "$HERE/t_app_key.c" "$CORE/app_key.c"
 # BLE 分片：丢片重传 / ACK 丢了重片 / 跳片 / v1 数据含 0xA5 误判 —— 真机都表现为「密码半截」
 run t_ble_frag "$HERE/t_ble_frag.c" "$BLE/ble_frag.c"
+# 凭据体：SSID\0PSK[\0BASE_URL] 三段切分。第三段是 base_url（IP 漂移自愈），
+# 老格式两段体必须读成「没有 base_url」，尾随空段不能被当成空地址传下去。
+run t_cred_body "$HERE/t_cred_body.c" "$BLE/cred_body.c"
 # 首屏三态：未绑定直接出码 / 已绑定绝不显示码。纯内联判据，不链接任何 .c。
 run t_home_scene "$HERE/t_home_scene.c"
 # feed 失败决策器：真机 FEED 环死锁的回归测试。数学（t_voice_pcm）全绿也漏掉的控制流 bug，

@@ -76,6 +76,9 @@ typedef struct {
 
 static net_cred_t        s_cred;
 static char              s_base_url[160] = APP_NET_BASE_URL_DEFAULT;
+/* 当前基址来自 NVS 覆盖还是编译期默认：只用于开机日志判读
+ * （NVS 覆盖会永久压住编译期默认值，排查时必须知道是哪一边在生效） */
+static bool              s_base_url_from_nvs;
 static SemaphoreHandle_t s_lock;
 static volatile bool     s_online;
 static net_backoff_t     s_reconnect;
@@ -143,6 +146,7 @@ static void creds_load(void)
     len = sizeof(url);
     if (nvs_get_str(h, NVS_KEY_BASE_URL, url, &len) == ESP_OK && url[0] != '\0') {
         memcpy(s_base_url, url, sizeof(s_base_url));
+        s_base_url_from_nvs = true;
     }
 
     nvs_close(h);
@@ -374,6 +378,12 @@ app_err_t net_init(void)
         APP_LOGI(TAG, "cred_loaded", "has_id=%d has_secret=%d",
                  (int)(s_cred.device_id[0] != '\0'), (int)(s_cred.device_secret[0] != '\0'));
     }
+
+    /* 基址每次开机都打出来。它存在 NVS 里且**永久覆盖**编译期默认值，
+     * 一旦是过期地址（换了路由器 / Mac 换了 IP），表现是「设备一切正常但云端永远离线」，
+     * 屏上和别的日志里都看不出来 —— 这一行是唯一能一眼定位的入口。 */
+    APP_LOGI(TAG, "base_url", "url=%s (source=%s)",
+             s_base_url, s_base_url_from_nvs ? "nvs" : "default");
 
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
@@ -664,6 +674,12 @@ app_err_t net_set_base_url(const char *url)
     if (url == NULL || url[0] == '\0' || strlen(url) >= sizeof(s_base_url)) {
         return APP_ERR_INVALID_ARG;
     }
+    /* 必须带 scheme：esp_http_client 不会替我们补，缺了就是连不上，而错地址一旦落 NVS
+     * 就永久压住编译期默认值，只能再接串口改回来 —— 于是在唯一的入口挡住。
+     * 这条校验同时约束控制台 `url` 与 BLE 凭据第三段（两条路都走这里）。 */
+    if (strncmp(url, "http://", 7) != 0 && strncmp(url, "https://", 8) != 0) {
+        return APP_ERR_INVALID_ARG;
+    }
     memcpy(s_base_url, url, strlen(url) + 1);
 
     nvs_handle_t h;
@@ -672,6 +688,7 @@ app_err_t net_set_base_url(const char *url)
         (void)nvs_commit(h);
         nvs_close(h);
     }
+    s_base_url_from_nvs = true;
     return APP_OK;
 }
 
@@ -1363,7 +1380,9 @@ static app_err_t http_request_once(const app_http_req_t *req, app_http_resp_t *r
     }
 
     if (esp_http_client_open(cli, (int)req->body_len) != ESP_OK) {
-        APP_LOGW(TAG, "open_fail", "len=%u", (unsigned)req->body_len);
+        /* 必须带上目标 URL：2026-12-10 真机就是「NVS 里 base_url 还是旧 Mac IP」，
+         * 老日志只有 body 长度，看不出到底在连谁，白查一小时。 */
+        APP_LOGW(TAG, "open_fail", "len=%u url=%s", (unsigned)req->body_len, req->url);
         goto done;
     }
 

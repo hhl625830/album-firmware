@@ -37,6 +37,7 @@
 #include "app_core.h"
 #include "app_net.h"
 #include "ble_frag.h"   /* 分片判据纯逻辑：host 单测穷举，不依赖 NimBLE */
+#include "cred_body.h"  /* 凭据体切分（可选第三段 base_url）：同上，纯逻辑 */
 #include "provision.h" /* prov_ap_ssid：广播名与 AP 热点名同源，用户看到的是同一个后缀 */
 
 static const char *TAG = "app_ble";
@@ -189,27 +190,28 @@ static void cred_append(const uint8_t *p, uint16_t n)
         return;
     }
 
-    /* 收齐：body 与 v1 逐字节同构 —— SSID\0PSK。分隔符必须存在 */
+    /* 收齐：body 结构 = SSID\0PSK[\0BASE_URL]，切分规则全在 cred_body.c */
     uint8_t *body = s_cred_frag.buf;
     const uint16_t body_len = s_cred_frag.total;
-    uint16_t sep = 0;
-    while (sep < body_len && body[sep] != 0) {
-        sep++;
-    }
-    if (sep >= body_len) {
+    cred_body_t cb;
+    if (!cred_body_parse((char *)body, body_len, &cb)) {
         APP_LOGW(TAG, "cred_no_sep", "len=%u", (unsigned)body_len);
         status_set(APP_BLE_STAGE_IDLE, APP_BLE_CODE_BAD_CRED);
         ble_frag_reset(&s_cred_frag);
         return;
     }
 
-    body[body_len] = '\0'; /* 保证 PSK 以 NUL 结尾（BLE_FRAG_BUF_MAX 留了余量） */
-    const char *ssid = (const char *)body;
-    const char *psk  = (const char *)body + sep + 1;
-
-    const app_err_t err = net_apply_wifi(ssid, psk);
+    const app_err_t err = net_apply_wifi(cb.ssid, cb.psk);
     APP_LOGI(TAG, "cred", "ssid_len=%u psk_len=%u err=%d",
-             (unsigned)sep, (unsigned)strlen(psk), (int)err);
+             (unsigned)strlen(cb.ssid), (unsigned)strlen(cb.psk), (int)err);
+
+    /* 第三段：接口基址。老固件按 C 字符串读 PSK，读完第二个 NUL 就停，
+     * 所以这段对老固件不可见；新固件在这里把它落到 NVS，IP 漂移后
+     * 用户重新配一次网即可自愈（见 cred_body.h 的文件头）。 */
+    if (cb.base_url != NULL) {
+        const app_err_t uerr = net_set_base_url(cb.base_url);
+        APP_LOGI(TAG, "cred_base_url", "url=%s err=%d", cb.base_url, (int)uerr);
+    }
 
     ble_frag_reset(&s_cred_frag);
 
