@@ -97,6 +97,16 @@ typedef struct {
      * 断网角标只在 `net_ever_up && !net_up` 时点亮：先连上、再掉线，那才是真断网。
      */
     bool     net_ever_up;
+    /**
+     * 是否已绑定家庭（device_id + secret 都在 NVS）。写者唯一：app_net。
+     *
+     * 为什么进快照：ui_model 分层上不能依赖 app_net，而「已绑定态按 SET 短按
+     * 不许出二维码」必须读得到这个事实。靠 qr_payload 非空反推不行 —— 那是
+     * 「SN 可用」而不是「没绑定」，解绑后 Wi-Fi 还留着，两次采样会打架。
+     * 断网角标仍走 net_ever_up && !net_up：已绑定但从没连上网是「还在连」，
+     * 不是「掉线」，两者不能混成一个符号。
+     */
+    bool     paired;
     bool     sd_ok;
     bool     muted;
     int8_t   rssi;
@@ -127,7 +137,40 @@ typedef struct {
      * 不含 Wi-Fi 密码 / 令牌 / household_id / URL。
      */
     char     qr_payload[96];
+    /**
+     * 绑定一次性凭证（app_net 唯一写者）：16 位小写 hex。
+     *
+     * 为什么单独一个字段而不是从 qr_payload 里切：nonce 有两条消费者 ——
+     * 屏上二维码（未来可能换成通用小程序码，不再含 nonce）和 BLE INFO
+     * （手机读它去换归属）。绑在一个会变的字符串里，改二维码格式就会
+     * 静默弄坏 BLE 绑定。
+     *
+     * 空串 = 未生成（SN 取不到）。服务端按 5 分钟 TTL 判有效性，设备只负责
+     * 「每次刷新换一个新的」，不参与过期判断。
+     */
+    char     bind_nonce[17];
 } app_state_t;
+
+/**
+ * 开机首屏 / SET 短按共用的场景判据（纯函数，host 可断言）。
+ *
+ * 真值表（paired × qr 可用 → 场景）：
+ *   false × true  → BIND_QR      未绑定，出码，用户不必摸按键
+ *   false × false → NET_CONFIG   SN 取不到，只能大字引导，绝不编造码
+ *   true  × *     → SCENE_IDLE   已绑定：调用方随后恢复照片；此值只表示
+ *                                「这里不许出码」，不是最终画面
+ *
+ * 为什么 true 分支返回 IDLE 而不是「保持不变」：两处调用点的语义都是
+ * 「从这里开始决定首屏」，已绑定设备由 photo_restore_last() / 当前画面接管，
+ * 返回一个确定值比返回哨兵更不容易被误用成二维码页。
+ */
+static inline app_scene_id_t app_state_home_scene(bool paired, bool qr_available)
+{
+    if (paired) {
+        return SCENE_IDLE;
+    }
+    return qr_available ? SCENE_BIND_QR : SCENE_NET_CONFIG;
+}
 
 app_err_t app_state_get(app_state_t *out);
 app_err_t app_state_set(const app_state_t *in);
@@ -170,6 +213,12 @@ app_err_t app_state_set_storage(bool sd_ok, uint16_t count, uint32_t bytes, uint
 
 /** 写绑定二维码载荷。写者唯一：app_net；传空串表示 SN 不可用（屏上不显示二维码）。 */
 app_err_t app_state_set_qr_payload(const char *payload);
+
+/** 写绑定一次性凭证（16 位 hex）。写者唯一：app_net；传空串表示未生成。 */
+app_err_t app_state_set_bind_nonce(const char *nonce);
+
+/** 写家庭绑定态。写者唯一：app_net（凭据落/清 NVS 时同步）。 */
+app_err_t app_state_set_paired(bool paired);
 
 #ifdef __cplusplus
 }

@@ -11,7 +11,7 @@
 import { Injectable } from '@nestjs/common'
 import { createHash, randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto'
 import { Db } from '../common/db'
-import { conflict, notFound, unauthorized } from '../common/http'
+import { badRequest, conflict, notFound, unauthorized } from '../common/http'
 import { signDevice } from '../common/tokens'
 import { ClaimThrottle, isGuessFailure } from './claim-throttle'
 
@@ -19,6 +19,14 @@ const CLAIM_TTL_S = Number(process.env.CLAIM_CODE_TTL_S || 600)
 
 /** 凭据前缀只用于人眼区分（日志里一眼看出是设备凭据而非令牌），不参与校验 */
 const SECRET_PREFIX = 'dsec_'
+
+/**
+ * SN 字符集：与固件 `net_sn()` 的产出一致（字母数字），保留 `._:-` 以兼容早期样机。
+ * 必须在服务端再校验一次 —— `reqString` 只查长度，不查字符集，而 SN 会进 SQL 与日志。
+ */
+const SN_RE = /^[A-Za-z0-9._:-]{4,64}$/
+/** nonce：8 字节 hex，与固件 `esp_random()` 的编码一致 */
+const NONCE_RE = /^[0-9a-f]{16}$/
 
 function newSecret(): string {
   return SECRET_PREFIX + randomBytes(32).toString('base64url')
@@ -190,6 +198,83 @@ export class DeviceService {
     })
 
     return { ...out, device_secret: secret, replayed }
+  }
+
+  /**
+   * 扫码即绑定：手机把设备登记到当前家庭，**不要求设备已经联网**。
+   *
+   * 与 claim() 的分工，一句话：claim 是设备自己换凭据，bindByQr 是手机替设备登记归属。
+   *   - claim()：设备发起，要先有网，且用 6 位码证明「我就在现场」；
+   *   - bindByQr()：手机发起，归属直接来自已登录会话，设备可以还停在二维码页。
+   *
+   * 为什么可以不要 6 位码：在场证明从「屏幕上的 6 位数字」换成「BLE 读到的 nonce」。
+   * nonce 只有物理靠近（BLE 十米内）才读得到，且 64 bit 不可枚举（6 位码只有 1e6）。
+   * 这条通道成立的前提是**小程序不提供手输 sn/nonce 的入口** —— 一旦提供，nonce
+   * 就退化成公开字符串，安全性与「知道 SN 就能绑」相同。
+   *
+   * 闸门与 claim() 一字不差：SN 已绑在别户且未解绑一律 409，杜绝「知道 SN 就夺机」。
+   * 同户重复调用按幂等处理并重新下发 secret —— 设备没收到凭据时会原样重试。
+   */
+  async bindByQr(
+    body: { sn: string; nonce?: string | null; fw?: string | null; name?: string | null },
+    householdId: string
+  ) {
+    const sn = body.sn
+    if (!SN_RE.test(sn)) throw badRequest('INVALID_SN', '设备编号格式不正确')
+    /* nonce 只校验形状、不参与验证：服务端从未见过设备生成的 nonce，无从比对。
+     * 它的作用是强制小程序先连上 BLE 才能拿到值，并在日志里留下一次在场痕迹。 */
+    if (body.nonce != null && body.nonce !== '' && !NONCE_RE.test(body.nonce)) {
+      throw badRequest('INVALID_NONCE', '绑定凭证格式不正确')
+    }
+
+    const secret = newSecret()
+    const secretHash = hashSecret(secret)
+
+    const deviceId = await this.db.tx(async (q) => {
+      /* FOR UPDATE 锁住设备行：两户同时扫同一台时，后者等到前者提交后能看到新的
+         household_id，不会双双通过检查。 */
+      const existing = (
+        await q<{ id: string; household_id: string; unbound_at: Date | null }>(
+          'SELECT id, household_id, unbound_at FROM devices WHERE sn = $1 FOR UPDATE',
+          [sn]
+        )
+      )[0]
+
+      if (existing && existing.household_id !== householdId && !existing.unbound_at) {
+        throw conflict(
+          'DEVICE_BOUND_TO_OTHER_HOUSEHOLD',
+          '该设备已绑定其他家庭，请先在原家庭解绑后再配对'
+        )
+      }
+
+      if (existing) {
+        await q(
+          `UPDATE devices
+              SET household_id = $2, fw = COALESCE($3, fw), name = COALESCE($4, name),
+                  bound_at = now(), unbound_at = NULL,
+                  cmd_generation = 0, acked_generation = 0,
+                  secret_hash = $5
+            WHERE id = $1`,
+          [existing.id, householdId, body.fw, body.name, secretHash]
+        )
+        return existing.id
+      }
+
+      const id = randomUUID()
+      await q(
+        `INSERT INTO devices (id, household_id, sn, name, fw, secret_hash)
+         VALUES ($1, $2, $3, $4, $5, $6)`,
+        [id, householdId, sn, body.name || '相框', body.fw, secretHash]
+      )
+      return id
+    })
+
+    return {
+      device_id: deviceId,
+      household_id: householdId,
+      device_secret: secret,
+      ...signDevice(deviceId, householdId)
+    }
   }
 
   /**

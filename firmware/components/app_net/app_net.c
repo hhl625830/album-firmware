@@ -365,6 +365,11 @@ app_err_t net_init(void)
     creds_load();
     net_backoff_init(&s_reconnect, 1000, 60000, esp_random());
 
+    /* 开机首屏三态的事实源：只认 NVS 里有没有长期凭据，不认 Wi-Fi。
+     * 解绑后 Wi-Fi 会保留，若用 has_wifi 反推就会把「已解绑」显示成「已绑定」。 */
+    (void)app_state_set_paired(s_cred.device_id[0] != '\0' &&
+                               s_cred.device_secret[0] != '\0');
+
     if (s_cred.device_id[0] != '\0') {
         APP_LOGI(TAG, "cred_loaded", "has_id=%d has_secret=%d",
                  (int)(s_cred.device_id[0] != '\0'), (int)(s_cred.device_secret[0] != '\0'));
@@ -515,6 +520,10 @@ static void qr_payload_refresh(void)
     char payload[96];
     snprintf(payload, sizeof(payload), "LAPB1|%s|%s|%s", sn, nonce_hex, ap);
     (void)app_state_set_qr_payload(payload);
+    /* 同一份 nonce 也写进独立字段：BLE INFO 要把它交给手机换归属。
+     * 两处写同一个值、但存在两个字段 —— 二维码格式将来可能换（通用小程序码），
+     * 而 BLE 绑定通道不能跟着变。 */
+    (void)app_state_set_bind_nonce(nonce_hex);
     APP_LOGI(TAG, "qr_ready", "len=%u", (unsigned)strlen(payload));
 }
 
@@ -746,6 +755,11 @@ app_err_t net_clear_credentials(void)
     } else {
         out = APP_ERR_IO;
     }
+    /* 只有 NVS 真的清成功才翻快照：清失败时设备仍持有有效凭据，
+     * 若照翻会把已绑定设备显示成未绑定，用户按 SET 扫自己的码去绑别人。 */
+    if (out == APP_OK) {
+        (void)app_state_set_paired(false);
+    }
     if (s_lock != NULL) {
         (void)xSemaphoreGive(s_lock);
     }
@@ -847,6 +861,8 @@ app_err_t net_set_credentials(const char *device_id, const char *device_secret)
     s_cred.token[0] = '\0';
     s_cred.token_exp_s = 0;
     creds_store();
+    /* claim 与扫码绑定两条路都从这里落凭据；同步翻转快照，SET 短按随即失效。 */
+    (void)app_state_set_paired(true);
 
     APP_LOGI(TAG, "cred_saved", "id_len=%u", (unsigned)strlen(device_id));
     return APP_OK;

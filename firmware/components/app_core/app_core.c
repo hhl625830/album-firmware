@@ -319,6 +319,29 @@ app_err_t app_state_set_qr_payload(const char *payload)
     return APP_OK;
 }
 
+app_err_t app_state_set_bind_nonce(const char *nonce)
+{
+    size_t n = 0;
+    if (nonce != NULL) {
+        while (n < (sizeof(s_state.bind_nonce) - 1U) && nonce[n] != '\0') {
+            n++;
+        }
+    }
+    taskENTER_CRITICAL(&s_state_lock);
+    memcpy(s_state.bind_nonce, (nonce != NULL) ? nonce : "", n);
+    s_state.bind_nonce[n] = '\0';
+    taskEXIT_CRITICAL(&s_state_lock);
+    return APP_OK;
+}
+
+app_err_t app_state_set_paired(bool paired)
+{
+    taskENTER_CRITICAL(&s_state_lock);
+    s_state.paired = paired;
+    taskEXIT_CRITICAL(&s_state_lock);
+    return APP_OK;
+}
+
 app_err_t app_state_set_current_asset(const char *asset_id)
 {
     if (asset_id == NULL) {

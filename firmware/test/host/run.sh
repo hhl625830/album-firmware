@@ -148,6 +148,8 @@ run t_display_config "$HERE/t_display_config.c" "$CORE/display_config.c" "$CORE/
 run t_slideshow "$HERE/t_slideshow.c" "$PHOTO/slideshow.c"
 run t_disp_hint "$HERE/t_disp_hint.c" "$DISPLAY/disp_policy.c"
 run t_app_key "$HERE/t_app_key.c" "$CORE/app_key.c"
+# 首屏三态：未绑定直接出码 / 已绑定绝不显示码。纯内联判据，不链接任何 .c。
+run t_home_scene "$HERE/t_home_scene.c"
 # feed 失败决策器：真机 FEED 环死锁的回归测试。数学（t_voice_pcm）全绿也漏掉的控制流 bug，
 # 靠注入 [-302,-302,OK] 验证「失败不 consume carry + 连续失败 reset + 成功清零」。
 run t_voice_feed "$HERE/t_voice_feed.c" "$VOICE/voice_feed.c"

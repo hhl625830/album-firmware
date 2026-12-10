@@ -56,6 +56,20 @@ static const ble_uuid128_t s_status_uuid = BLE_UUID128_INIT(
 static const ble_uuid128_t s_pair_uuid = BLE_UUID128_INIT(
     0x01, 0x00, 0x2c, 0x3a, 0x6f, 0x8b, 0x8d, 0x9f,
     0x6b, 0x4f, 0x5a, 0x3d, 0x24, 0x00, 0x7d, 0x9f);
+/* 9f7d0025：绑定凭据写入口（device_id\0device_secret）。
+ * 与 CRED(0022) 分开而不是复用：两者目标完全不同（连哪个网 vs 归哪个家庭），
+ * 混在一个特征里，一旦手机端拼错段，设备会拿 secret 当 SSID 写进 NVS。 */
+static const ble_uuid128_t s_bind_uuid = BLE_UUID128_INIT(
+    0x01, 0x00, 0x2c, 0x3a, 0x6f, 0x8b, 0x8d, 0x9f,
+    0x6b, 0x4f, 0x5a, 0x3d, 0x25, 0x00, 0x7d, 0x9f);
+/* 9f7d0026：绑定 nonce（16B ASCII hex）独立短特征。
+ * 为什么不放 INFO 里：加了 "n":"16hex" 后 INFO 达 67B，超过微信单次 BLE 帧
+ * （iOS 20B / 安卓 MTU64→61B），小程序只拿第一帧，nonce 在尾部必被切掉 →
+ * 降级 6 位码 → 未配网设备 claim 失败（真机 2026-12-10 踩过）。
+ * 16B 在任何 MTU 下都单帧必达，且近场可读的安全性与 INFO 完全相同。 */
+static const ble_uuid128_t s_nonce_uuid = BLE_UUID128_INIT(
+    0x01, 0x00, 0x2c, 0x3a, 0x6f, 0x8b, 0x8d, 0x9f,
+    0x6b, 0x4f, 0x5a, 0x3d, 0x26, 0x00, 0x7d, 0x9f);
 
 /* 特征读写用 attr_handle 区分（NimBLE 回调直接给属性句柄，最可靠）。
  * 早先用 arg 传指针区分，但取值写成了 (int)(intptr_t)arg —— 取的是指针地址值
@@ -64,17 +78,25 @@ static const ble_uuid128_t s_pair_uuid = BLE_UUID128_INIT(
 
 /* 凭据分片缓冲：SSID(32) + '\0' + PSK(63) + 长度字节 */
 #define CRED_CAP (PROV_SSID_MAX + 1 + PROV_PSK_MAX + 1)
+/* 绑定凭据缓冲：device_id(36) + '\0' + secret(dsec_ + 43) + 余量 */
+#define BIND_CAP 96
 
 static char     s_name[24];
 static uint16_t s_h_info;
 static uint16_t s_h_cred;
 static uint16_t s_h_status;
 static uint16_t s_h_pair;
+static uint16_t s_h_bind;
+static uint16_t s_h_nonce;
 static uint16_t s_conn = BLE_HS_CONN_HANDLE_NONE;
 
 static uint8_t  s_cred[CRED_CAP];
 static uint16_t s_cred_need; /* 首片声明的总长（不含长度字节本身） */
 static uint16_t s_cred_have;
+
+static uint8_t  s_bind[BIND_CAP];
+static uint16_t s_bind_need;
+static uint16_t s_bind_have;
 
 static uint8_t  s_status[2]; /* [stage, code] */
 
@@ -173,6 +195,103 @@ static void cred_append(const uint8_t *p, uint16_t n)
 }
 
 /**
+ * 绑定凭据分片拼接：`[总长 u8]device_id\0device_secret`。
+ *
+ * 与 CRED 同一套分片协议（首片带总长、后续按序拼回），原因也一样：iOS 微信单次写
+ * 只有 20 字节，36 字节 uuid + 48 字节 secret 必须切 5 片以上。设备侧必须收齐再拆，
+ * 否则「半个 secret」会被当成合法凭据写进 NVS —— 那台机器从此再也换不到令牌。
+ *
+ * 收齐后**不重启**：此刻设备可能一张 Wi-Fi 都没配，重启会打断紧接着的配网写入。
+ * 回收蓝牙的时机交给 app_main 的 on_net_up（拿到 IP 且已绑定才重启）。
+ */
+static void bind_append(const uint8_t *p, uint16_t n)
+{
+    if (n == 0) {
+        return;
+    }
+    if (s_bind_need == 0) {
+        const uint8_t need = p[0];
+        if (need == 0 || need >= BIND_CAP) {
+            APP_LOGW(TAG, "bind_bad_len", "need=%u", (unsigned)need);
+            status_set(APP_BLE_STAGE_IDLE, APP_BLE_CODE_BAD_CRED);
+            return;
+        }
+        s_bind_need = need;
+        s_bind_have = 0;
+        p++;
+        n--;
+    }
+
+    const uint16_t room = (uint16_t)(s_bind_need - s_bind_have);
+    if (n > room) {
+        n = room;
+    }
+    memcpy(s_bind + s_bind_have, p, n);
+    s_bind_have = (uint16_t)(s_bind_have + n);
+
+    if (s_bind_have < s_bind_need) {
+        return;
+    }
+
+    uint16_t sep = 0;
+    while (sep < s_bind_have && s_bind[sep] != 0) {
+        sep++;
+    }
+    if (sep == 0 || sep >= s_bind_have) {
+        APP_LOGW(TAG, "bind_no_sep", "len=%u", (unsigned)s_bind_have);
+        status_set(APP_BLE_STAGE_IDLE, APP_BLE_CODE_BAD_CRED);
+        s_bind_need = 0;
+        s_bind_have = 0;
+        return;
+    }
+
+    s_bind[s_bind_have] = '\0'; /* 保证 secret 以 NUL 结尾（缓冲留了余量） */
+    const char *id  = (const char *)s_bind;
+    const char *sec = (const char *)s_bind + sep + 1;
+
+    /* device_id 必须是 36 字符 uuid。分段写丢一片时也可能凑出 36 字节的
+     * 随机串，但至少能挡住「把 secret 段写进 id 段」这类拼装错误 —— 那种
+     * 凭据一旦落 NVS，设备永久换不到令牌，用户只能跑来恢复出厂。 */
+    if (sep != 36 || sec[0] == '\0') {
+        APP_LOGW(TAG, "bind_bad_id", "len=%u sec_len=%u",
+                 (unsigned)sep, (unsigned)strlen(sec));
+        status_set(APP_BLE_STAGE_IDLE, APP_BLE_CODE_BAD_CRED);
+        s_bind_need = 0;
+        s_bind_have = 0;
+        memset(s_bind, 0, sizeof(s_bind));
+        return;
+    }
+
+    const app_err_t err = net_set_credentials(id, sec);
+    APP_LOGI(TAG, "bind", "id_len=%u sec_len=%u err=%d",
+             (unsigned)sep, (unsigned)strlen(sec), (int)err);
+
+    s_bind_need = 0;
+    s_bind_have = 0;
+    memset(s_bind, 0, sizeof(s_bind));
+
+    status_set(err == APP_OK ? APP_BLE_STAGE_BOUND : APP_BLE_STAGE_IDLE,
+               err == APP_OK ? APP_BLE_CODE_OK : APP_BLE_CODE_BAD_CRED);
+
+    /* 凭据落盘成功后要不要立刻重启，分两种情况（真机踩过第二种卡死）：
+     *
+     * - 未配网设备：手机看到 BOUND 后还要继续写 Wi-Fi，此刻重启会打断写入，
+     *   所以只回状态，等拿到 IP 由 on_net_up 回收蓝牙（走 APP_TASK_PAIR_REBOOT）。
+     *
+     * - 已配网设备（wifi=1、paired=0，例如解绑后重新绑定）：凭据写进来时设备
+     *   早就联着网，不会再有新 EV_NET_UP，只回状态的话屏会永远卡在配对码页，
+     *   用户只能手动断电重启。补投 EV_PAIR_BOUND 让它走既有的重启链——这条事件
+     *   的语义就是「已经拿到凭据」，与 app_pair 在 claim 成功时投的完全是同一件事，
+     *   订阅者（ui_model 清场 / photo 恢复 / voice / main 重启）的反应也都正确。 */
+    if (err == APP_OK && net_has_wifi()) {
+        app_event_t bound = {0};
+        bound.id = EV_PAIR_BOUND;
+        const app_err_t perr = app_event_post(&bound);
+        APP_LOGI(TAG, "bind_bound_post", "err=%d", (int)perr);
+    }
+}
+
+/**
  * 配对码：6 个 ASCII 数字，一次写全。
  *
  * 不做"逐位注入 EV_PAIR_KEY"：那条通道是单槽的（只存最后一次按键），
@@ -217,6 +336,9 @@ static void info_notify(void)
     }
     net_status_t st;
     const bool has_wifi = (net_status(&st) == APP_OK) && st.has_wifi;
+    /* nonce 不再塞进 INFO：加了 "n":"16hex" 后整串 67B，超过微信单次 BLE 帧
+     * （iOS 20B / 安卓 MTU 64 → 61B），尾部 nonce 被切 → 小程序降级 6 位码。
+     * 改由独立 16B 短特征 (0026) 提供，单帧必达。INFO 回到 45B 的历史可用长度。 */
     char buf[192];
     const int n = snprintf(buf, sizeof(buf),
                            "{\"paired\":%d,\"wifi\":%d,\"sn\":\"%s\"}",
@@ -262,6 +384,14 @@ static int chr_access(uint16_t conn_handle, uint16_t attr_handle,
             info_notify();
             return 0;
         }
+        if (attr_handle == s_h_nonce) {
+            /* 16B ASCII hex，任何 MTU 单帧必达；不 notify，read 一次就够。 */
+            app_state_t snap;
+            const char *nonce = (app_state_get(&snap) == APP_OK) ? snap.bind_nonce : "";
+            APP_LOGI(TAG, "nonce_read", "len=%u", (unsigned)strlen(nonce));
+            return (os_mbuf_append(ctxt->om, nonce, (uint16_t)strlen(nonce)) == 0)
+                       ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
+        }
         if (attr_handle == s_h_status) {
             return (os_mbuf_append(ctxt->om, s_status, sizeof(s_status)) == 0)
                        ? 0 : BLE_ATT_ERR_INSUFFICIENT_RES;
@@ -285,6 +415,9 @@ static int chr_access(uint16_t conn_handle, uint16_t attr_handle,
         } else if (attr_handle == s_h_pair) {
             APP_LOGI(TAG, "pair_write", "len=%u", (unsigned)len);
             pair_write(tmp, len);
+        } else if (attr_handle == s_h_bind) {
+            APP_LOGI(TAG, "bind_write", "len=%u", (unsigned)len);
+            bind_append(tmp, len);
         } else {
             return BLE_ATT_ERR_UNLIKELY;
         }
@@ -309,6 +442,15 @@ static const struct ble_gatt_svc_def s_svcs[] = {
                 .val_handle = &s_h_info,
             },
             {
+                /* 绑定 nonce：16B ASCII hex，独立短特征。
+                 * 不放 INFO 是因为 INFO 含 sn 后已 45B，追加 nonce 变 67B，
+                 * 超过微信单次 BLE 帧 → 尾部被切 → 小程序误判老固件降级 6 位码。 */
+                .uuid = &s_nonce_uuid.u,
+                .access_cb = chr_access,
+                .flags = BLE_GATT_CHR_F_READ,
+                .val_handle = &s_h_nonce,
+            },
+            {
                 /* 带响应与不带响应都要开：微信 writeBLECharacteristicValue
                  * 走的是带响应写，而部分安卓机在长包时会降级成 no-rsp */
                 .uuid = &s_cred_uuid.u,
@@ -327,6 +469,14 @@ static const struct ble_gatt_svc_def s_svcs[] = {
                 .access_cb = chr_access,
                 .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP,
                 .val_handle = &s_h_pair,
+            },
+            {
+                /* 绑定凭据：手机在 bind-by-qr 拿到 device_secret 后写进来。
+                 * 与 PAIR 同一条「收齐再拆」的规矩，只是内容不同。 */
+                .uuid = &s_bind_uuid.u,
+                .access_cb = chr_access,
+                .flags = BLE_GATT_CHR_F_WRITE | BLE_GATT_CHR_F_WRITE_NO_RSP,
+                .val_handle = &s_h_bind,
             },
             { 0 },
         },

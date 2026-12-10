@@ -395,19 +395,25 @@ void ui_model_on_event(const app_event_t *ev, void *ctx)
     case EV_UI_SHOW_QR: {
         /* SET 短按：只回读 app_state 里 app_net 预置的载荷，不自己拼 SN/nonce。
          * 载荷为空 = SN 取不到或未生成 → 回配网引导，**绝不编造一个二维码**。
-         * 文案复用既有字面量，字库无需重生成（fonts/README.md 纪律）。 */
+         * 文案复用既有字面量，字库无需重生成（fonts/README.md 纪律）。
+         *
+         * 首屏三态的闸门：已绑定设备只认照片/断网角标，**任何路径都不许出码**。
+         * 按键层（app_core）读不到绑定态，事件仍会到这里，所以拒绝必须落在
+         * 这一层 —— 否则已绑定用户误触 SET 会看到自己相框的配对码，第一反应
+         * 是「被解绑了」。qr_payload 空可能是 SN 暂缺，不能拿来反推绑定态。 */
         app_state_t st;
-        bool have = false;
-        if (app_state_get(&st) == APP_OK) {
-            have = st.qr_payload[0] != '\0';
+        if (app_state_get(&st) != APP_OK) {
+            break;
         }
-        if (have) {
-            set_scene(SCENE_BIND_QR);
-            set_text_ex("用手机连上相框", "在手机小程序里选相框", true);
-        } else {
-            set_scene(SCENE_NET_CONFIG);
-            set_text_ex("用手机连上相框", "在手机小程序里选相框", true);
+        /* 已绑定：整条 SET 出码路径作废，当前照片/断网角标一个字都不动。 */
+        if (st.paired) {
+            APP_LOGW(TAG, "qr_denied", "reason=paired(不打断照片)");
+            break;
         }
+        const app_scene_id_t want =
+            app_state_home_scene(false, st.qr_payload[0] != '\0');
+        set_scene(want);
+        set_text_ex("用手机连上相框", "在手机小程序里选相框", true);
         break;
     }
 

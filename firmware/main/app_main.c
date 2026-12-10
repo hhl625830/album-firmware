@@ -186,6 +186,32 @@ static void on_pair_bound(const app_event_t *ev, void *ctx)
     }
 }
 
+/**
+ * 扫码绑定路径的重启时机 —— 与 claim 路径分开判。
+ *
+ * claim 是设备自己换凭据，成功时必然已经联网，所以拿到 BOUND 就能重启。
+ * 扫码绑定反过来：手机替设备定归属，凭据经 BLE 写进来时设备**可能一张 Wi-Fi
+ * 都没配**。此刻重启会直接打断紧接着的配网写入，用户看到的是「刚说绑定成功就断了」。
+ *
+ * 所以这条路径等它真的拿到 IP 再回收蓝牙：s_ble_boot（本次启动带蓝牙）
+ * 且 net_is_paired()（归属已落地）同时成立才重启；Wi-Fi 一直连不上就不重启，
+ * BLE 保持在线，用户能随时重试。
+ */
+static void on_net_up(const app_event_t *ev, void *ctx)
+{
+    (void)ev;
+    (void)ctx;
+    if (!s_ble_boot || !net_is_paired()) {
+        return;
+    }
+    const app_err_t err = app_task_create(APP_TASK_PAIR_REBOOT, reboot_after_pair_task, NULL);
+    if (err == APP_ERR_NO_MEM) {
+        APP_LOGW(TAG, "reboot_skip", "reason=no_mem");
+    } else if (err != APP_OK) {
+        APP_LOGW(TAG, "reboot_skip", "reason=already_scheduled err=%d", (int)err);
+    }
+}
+
 void app_main(void)
 {
     boot_banner();
@@ -270,6 +296,10 @@ void app_main(void)
         if (app_event_subscribe(EV_PAIR_BOUND, on_pair_bound, NULL) != APP_OK) {
             APP_LOGW(TAG, "subscribe_fail", "event=pair_bound hint=ble_will_stay");
         }
+        /* 扫码绑定路径的重启条件（见 on_net_up）：凭据先到、联网后到，顺序与 claim 相反 */
+        if (app_event_subscribe(EV_NET_UP, on_net_up, NULL) != APP_OK) {
+            APP_LOGW(TAG, "subscribe_fail", "event=net_up hint=ble_will_stay");
+        }
     } else {
         APP_LOGI(TAG, "stage_skip", "name=ble reason=configured(状态：蓝牙已关闭，35KB 还给了麦克风)");
     }
@@ -339,7 +369,19 @@ void app_main(void)
             stage("home", display_show_scene(SCENE_IDLE));
         }
     } else {
-        APP_LOGI(TAG, "home_skip", "reason=unpaired");
+        /* 未绑定首屏 = 二维码页（用户不必先摸 SET）；只有 SN 取不到、载荷
+         * 为空时才退回大字配网引导。判据与 EV_UI_SHOW_QR 完全一致 —— 两条
+         * 入口必须共用同一条规则，否则「开机看到码」和「按 SET 看到的码」
+         * 会出现不一致。已绑定态绝不进这个分支。 */
+        app_state_t st;
+        bool have_qr = false;
+        if (app_state_get(&st) == APP_OK) {
+            have_qr = st.qr_payload[0] != '\0';
+        }
+        const app_scene_id_t home = app_state_home_scene(false, have_qr);
+        stage("home", display_show_scene(home));
+        APP_LOGI(TAG, "home", "scene=%s(unpaired)",
+                 have_qr ? "BIND_QR" : "NET_CONFIG");
     }
 
     APP_LOGI(TAG, "heap", "psram_free=%u internal_free=%u",

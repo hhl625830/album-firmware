@@ -38,6 +38,29 @@ export class DeviceController {
   }
 
   /**
+   * 小程序扫码绑定（家庭侧，需登录）。设备可以还没联网。
+   *
+   * 与 `claim` 的区别：`claim` 由设备发起、要求 6 位码、必须先有网；这条由手机发起，
+   * 归属直接来自会话，凭 BLE 读到的 sn（+ 一次性 nonce）当场定归属。
+   * 跨户闸门在 service 里，与 `claim` 共用同一套判定。
+   */
+  @Post('bind-by-qr')
+  @HttpCode(200)
+  @UseGuards(SessionGuard)
+  bindByQr(@Req() req: CtxRequest, @Body() body: unknown) {
+    const b = asObject(body)
+    return this.devices.bindByQr(
+      {
+        sn: reqString(b, 'sn', 64),
+        nonce: optString(b, 'nonce', 32),
+        fw: optString(b, 'fw', 32),
+        name: optString(b, 'name', 32)
+      },
+      ctxOf(req).householdId
+    )
+  }
+
+  /**
    * 设备用长期凭据换访问令牌（设备侧，无令牌）。
    * 这是设备令牌 24h 到期后唯一的自救路径，漏了它相框第二天就黑屏。
    */
