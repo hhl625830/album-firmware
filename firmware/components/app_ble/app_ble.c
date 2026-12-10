@@ -36,6 +36,7 @@
 
 #include "app_core.h"
 #include "app_net.h"
+#include "ble_frag.h"   /* 分片判据纯逻辑：host 单测穷举，不依赖 NimBLE */
 #include "provision.h" /* prov_ap_ssid：广播名与 AP 热点名同源，用户看到的是同一个后缀 */
 
 static const char *TAG = "app_ble";
@@ -90,13 +91,10 @@ static uint16_t s_h_bind;
 static uint16_t s_h_nonce;
 static uint16_t s_conn = BLE_HS_CONN_HANDLE_NONE;
 
-static uint8_t  s_cred[CRED_CAP];
-static uint16_t s_cred_need; /* 首片声明的总长（不含长度字节本身） */
-static uint16_t s_cred_have;
-
-static uint8_t  s_bind[BIND_CAP];
-static uint16_t s_bind_need;
-static uint16_t s_bind_have;
+/* 分片会话：v1 `[总长][body...]` 与 v2 `[A5][seq][total][body 片]` 共用同一拼装器。
+ * 老代码用两个裸计数变量，丢一片就只能等超时重试整包；现在每片都有 ACK。 */
+static ble_frag_t s_cred_frag;
+static ble_frag_t s_bind_frag;
 
 static uint8_t  s_status[2]; /* [stage, code] */
 
@@ -126,6 +124,27 @@ static void status_set(uint8_t stage, uint8_t code)
     status_notify();
 }
 
+/**
+ * v2 分片 ACK：3 字节 [0xA5][seq][code] 走 STATUS 通知。
+ *
+ * 不新增 GATT 特征：每加一个 notify 特征，iOS 微信的 ATT 句柄表就整体位移一次，
+ * 而它缓存旧句柄的表现是 10008 —— 这个坑在 INFO 补 NOTIFY 时已经踩过。
+ * 手机侧按首字节 0xA5 与既有 2 字节 [stage, code] 区分，页面 onStatus 也会过滤。
+ * code=0xFF 表示 v1 会话（老固件/老小程序），不回 ACK。
+ */
+static void frag_ack_notify(uint8_t seq, uint8_t code)
+{
+    if (code == 0xFF || s_conn == BLE_HS_CONN_HANDLE_NONE || s_h_status == 0) {
+        return;
+    }
+    const uint8_t frame[3] = { BLE_FRAG_MAGIC, seq, code };
+    struct os_mbuf *om = ble_hs_mbuf_from_flat(frame, sizeof(frame));
+    if (om == NULL) {
+        return;
+    }
+    (void)ble_gatts_notify_custom(s_conn, s_h_status, om);
+}
+
 /* ------------------------------------------------------------------ 写凭据 */
 
 /**
@@ -140,55 +159,44 @@ static void cred_append(const uint8_t *p, uint16_t n)
     if (n == 0) {
         return;
     }
-    if (s_cred_need == 0) {
-        /* 首片：第 0 字节是总长 */
-        const uint8_t need = p[0];
-        if (need == 0 || need >= CRED_CAP) {
-            APP_LOGW(TAG, "cred_bad_len", "need=%u", (unsigned)need);
-            status_set(APP_BLE_STAGE_IDLE, APP_BLE_CODE_BAD_CRED);
-            return;
-        }
-        s_cred_need = need;
-        s_cred_have = 0;
-        p++;
-        n--;
-    }
+    uint8_t seq = 0;
+    uint8_t code = 0xFF;
+    const ble_frag_rc_t rc = ble_frag_feed(&s_cred_frag, p, n, CRED_CAP, &seq, &code);
+    frag_ack_notify(seq, code);
 
-    const uint16_t room = (uint16_t)(s_cred_need - s_cred_have);
-    if (n > room) {
-        n = room; /* 多出来的字节丢弃：上游拼接错误，不该写进缓冲尾部 */
+    if (rc == BLE_FRAG_NEED_MORE || rc == BLE_FRAG_DUP || rc == BLE_FRAG_OUT_OF_ORDER) {
+        return;
     }
-    memcpy(s_cred + s_cred_have, p, n);
-    s_cred_have = (uint16_t)(s_cred_have + n);
-
-    if (s_cred_have < s_cred_need) {
-        return; /* 还没收完，等下一片 */
-    }
-
-    /* 收齐：拆 SSID / PSK。分隔符必须存在 —— 没有 NUL 说明上游拼错了 */
-    uint16_t sep = 0;
-    while (sep < s_cred_have && s_cred[sep] != 0) {
-        sep++;
-    }
-    if (sep >= s_cred_have) {
-        APP_LOGW(TAG, "cred_no_sep", "len=%u", (unsigned)s_cred_have);
+    if (rc == BLE_FRAG_BAD) {
+        APP_LOGW(TAG, "cred_bad_frag", "seq=%u ack=%u", (unsigned)seq, (unsigned)code);
         status_set(APP_BLE_STAGE_IDLE, APP_BLE_CODE_BAD_CRED);
-        s_cred_need = 0;
-        s_cred_have = 0;
+        ble_frag_reset(&s_cred_frag);
         return;
     }
 
-    s_cred[s_cred_have] = '\0'; /* 保证 PSK 以 NUL 结尾（缓冲留了余量） */
-    const char *ssid = (const char *)s_cred;
-    const char *psk  = (const char *)s_cred + sep + 1;
+    /* 收齐：body 与 v1 逐字节同构 —— SSID\0PSK。分隔符必须存在 */
+    uint8_t *body = s_cred_frag.buf;
+    const uint16_t body_len = s_cred_frag.total;
+    uint16_t sep = 0;
+    while (sep < body_len && body[sep] != 0) {
+        sep++;
+    }
+    if (sep >= body_len) {
+        APP_LOGW(TAG, "cred_no_sep", "len=%u", (unsigned)body_len);
+        status_set(APP_BLE_STAGE_IDLE, APP_BLE_CODE_BAD_CRED);
+        ble_frag_reset(&s_cred_frag);
+        return;
+    }
+
+    body[body_len] = '\0'; /* 保证 PSK 以 NUL 结尾（BLE_FRAG_BUF_MAX 留了余量） */
+    const char *ssid = (const char *)body;
+    const char *psk  = (const char *)body + sep + 1;
 
     const app_err_t err = net_apply_wifi(ssid, psk);
     APP_LOGI(TAG, "cred", "ssid_len=%u psk_len=%u err=%d",
              (unsigned)sep, (unsigned)strlen(psk), (int)err);
 
-    s_cred_need = 0;
-    s_cred_have = 0;
-    memset(s_cred, 0, sizeof(s_cred));
+    ble_frag_reset(&s_cred_frag);
 
     status_set(err == APP_OK ? APP_BLE_STAGE_CRED_OK : APP_BLE_STAGE_IDLE,
                err == APP_OK ? APP_BLE_CODE_OK : APP_BLE_CODE_BAD_CRED);
@@ -209,45 +217,37 @@ static void bind_append(const uint8_t *p, uint16_t n)
     if (n == 0) {
         return;
     }
-    if (s_bind_need == 0) {
-        const uint8_t need = p[0];
-        if (need == 0 || need >= BIND_CAP) {
-            APP_LOGW(TAG, "bind_bad_len", "need=%u", (unsigned)need);
-            status_set(APP_BLE_STAGE_IDLE, APP_BLE_CODE_BAD_CRED);
-            return;
-        }
-        s_bind_need = need;
-        s_bind_have = 0;
-        p++;
-        n--;
-    }
+    uint8_t seq = 0;
+    uint8_t code = 0xFF;
+    const ble_frag_rc_t rc = ble_frag_feed(&s_bind_frag, p, n, BIND_CAP, &seq, &code);
+    frag_ack_notify(seq, code);
 
-    const uint16_t room = (uint16_t)(s_bind_need - s_bind_have);
-    if (n > room) {
-        n = room;
+    if (rc == BLE_FRAG_NEED_MORE || rc == BLE_FRAG_DUP || rc == BLE_FRAG_OUT_OF_ORDER) {
+        return;
     }
-    memcpy(s_bind + s_bind_have, p, n);
-    s_bind_have = (uint16_t)(s_bind_have + n);
-
-    if (s_bind_have < s_bind_need) {
+    if (rc == BLE_FRAG_BAD) {
+        APP_LOGW(TAG, "bind_bad_frag", "seq=%u ack=%u", (unsigned)seq, (unsigned)code);
+        status_set(APP_BLE_STAGE_IDLE, APP_BLE_CODE_BAD_CRED);
+        ble_frag_reset(&s_bind_frag);
         return;
     }
 
+    uint8_t *body = s_bind_frag.buf;
+    const uint16_t body_len = s_bind_frag.total;
     uint16_t sep = 0;
-    while (sep < s_bind_have && s_bind[sep] != 0) {
+    while (sep < body_len && body[sep] != 0) {
         sep++;
     }
-    if (sep == 0 || sep >= s_bind_have) {
-        APP_LOGW(TAG, "bind_no_sep", "len=%u", (unsigned)s_bind_have);
+    if (sep == 0 || sep >= body_len) {
+        APP_LOGW(TAG, "bind_no_sep", "len=%u", (unsigned)body_len);
         status_set(APP_BLE_STAGE_IDLE, APP_BLE_CODE_BAD_CRED);
-        s_bind_need = 0;
-        s_bind_have = 0;
+        ble_frag_reset(&s_bind_frag);
         return;
     }
 
-    s_bind[s_bind_have] = '\0'; /* 保证 secret 以 NUL 结尾（缓冲留了余量） */
-    const char *id  = (const char *)s_bind;
-    const char *sec = (const char *)s_bind + sep + 1;
+    body[body_len] = '\0'; /* 保证 secret 以 NUL 结尾 */
+    const char *id  = (const char *)body;
+    const char *sec = (const char *)body + sep + 1;
 
     /* device_id 必须是 36 字符 uuid。分段写丢一片时也可能凑出 36 字节的
      * 随机串，但至少能挡住「把 secret 段写进 id 段」这类拼装错误 —— 那种
@@ -256,9 +256,7 @@ static void bind_append(const uint8_t *p, uint16_t n)
         APP_LOGW(TAG, "bind_bad_id", "len=%u sec_len=%u",
                  (unsigned)sep, (unsigned)strlen(sec));
         status_set(APP_BLE_STAGE_IDLE, APP_BLE_CODE_BAD_CRED);
-        s_bind_need = 0;
-        s_bind_have = 0;
-        memset(s_bind, 0, sizeof(s_bind));
+        ble_frag_reset(&s_bind_frag);
         return;
     }
 
@@ -266,9 +264,7 @@ static void bind_append(const uint8_t *p, uint16_t n)
     APP_LOGI(TAG, "bind", "id_len=%u sec_len=%u err=%d",
              (unsigned)sep, (unsigned)strlen(sec), (int)err);
 
-    s_bind_need = 0;
-    s_bind_have = 0;
-    memset(s_bind, 0, sizeof(s_bind));
+    ble_frag_reset(&s_bind_frag);
 
     status_set(err == APP_OK ? APP_BLE_STAGE_BOUND : APP_BLE_STAGE_IDLE,
                err == APP_OK ? APP_BLE_CODE_OK : APP_BLE_CODE_BAD_CRED);
@@ -529,6 +525,9 @@ static int gap_event(struct ble_gap_event *event, void *arg)
     case BLE_GAP_EVENT_CONNECT:
         if (event->connect.status == 0) {
             s_conn = event->connect.conn_handle;
+            /* 新连接必须开新会话：否则上一台手机写到一半的半片会拼进这次的凭据 */
+            ble_frag_reset(&s_cred_frag);
+            ble_frag_reset(&s_bind_frag);
             APP_LOGI(TAG, "connected", "handle=%u", (unsigned)s_conn);
             status_notify(); /* 一连上就先给一次当前状态，手机不必先读再等 */
         } else {
@@ -540,6 +539,8 @@ static int gap_event(struct ble_gap_event *event, void *arg)
     case BLE_GAP_EVENT_DISCONNECT:
         APP_LOGI(TAG, "disconnected", "reason=%d", event->disconnect.reason);
         s_conn = BLE_HS_CONN_HANDLE_NONE;
+        ble_frag_reset(&s_cred_frag);
+        ble_frag_reset(&s_bind_frag);
         /* 断开后必须重新广播：不重开的话「配完一次就再也搜不到这台相框」，
          * 而换手机重配、家人代配都发生在第一次断开之后。 */
         advertise();

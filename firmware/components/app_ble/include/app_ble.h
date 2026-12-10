@@ -32,12 +32,20 @@ extern "C" {
  *  关键布尔量前置（单次 ATT 读可能只有 20~61B）；必须带 NOTIFY，
  *  iOS 微信对纯只读特征的 read 结果可能不上报，固件在读回调里主动推一份 */
 #define APP_BLE_INFO_UUID   "9f7d0021-3d5a-4f6b-9f8d-8b6f3a2c0001"
-/** 写：Wi-Fi 凭据，分片格式 `[总长 u8]SSID\0PASSWORD`（与 Nest 逐字节相同） */
+/**
+ * 写：Wi-Fi 凭据。v2 `[0xA5][seq][total][≤15B body]`（逐片 ACK + 重传）；
+ * v1 `[总长 u8]SSID\0PASSWORD` 仅作老小程序兼容降级。两版 body 完全同构，
+ * 详见 ble_frag.h。STATUS 上的 3 字节 `[0xA5][seq][code]` 是 v2 ACK。
+ */
 #define APP_BLE_CRED_UUID   "9f7d0022-3d5a-4f6b-9f8d-8b6f3a2c0001"
 /** 读 + 通知：2 字节 [stage, code] */
 #define APP_BLE_STATUS_UUID "9f7d0023-3d5a-4f6b-9f8d-8b6f3a2c0001"
 /** 写：6 位配对码（ASCII 数字） */
 #define APP_BLE_PAIR_UUID   "9f7d0024-3d5a-4f6b-9f8d-8b6f3a2c0001"
+/** 写：绑定凭据 `device_id\0device_secret`，分片规则与 CRED 完全相同 */
+#define APP_BLE_BIND_UUID   "9f7d0025-3d5a-4f6b-9f8d-8b6f3a2c0001"
+/** 读：16B ASCII hex 一次性 nonce，独立短特征（放 INFO 会被微信单帧截断） */
+#define APP_BLE_NONCE_UUID  "9f7d0026-3d5a-4f6b-9f8d-8b6f3a2c0001"
 
 /**
  * STATUS 的 stage 取值。刻意**不复用** SCENE_* 或 APP_PAIR_ST_*：

@@ -4,7 +4,7 @@
 # BLE 不直接碰 Wi-Fi 驱动、不碰 LVGL、不发 HTTP —— 它只是"另一块键盘和另一张表单"。
 # 这条边界让「蓝牙配的网连不上」这类问题不可能发生：切网走的是同一条 prov_apply_and_switch。
 idf_component_register(
-    SRCS "app_ble.c"
+    SRCS "ble_frag.c" "app_ble.c"
     INCLUDE_DIRS "include"
     REQUIRES
         app_core

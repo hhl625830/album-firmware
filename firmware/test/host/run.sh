@@ -35,6 +35,7 @@ INC=(
     -I"$ROOT/firmware/components/app_voice/include"
     -I"$ROOT/firmware/components/app_audio/include"
     -I"$ROOT/firmware/components/app_als/include"
+    -I"$ROOT/firmware/components/app_ble/include"
 )
 
 CORE="$ROOT/firmware/components/app_core"
@@ -48,6 +49,7 @@ OTA="$ROOT/firmware/components/app_ota"
 VOICE="$ROOT/firmware/components/app_voice"
 AUDIO="$ROOT/firmware/components/app_audio"
 ALS="$ROOT/firmware/components/app_als"
+BLE="$ROOT/firmware/components/app_ble"
 
 OUT="$(mktemp -d)"
 trap 'rm -rf "$OUT"' EXIT
@@ -148,6 +150,8 @@ run t_display_config "$HERE/t_display_config.c" "$CORE/display_config.c" "$CORE/
 run t_slideshow "$HERE/t_slideshow.c" "$PHOTO/slideshow.c"
 run t_disp_hint "$HERE/t_disp_hint.c" "$DISPLAY/disp_policy.c"
 run t_app_key "$HERE/t_app_key.c" "$CORE/app_key.c"
+# BLE 分片：丢片重传 / ACK 丢了重片 / 跳片 / v1 数据含 0xA5 误判 —— 真机都表现为「密码半截」
+run t_ble_frag "$HERE/t_ble_frag.c" "$BLE/ble_frag.c"
 # 首屏三态：未绑定直接出码 / 已绑定绝不显示码。纯内联判据，不链接任何 .c。
 run t_home_scene "$HERE/t_home_scene.c"
 # feed 失败决策器：真机 FEED 环死锁的回归测试。数学（t_voice_pcm）全绿也漏掉的控制流 bug，
