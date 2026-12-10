@@ -132,9 +132,24 @@ static void status_set(uint8_t stage, uint8_t code)
  * 手机侧按首字节 0xA5 与既有 2 字节 [stage, code] 区分，页面 onStatus 也会过滤。
  * code=0xFF 表示 v1 会话（老固件/老小程序），不回 ACK。
  */
+/** 诊断注入：下一次匹配 seq 的 ACK 不发（-1 = 关闭）。见 app_ble_drop_ack() */
+static int8_t s_ack_drop_seq = -1;
+
+void app_ble_drop_ack(int seq)
+{
+    s_ack_drop_seq = (seq < 0 || seq > 0xFF) ? -1 : (int8_t)seq;
+}
+
 static void frag_ack_notify(uint8_t seq, uint8_t code)
 {
     if (code == 0xFF || s_conn == BLE_HS_CONN_HANDLE_NONE || s_h_status == 0) {
+        return;
+    }
+    if (s_ack_drop_seq >= 0 && (uint8_t)s_ack_drop_seq == seq) {
+        /* 一次生效：重传那片就能拿到 DUP，正好验证手机侧「超时→重传→幂等确认」 */
+        s_ack_drop_seq = -1;
+        APP_LOGW(TAG, "ack_drop", "seq=%u code=%u（诊断注入，本次不回 ACK）",
+                 (unsigned)seq, (unsigned)code);
         return;
     }
     const uint8_t frame[3] = { BLE_FRAG_MAGIC, seq, code };

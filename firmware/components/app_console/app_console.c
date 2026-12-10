@@ -35,6 +35,7 @@
 #include "app_pair_text.h" /* APP_PAIR_ST_* / APP_PAIR_RS_*：与屏幕文案同一套枚举 */
 #include "cand_layout.h"   /* CAND_PANEL_W/H：与 display 画条、touch 命中共用同一对值 */
 #include "app_cand.h"      /* app_cand_selecting()：cands 命令回执里报两态 */
+#include "app_ble.h"       /* app_ble_drop_ack()：真机注入丢 ACK，验手机侧重传 */
 
 static const char *TAG = "app_console";
 
@@ -607,6 +608,32 @@ static int cmd_unbind(int argc, char **argv)
     return (err == APP_OK) ? 0 : 1;
 }
 
+/**
+ * 诊断：丢一次分片 ACK，验证手机侧「超时→重传→DUP 收敛」。
+ * 真机上人为把手机拿远只会整段断链（走 closeAckSession 全清、整包重来），
+ * 根本进不到逐片重传路径 —— 精确丢一片只能从固件侧注入。
+ */
+static int cmd_ble(int argc, char **argv)
+{
+    if (argc >= 3 && strcmp(argv[1], "ackdrop") == 0) {
+        if (strcmp(argv[2], "off") == 0) {
+            app_ble_drop_ack(-1);
+            printf("ackdrop off（已取消）\n");
+            return 0;
+        }
+        const int seq = atoi(argv[2]);
+        if (seq < 0 || seq > 255) {
+            printf("seq 必须在 0~255\n");
+            return 1;
+        }
+        app_ble_drop_ack(seq);
+        printf("ackdrop seq=%d：下一次该片 ACK 不发（一次生效）\n", seq);
+        return 0;
+    }
+    printf("用法: ble ackdrop <seq|off>   （丢一次分片 ACK，验证手机侧重传）\n");
+    return 1;
+}
+
 static int cmd_reboot(int argc, char **argv)
 {
     (void)argc;
@@ -634,6 +661,7 @@ static const esp_console_cmd_t s_cmds[] = {
     { .command = "bound",  .help = "合成一次配对成功（验证回收重启）", .func = cmd_bound },
     { .command = "pairui", .help = "预览配对页排版：pairui [6位数字]", .func = cmd_pairui },
     { .command = "photo",  .help = "从配对页预览退回照片",            .func = cmd_photo },
+    { .command = "ble",    .help = "BLE 诊断：ackdrop <seq|off> 丢一次分片 ACK", .func = cmd_ble },
     { .command = "reboot", .help = "重启",                           .func = cmd_reboot },
 };
 

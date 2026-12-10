@@ -10,6 +10,7 @@ idf_component_register(
         app_net
         app_voice
         app_touch
+        app_ble        # app_ble_drop_ack()：真机注入丢 ACK 验重传（仅控制台诊断）
         console
         esp_system
         freertos

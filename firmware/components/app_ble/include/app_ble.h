@@ -78,6 +78,15 @@ app_err_t ble_init(void);
 /** 是否已有中心连上（调试与自检用） */
 bool ble_connected(void);
 
+/**
+ * 诊断：让「下一次 seq 匹配的分片 ACK」故意不发（seq < 0 取消）。
+ *
+ * 只用于真机验证手机侧的丢 ACK 重传：固件照常收片、next_seq 照常前进，
+ * 只是不回 3 字节 ACK，手机 700ms 超时后重传同一片，固件此时回 DUP。
+ * 一次生效（匹配后自动复位），不给产品路径留状态。串口 `ble ackdrop <seq>` 调用。
+ */
+void app_ble_drop_ack(int seq);
+
 #ifdef __cplusplus
 }
 #endif

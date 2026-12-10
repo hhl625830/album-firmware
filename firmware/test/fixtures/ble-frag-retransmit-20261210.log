@@ -1,0 +1,32 @@
+# elf=2921b55b7 v1.4.2 丢 ACK 重传实测 2026-12-10
+# 设备: 相册-586C  注入: ble ackdrop 1  结论: 单片重传 719ms，无降级，body 无损
+I (1425) app_main: event=boot idf=v6.1 target=esp32s31 cores=2 flash=16777216 psram=16777216 elf=2921b55b7
+I (3460) app_main: event=home scene=BIND_QR(unpaired)
+I (42116) app_ble: event=bind_write len=18
+I (42206) app_ble: event=bind_write len=18
+W (42207) app_ble: event=ack_drop seq=1 code=0
+I (42926) app_ble: event=bind_write len=18
+I (43046) app_ble: event=bind_write len=18
+I (43166) app_ble: event=bind_write len=18
+I (43256) app_ble: event=bind_write len=18
+I (43376) app_ble: event=bind_write len=13
+I (43382) app_ble: event=bind id_len=36 sec_len=48 err=0
+I (43526) app_ble: event=cred_write len=18
+I (43646) app_ble: event=cred_write len=14
+I (43654) app_ble: event=cred ssid_len=12 psk_len=13 err=0
+I (44287) wifi:connected with TP-LINK_5957, aid = 4, channel 11, BW20, bssid = f8:6f:b0:6a:65:a3
+I (45777) app_ble: event=bind_write len=18
+I (45927) app_ble: event=bind_write len=18
+I (46077) app_ble: event=bind_write len=18
+I (46196) app_ble: event=bind_write len=18
+I (46346) app_ble: event=bind_write len=18
+I (46467) app_ble: event=bind_write len=13
+I (46472) app_ble: event=bind id_len=36 sec_len=48 err=0
+W (46491) app_core: event=task_dup name=pair_reboot
+W (46498) app_main: event=reboot_skip reason=already_scheduled err=-5
+I (46616) app_ble: event=disconnected reason=531
+I (47542) app_main: event=reboot reason=pair_done,reclaim=ble
+I (1321) app_main: event=boot idf=v6.1 target=esp32s31 cores=2 flash=16777216 psram=16777216 elf=2921b55b7
+WebRtcNs_Create: self=0x502c4394 size:23632
+I (3324) wifi:connected with TP-LINK_5957, aid = 4, channel 11, BW20, bssid = f8:6f:b0:6a:65:a3
+I (3564) app_main: event=home scene=PHOTO(restored)
