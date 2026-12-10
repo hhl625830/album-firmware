@@ -62,6 +62,10 @@ def main() -> int:
     started = time.time()
     deadline = started + args.seconds
     line_buf = b""
+    # repl_ready 只出现一次，**必须用标志记住**：早先的写法在发完一条命令后清空
+    # tail，条件就永远为假，后续命令一条都发不出去（实测踩过：只发了 `net`，
+    # `wifi clear`/`unbind`/`reboot` 全被吞，设备看起来「没反应」）。
+    repl_seen = False
 
     print(f"# port={args.port} baud={args.baud} out={args.out} "
           f"seconds={args.seconds} cmds={len(args.cmd)}", flush=True)
@@ -81,13 +85,14 @@ def main() -> int:
             sys.stdout.flush()
 
             # repl 就绪后才发命令；一次只发一条，留时间让输出打完
-            if pending and b"repl_ready" in tail and (time.time() - sent_at) >= 0.4:
+            if not repl_seen and b"repl_ready" in tail:
+                repl_seen = True
+            if pending and repl_seen and (time.time() - sent_at) >= 0.4:
                 cmd = pending.pop(0)
                 ser.write((cmd + "\n").encode())
                 ser.flush()
                 sent_at = time.time()
                 print(f"# >>> {cmd}", flush=True)
-                tail = b""
 
     ser.close()
     print(f"# done elapsed={time.time() - started:.1f}s "

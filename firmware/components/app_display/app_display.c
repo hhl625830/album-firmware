@@ -157,9 +157,14 @@ static void power_timer_cb(lv_timer_t *t)
 #endif
 
 /**
- * 打一行 LVGL 池用量。
+ * 打一行 LVGL 堆余量。
  *
- * 值得常态化打，是因为池满时 `lv_label_set_text` 是**静默失败**：对象照建、
+ * 2026-12-10 起 LVGL 对象堆已迁到 PSRAM（lv_mem_psram.c），这条日志的口径
+ * 从「LVGL 独占池用量」变成「PSRAM 全局余量」。常态化打的理由换成两条：
+ *   ① PSRAM 与照片缓存 / voice_rec / AFE 共用，谁把峰值吃掉要看得见；
+ *   ② `largest` 掉下来（碎片化）时新控件会分不到连续块，和内部 RAM 是同一个坑。
+ *
+ * 原来的诊断用途仍然保留 —— 池满时 `lv_label_set_text` 是**静默失败**：对象照建、
  * 圆角矩形照画，只是文本没上去。屏上表现为「框都在、一个字也没有」，极易被
  * 误判成字库缺字或字体没加载。两者症状像但成因完全不同：
  *   字库缺字 → 字形缺失/方块，布局里的其它文字正常；
@@ -507,9 +512,19 @@ void display_mem_report(char *out, size_t cap)
     }
     lv_mem_monitor_t mon;
     lv_mem_monitor(&mon);
+
+    /* 口径变了，注释必须跟着改，否则下一个人会拿 old total=65536 的印象读这条日志。
+     *
+     * 2026-12-10 起 LVGL 对象堆走 custom 分配器落 PSRAM（lv_mem_psram.c），所以这里
+     * 报的是 **PSRAM 全局余量**：LVGL 与照片缓存、voice_rec、AFE 的 MORE_PSRAM 块
+     * 共用同一个堆，**不存在「LVGL 独占用量」**。total 因此是 16MB 量级，按字节打
+     * 会撑爆 160 字节缓冲，统一折算成 KB。
+     *
+     * `max_used` 在 custom 分配器下无法给出（free 时拿不到块大小），**故意不输出**：
+     * 留一个恒为 0 的字段，比不输出更容易被误读成「峰值从来没超过 0」。 */
     snprintf(out, cap,
-             "lvgl mem total=%u used=%u free=%u frag=%u%% max_used=%u",
-             (unsigned)mon.total_size, (unsigned)(mon.total_size - mon.free_size),
-             (unsigned)mon.free_size, (unsigned)mon.frag_pct,
-             (unsigned)mon.max_used);
+             "heap=psram total=%uK free=%uK largest=%uK frag=%u%% blocks=%u",
+             (unsigned)(mon.total_size / 1024U), (unsigned)(mon.free_size / 1024U),
+             (unsigned)(mon.free_biggest_size / 1024U), (unsigned)mon.frag_pct,
+             (unsigned)mon.used_cnt);
 }

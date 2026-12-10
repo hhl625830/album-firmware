@@ -113,3 +113,10 @@ CONFIG_BT_NIMBLE_ATT_PREFERRED_MTU=64
 CONFIG_BT_NIMBLE_MAX_BONDS=0
 CONFIG_BT_NIMBLE_WHITELIST_SIZE=0
 CONFIG_LV_USE_FONT_COMPRESSED=y
+
+# LVGL 对象/样式堆改走 custom 分配器 → PSRAM（components/app_display/lv_mem_psram.c）。
+# 默认的 builtin 分配器把 LV_MEM_SIZE=65536 做成 .bss 静态数组 work_mem_int[16384]，
+# 开机即占、且不分「已绑定/未绑定」态。实测它正是语音进固件后内部 RAM 缺口的主体。
+# 迁走 64KB 后不碰 Wi-Fi/lwIP 缓冲（见本文件第 94-97 行的既有决策）。
+CONFIG_LV_USE_BUILTIN_MALLOC=n
+CONFIG_LV_USE_CUSTOM_MALLOC=y

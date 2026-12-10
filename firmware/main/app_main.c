@@ -274,26 +274,41 @@ void app_main(void)
         APP_LOGI(TAG, "stage_skip", "name=ble reason=configured(状态：蓝牙已关闭，35KB 还给了麦克风)");
     }
 
-    /* ---- 6. 音频 / 语音 / 照片 ----
-     * 语音（AFE + WakeNet）要一块 32KB 的内部 RAM，而这台机器开机只有 171KB，
-     * Wi-Fi 占 78KB、I2S 的 DMA 约 22KB、photo 栈 12KB —— 全加完只剩 5.5KB，
-     * 实测会直接 Load access fault 崩在 photo_init 前后。这不是调参能绕过去的：
-     * Wi-Fi 的 RX 缓冲已经是 STATIC_RX=2 / RX_BA_WIN=2 的极简配置了，剩下的都是
-     * 驱动固定开销。
+    /* ---- 6. 音频 / 照片 / 语音 ----
+     * 语音（AFE + WakeNet）要一块 32KB 的内部 RAM + 8192 连续栈。历史上它被判过
+     * 「不可能」：开机只有 171KB，Wi-Fi 占 78KB、I2S 的 DMA 约 22KB、BLE 35KB、
+     * photo 栈 12KB —— 全加完只剩 5.5KB，实测直接 Load access fault 崩在
+     * photo_init 前后。但那是**未绑定态（蓝牙在跑）**的账，不是全部档位。
      *
-     * 所以 v1 不开语音：「用嘴找照片」这条入口改为只用文字。要恢复时把下面
-     * VOICE_ENABLED 改 1，并且**同时**把 BLE 或 Wi-Fi 缓冲预算腾出 32KB。
-     * 注意这不是退步 —— 加蓝牙之前 voice 就一直报 task_fail err=-2（8KB 连续栈
-     * 都拿不到），它从来没有真正跑起来过。 */
-#define VOICE_ENABLED 0
+     * 已绑定态不启蓝牙（见上面 need_ble），35KB 早已归还：audio 之后约 94KB，
+     * photo 栈与语音合计约 52KB，启动完仍余约 42KB，不比未绑定态（46KB）紧多少。
+     * 所以语音不需要从别处「挪」预算，只需要把自己放进这个**已经存在的窗口** ——
+     * 与 BLE 互斥。
+     *
+     * 产品上两条需求时间轴没有交集：未绑定要先配网、且一张照片都没有，语音找照片
+     * 没有意义；已绑定换 Wi-Fi 必须解绑重启（重启回未绑定态，蓝牙自然又开），此时
+     * 有照片、才需要语音。配对成功后的自动重启（on_pair_bound）就是切换点，不需要
+     * 新增任何链路。
+     *
+     * 顺序：voice 排在 photo 之后。photo_init 与末尾 photo_restore_last 决定开机
+     * 第一屏，是业务必需；语音是增强项。且 photo 栈 12KB > voice 栈 8KB，碎片场景
+     * 下先满足大块的成功率更高（上文记录的 i2s_alloc_dma_desc / voice task_fail
+     * 正是小块先占了洞）。未绑定态 voice 不启动，这个顺序变化对它零影响。
+     *
+     * 唯一未定量项是 DIRAM 静态占用：VOICE_ENABLED 0 时 libapp_voice.a 仅 1857B
+     * （链接器把未引用代码整个回收了），改成运行期判定后 esp-sr 的 AFE + WakeNet
+     * 会实打实进固件。flash 余 2.1MB 没问题，DIRAM 要看 size 实测。
+     * 完整推演与保险丝见 docs/architecture/语音开启-内存腾挪方案.md。 */
+    const bool need_voice = !need_ble;
 
     stage("audio", audio_init());
-#if VOICE_ENABLED
-    stage("voice", voice_start());
-#else
-    APP_LOGI(TAG, "stage_skip", "name=voice reason=内部RAM预算不足(-32KB)，见 app_main 注释");
-#endif
     stage("photo", photo_init());
+
+    if (need_voice) {
+        stage("voice", voice_start());
+    } else {
+        APP_LOGI(TAG, "stage_skip", "name=voice reason=ble_boot(未绑定：蓝牙占位；尚无照片可找)");
+    }
 
     /* ---- 7. 命令通道 / 升级 ---- */
     stage("mqtt", mqtt_start());

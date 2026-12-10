@@ -1,0 +1,52 @@
+# LVGL 堆迁 PSRAM 后两档真机证据  2026-12-10
+# elf=9209f3ce9  bin=3758432B  sha256-16=678b6b9a210eb60b
+# B 档=已绑定态 / A 档=wifi clear + unbind + reboot 后的未绑定态
+
+===== B 档（已绑定，voice 启动）=====
+I (1424) app_main: event=boot idf=v6.1 target=esp32s31 cores=2 flash=16777216 psram=16777216 elf=9209f3ce9
+I (1566) app_main: event=stage_ok name=keys inner_free=233015 inner_largest=155648
+I (1745) app_main: event=stage_ok name=storage inner_free=232115 inner_largest=155648
+W (1770) app_main: event=stage_degraded name=als err=-100 inner_free=232115 inner_largest=155648
+I (1783) app_main: event=stage_ok name=ui_model inner_free=232115 inner_largest=155648
+I (1974) app_main: event=stage_ok name=display inner_free=216831 inner_largest=147456
+I (2037) app_main: event=stage_ok name=touch inner_free=216351 inner_largest=147456
+album> I (2609) app_main: event=stage_ok name=console inner_free=210199 inner_largest=139264
+I (2989) app_main: event=stage_ok name=net inner_free=131863 inner_largest=65536
+I (3001) app_main: event=stage_ok name=pair inner_free=132007 inner_largest=65536
+I (3027) app_main: event=stage_skip name=ble reason=configured(状态：蓝牙已关闭，35KB 还给了麦克风)
+I (3201) app_main: event=stage_ok name=audio inner_free=109391 inner_largest=45056
+I (3228) app_main: event=stage_ok name=photo inner_free=96987 inner_largest=32768
+I (3346) afe_port: event=ready format=M ch=1 chunk=160 fetch_chunk=512 rate=16000 wakenet=wn9_hilexin vad_ns=100 aec=0 se=0
+I (3423) app_audio: event=mic_on rate=16000 ch=2 bits=16
+I (3429) app_core: event=task_start name=voice core=1 prio=19 stack=8192 deadline=AFE 帧 32ms 内完成推理（含 8ms 计算）
+I (3438) app_voice: event=ready muted=0 chunk=160 cap=327680 onset=5000ms silence=1200ms max=10000ms min_speech=400ms preroll=300ms
+W (3439) wifi:I (3451) app_main: event=stage_ok name=voice inner_free=63919 inner_largest=31744
+I (3481) app_main: event=stage_ok name=mqtt inner_free=55423 inner_largest=31744
+W (3526) app_main: event=stage_degraded name=ota err=-4 inner_free=55459 inner_largest=31744
+I (3568) app_main: event=stage_ok name=telemetry inner_free=50611 inner_largest=31744
+I (3596) wifi:I (3602) app_main: event=assembly_done uptime_ms=2262
+I (3627) app_main: event=home scene=PHOTO(restored)
+I (3828) app_main: event=heap psram_free=12736336 internal_free=50607
+I (63584) telemetry: event=snapshot min_stack=3136 heap_int=54595 heap_int_min=32308 heap_int_largest=31744 heap_psram=11968332 evt_depth=0 evt_drop=0 ring=1 dl_viol=3002 dl_late=1000 dl_early=2002 dl_degraded=1
+
+===== A 档（未绑定，voice 让位 BLE）=====
+I (1435) app_main: event=boot idf=v6.1 target=esp32s31 cores=2 flash=16777216 psram=16777216 elf=9209f3ce9
+I (1575) app_main: event=stage_ok name=keys inner_free=233015 inner_largest=155648
+I (1754) app_main: event=stage_ok name=storage inner_free=232115 inner_largest=155648
+W (1779) app_main: event=stage_degraded name=als err=-100 inner_free=232115 inner_largest=155648
+I (1791) app_main: event=stage_ok name=ui_model inner_free=232115 inner_largest=155648
+I (2015) app_main: event=stage_ok name=display inner_free=216831 inner_largest=147456
+I (2078) app_main: event=stage_ok name=touch inner_free=216351 inner_largest=147456
+I (2649) app_main: event=stage_ok name=console inner_free=210199 inner_largest=139264
+W (2813) app_main: event=stage_degraded name=net err=-5 inner_free=134559 inner_largest=69632
+I (3095) app_main: event=stage_ok name=provision inner_free=119659 inner_largest=55296
+I (3132) app_main: event=stage_ok name=pair inner_free=115447 inner_largest=51200
+I (3227) app_main: event=stage_ok name=ble inner_free=80219 inner_largest=31744
+I (3331) app_main: event=stage_ok name=audio inner_free=57811 inner_largest=31744
+I (3356) app_main: event=stage_ok name=photo inner_free=45407 inner_largest=31744
+I (3365) app_main: event=stage_skip name=voice reason=ble_boot(未绑定：蓝牙占位；尚无照片可找)
+I (3380) app_main: event=stage_ok name=mqtt inner_free=45407 inner_largest=31744
+W (3393) app_main: event=stage_degraded name=ota err=-4 inner_free=45407 inner_largest=31744
+I (3414) app_main: event=stage_ok name=telemetry inner_free=41195 inner_largest=31744
+I (3423) app_main: event=assembly_done uptime_ms=2072
+I (3432) app_main: event=heap psram_free=13925320 internal_free=41195
