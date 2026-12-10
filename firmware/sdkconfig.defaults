@@ -6,6 +6,19 @@ CONFIG_ESPTOOLPY_FLASHSIZE_16MB=y
 CONFIG_PARTITION_TABLE_CUSTOM=y
 CONFIG_PARTITION_TABLE_CUSTOM_FILENAME="partitions.csv"
 
+# ---- OTA 版本号口径（发布决策，2026-12-10 定）----
+# 不开 FROM_CONFIG 时 ESP-IDF 回落到 `git describe --always --dirty`（本仓库无 tag），
+# 得到 a33ed45-dirty 这种 hash，ota_version_code_from_str() 解析为 0 → app_ota 静默关闭，
+# 「OTA 页一切正常但升级通道其实是关的」。这里显式给一个可解析的版本串。
+#
+# 口径：version 串是 version_code 的唯一真相，规则见 ota_version_code_from_str()：
+#   vMAJOR.MINOR.PATCH → code = MAJOR*10000 + MINOR*100 + PATCH（每段 ≤2 位，最多 3 段）
+#   v1.4.2 → 10402。发布新包时：①改这一行；②后端 createRelease 的 version_code 填同一数值
+#   （发布 1.4.3 就填 10403，version 填 "1.4.3"）。两端必须同一体系，否则 manifest 的
+#   `version_code > cur` 与固件的 `manifest <= cur` 判据会永远错开。
+CONFIG_APP_PROJECT_VER_FROM_CONFIG=y
+CONFIG_APP_PROJECT_VER="v1.4.2"
+
 CONFIG_SPIRAM=y
 CONFIG_SPIRAM_MODE_OCT=y
 # S31 的 PSRAM 频率选项只有 40/100/200/250MHz（esp_psram/esp32s31/Kconfig.spiram），

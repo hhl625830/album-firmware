@@ -780,9 +780,16 @@ async function run() {
 
   const img42 = fakeImage('ota-image-42', 4096)
   const sha42 = createHash('sha256').update(img42).digest('hex')
-  const draft = await api('/dev/ota/releases', {
+  // version_code 必须与 version 串解析值一致，否则固件算出的 cur 永远比发布版大 → 升不了级
+  const mismatch = await api('/dev/ota/releases', {
     method: 'POST',
     body: { version_code: 42, version: '1.4.2', size: img42.length, sha256: sha42 }
+  })
+  eq(mismatch.status, 400, '15.4a code 与 version 不符 → 400')
+  eq(mismatch.body.code, 'VERSION_CODE_MISMATCH', '15.4b 错误码 VERSION_CODE_MISMATCH')
+  const draft = await api('/dev/ota/releases', {
+    method: 'POST',
+    body: { version_code: 10402, version: '1.4.2', size: img42.length, sha256: sha42 }
   })
   eq(draft.status, 201, '15.5 建发布草稿')
   ok(!!draft.body.upload && !!draft.body.upload.url, '15.6 返回上传票', draft.body)
@@ -816,7 +823,7 @@ async function run() {
 
   const mf = await api('/v1/ota/manifest?version_code=1&version=0.0.9', { device: otaToken })
   eq(mf.status, 200, '15.15 低版本设备 → 200')
-  eq(mf.body.version_code, 42, '15.16 下发 version_code')
+  eq(mf.body.version_code, 10402, '15.16 下发 version_code')
   eq(mf.body.version, '1.4.2', '15.17 下发展示版本串')
   eq(mf.body.size, img42.length, '15.18 下发字节数')
   eq(mf.body.sha256, sha42, '15.19 下发 sha256（小写）')
@@ -827,39 +834,39 @@ async function run() {
   eq(createHash('sha256').update(fwBuf).digest('hex'), sha42, '15.21 下载内容 sha256 与清单一致')
   eq(dlFw.headers.get('content-type'), 'application/octet-stream', '15.22 固件按二进制下发（不是 image/jpeg）')
 
-  const utd = await api('/v1/ota/manifest?version_code=42', { device: otaToken })
+  const utd = await api('/v1/ota/manifest?version_code=10402', { device: otaToken })
   eq(utd.status, 204, '15.23 版本相等 → 204（相等也拒绝：允许重放旧清单等于允许降级）')
 
   const dupCode = await api('/dev/ota/releases', {
     method: 'POST',
-    body: { version_code: 42, version: '1.4.2-dup', size: img42.length, sha256: sha42 }
+    body: { version_code: 10402, version: '1.4.2-dup', size: img42.length, sha256: sha42 }
   })
   eq(dupCode.status, 409, '15.24 同 version_code 再建 → 409')
   eq(dupCode.body.code, 'RELEASE_EXISTS', '15.25 错误码 RELEASE_EXISTS')
 
-  // 灰度 0%：设备报 41，v42 能装、v43 灰度没排到它 → 必须给 v42，不是 v43。
+  // 灰度 0%：设备报 10401，v10402 能装、v10403 灰度没排到它 → 必须给 v10402，不是 v10403。
   // 「给不给」和「给哪一份」是两件事，只测前者会漏掉这里。
   const img43 = fakeImage('ota-image-43', 2048)
   const sha43 = createHash('sha256').update(img43).digest('hex')
   const d43 = await api('/dev/ota/releases', {
     method: 'POST',
-    body: { version_code: 43, version: '1.4.3', size: img43.length, sha256: sha43 }
+    body: { version_code: 10403, version: '1.4.3', size: img43.length, sha256: sha43 }
   })
   await rawPut(d43.body.upload.url, img43)
   await api(`/dev/ota/releases/${d43.body.release_id}/publish`, {
     method: 'POST',
     body: { rollout_pct: 0 }
   })
-  const gray0 = await api('/v1/ota/manifest?version_code=41', { device: otaToken })
+  const gray0 = await api('/v1/ota/manifest?version_code=10401', { device: otaToken })
   eq(gray0.status, 200, '15.26 灰度 0% 时仍能拿到上一版')
-  eq(gray0.body.version_code, 42, '15.27 灰度未命中 → 回退到它能装的 v42，而不是 v43')
+  eq(gray0.body.version_code, 10402, '15.27 灰度未命中 → 回退到它能装的 v10402，而不是 v10403')
 
   await api(`/dev/ota/releases/${d43.body.release_id}/publish`, {
     method: 'POST',
     body: { rollout_pct: 100 }
   })
-  const gray100 = await api('/v1/ota/manifest?version_code=41', { device: otaToken })
-  eq(gray100.body.version_code, 43, '15.28 提到 100% → 下发 v43')
+  const gray100 = await api('/v1/ota/manifest?version_code=10401', { device: otaToken })
+  eq(gray100.body.version_code, 10403, '15.28 提到 100% → 下发 v10403')
 
   // 分桶必须稳定：同一设备连查两次拿到同一个结论。
   // 不稳定的话，设备会在「有更新」与「没有」之间反复，进度条永远走不到头。
@@ -867,31 +874,31 @@ async function run() {
   const sha44 = createHash('sha256').update(img44).digest('hex')
   const d44 = await api('/dev/ota/releases', {
     method: 'POST',
-    body: { version_code: 44, version: '1.4.4', size: img44.length, sha256: sha44 }
+    body: { version_code: 10404, version: '1.4.4', size: img44.length, sha256: sha44 }
   })
   await rawPut(d44.body.upload.url, img44)
   await api(`/dev/ota/releases/${d44.body.release_id}/publish`, {
     method: 'POST',
     body: { rollout_pct: 37 }
   })
-  const g1 = await api('/v1/ota/manifest?version_code=43', { device: otaToken })
-  const g2 = await api('/v1/ota/manifest?version_code=43', { device: otaToken })
+  const g1 = await api('/v1/ota/manifest?version_code=10403', { device: otaToken })
+  const g2 = await api('/v1/ota/manifest?version_code=10403', { device: otaToken })
   eq(g1.status, g2.status, '15.29 灰度分桶对同一设备稳定（连查两次结论一致）')
   ok([200, 204].includes(g1.status), '15.30 37% 灰度只可能命中或未命中', g1.status)
 
   const yank = await api(`/dev/ota/releases/${d44.body.release_id}/yank`, { method: 'POST', body: {} })
-  eq(yank.status, 200, '15.31 撤回 v44')
+  eq(yank.status, 200, '15.31 撤回 v10404')
   ok(
     !!yank.body.yanked_at && yank.body.size === img44.length,
     '15.32 撤回记录保留且字段完整（要能回答「哪台机器装了哪个包」）',
     yank.body
   )
-  const afterYank = await api('/v1/ota/manifest?version_code=43', { device: otaToken })
+  const afterYank = await api('/v1/ota/manifest?version_code=10403', { device: otaToken })
   eq(afterYank.status, 204, '15.33 撤回后立刻不再下发')
 
   const re43 = await api('/dev/ota/releases', {
     method: 'POST',
-    body: { version_code: 44, version: '1.4.4-fix', size: img44.length, sha256: sha44 }
+    body: { version_code: 10404, version: '1.4.4-fix', size: img44.length, sha256: sha44 }
   })
   eq(re43.status, 201, '15.34 撤回后同码可重新发布')
 
@@ -903,10 +910,10 @@ async function run() {
 
   const relList = await api('/dev/ota/releases')
   eq(relList.status, 200, '15.36 发布列表可查（运维要回答「发过哪些版本」）')
-  eq((relList.body.releases || []).length, 4, '15.37 四条记录：42 / 43 / 44 已撤回 / 44 重发')
-  eq(relList.body.releases[0].version_code, 44, '15.38 按版本倒序')
+  eq((relList.body.releases || []).length, 4, '15.37 四条记录：10402 / 10403 / 10404 已撤回 / 10404 重发')
+  eq(relList.body.releases[0].version_code, 10404, '15.38 按版本倒序')
   ok(
-    relList.body.releases.some((r) => r.version_code === 44 && r.yanked_at),
+    relList.body.releases.some((r) => r.version_code === 10404 && r.yanked_at),
     '15.39 撤回的记录仍在列表里（不是被删掉）'
   )
 

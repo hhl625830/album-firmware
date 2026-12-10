@@ -132,6 +132,15 @@ export class OtaService {
   async createRelease(input: Record<string, unknown>) {
     const code = requireInt(input.version_code, 'version_code', 1, 99_999_999)
     const version = requireStr(input.version, 'version', 32)
+    // 固件从 version 串算出 cur_version_code；发布侧的 code 必须同一体系，
+    // 否则设备永远判「不是更新版」。口径见 versionCodeOf() 注释。
+    const derived = versionCodeOf(version)
+    if (derived === null || derived !== code) {
+      throw badRequest(
+        'VERSION_CODE_MISMATCH',
+        `version_code 必须等于 version 串解析值（${version} → ${derived ?? '无法解析'}）`
+      )
+    }
     const size = requireInt(input.size, 'size', 1, MAX_IMAGE_BYTES)
     const sha = requireSha(input.sha256)
     const notes = input.notes === undefined || input.notes === null ? null : String(input.notes).slice(0, 500)
@@ -265,6 +274,21 @@ function requireStr(v: unknown, key: string, maxLen: number): string {
     throw badRequest('INVALID_ARGUMENT', `${key} 必须是 1..${maxLen} 字符的字符串`)
   }
   return v
+}
+
+/**
+ * version 串 → version_code，规则必须与固件 ota_version_code_from_str() 逐字一致：
+ *   v?MAJOR[.MINOR[.PATCH]][-后缀] → MAJOR*10000 + MINOR*100 + PATCH
+ * 设备的 cur_version_code 就是这么从 app_desc.version 算出来的（见 sdkconfig.defaults
+ * 的 CONFIG_APP_PROJECT_VER 与 firmware/components/app_ota/ota_manifest.c）。
+ * 若发布侧另填一套编号（例如按序号 42/43/44），固件算出的 10402 会永远比它大，
+ * manifest 的 `version_code > $1` 一条都查不出来 —— OTA 通道开着却永远升不了级。
+ * 解析不出来返回 null，由调用方判 400，不静默放行。
+ */
+export function versionCodeOf(version: string): number | null {
+  const m = /^\s*[vV]?(\d{1,2})(?:\.(\d{1,2})(?:\.(\d{1,2}))?)?/.exec(version)
+  if (!m) return null
+  return Number(m[1]) * 10000 + Number(m[2] ?? 0) * 100 + Number(m[3] ?? 0)
 }
 
 /** 摘要一律归一小写：服务端算出来的 hex 是小写，声明写大写就永远对不上 */
