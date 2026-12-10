@@ -1,0 +1,44 @@
+# 语音开启版已绑定态启动证据  2026-12-10
+# elf=278a9b8aa  bin=3759776B  sha256-16=a187ffd9322c1896
+# 采集：firmware/tools/serial_cap.py -p /dev/cu.usbserial-140 --seconds 75（classic reset 从 boot 起）
+# 原始 407 行（含 Wi-Fi PHY 噪音）已裁，只留判据相关行
+
+I (1425) app_main: event=boot idf=v6.1 target=esp32s31 cores=2 flash=16777216 psram=16777216 elf=278a9b8aa
+I (1456) app_core: event=buf_ok voice_rec=327680 spiram_free=16414164
+I (1567) app_main: event=stage_ok name=keys inner_free=167447 inner_largest=94208
+I (1746) app_main: event=stage_ok name=storage inner_free=166547 inner_largest=94208
+W (1771) app_main: event=stage_degraded name=als err=-100 inner_free=166547 inner_largest=94208
+I (1783) app_main: event=stage_ok name=ui_model inner_free=166547 inner_largest=94208
+I (2012) app_main: event=stage_ok name=display inner_free=151263 inner_largest=81920
+I (2075) app_main: event=stage_ok name=touch inner_free=150783 inner_largest=81920
+[5nI (2645) app_console: event=repl_ready port=uart0 cmds=17
+I (2646) app_main: event=stage_ok name=console inner_free=144631 inner_largest=77824
+I (3027) app_main: event=stage_ok name=net inner_free=66295 inner_largest=31744
+I (3057) app_main: event=stage_ok name=pair inner_free=66459 inner_largest=31744
+I (3066) app_main: event=stage_skip name=ble reason=configured(状态：蓝牙已关闭，35KB 还给了麦克风)
+I (3176) app_main: event=stage_ok name=audio inner_free=44051 inner_largest=31744
+I (3270) app_main: event=stage_ok name=photo inner_free=31419 inner_largest=19456
+I (3304) afe_port: event=config_check afe_ringbuf_size_before=50 afe_ringbuf_size_after=50 reduced=0
+I (3403) AFE: AFE Version: (1MIC_V251128)
+I (3403) AFE: Input PCM Config: total 1 channels(1 microphone, 0 playback), sample rate:16000
+I (3412) AFE: AFE Pipeline: [input] -> |NS(WebRTC)| -> |VAD(WebRTC)| -> |WakeNet(wn9_hilexin,)| -> [output]
+I (3414) wifi:I (3421) afe_port: event=ready format=M ch=1 chunk=160 fetch_chunk=512 rate=16000 wakenet=wn9_hilexin vad_ns=100 aec=0 se=0
+I (3433) app_voice: event=mute_default muted=0 paired=1
+I (3511) app_audio: event=mic_on rate=16000 ch=2 bits=16
+E (3514) app_voice: event=task_fail err=-2
+I (3520) AFE: exit
+W (3520) app_main: event=stage_degraded name=voice err=-2 inner_free=30623 inner_largest=14336
+I (3542) app_main: event=stage_ok name=mqtt inner_free=22315 inner_largest=14336
+I (3562) app_main: event=stage_ok name=ota inner_free=14007 inner_largest=6144
+I (3588) app_main: event=stage_ok name=telemetry inner_free=9795 inner_largest=3328
+I (3594) app_main: event=assembly_done uptime_ms=2254
+I (3604) app_main: event=home scene=PHOTO(restored)
+I (3608) app_main: event=heap psram_free=13968516 internal_free=9795
+I (63572) app_core: event=stack_water name=audio_in free=6048 total=8192 state=BLOCK
+I (63597) app_core: event=stack_water name=app_event free=3392 total=4096 state=READY
+I (63620) app_core: event=stack_water name=net_http free=11228 total=12288 state=BLOCK
+I (63643) app_core: event=stack_water name=mqtt free=6184 total=8192 state=BLOCK
+I (63673) app_core: event=stack_water name=photo free=7992 total=12288 state=BLOCK
+I (63698) app_core: event=stack_water name=telemetry free=3120 total=4096 state=RUN
+I (63726) app_core: event=stack_water name=ota free=5572 total=8192 state=BLOCK
+I (63747) telemetry: event=snapshot min_stack=3120 heap_int=1599 heap_int_min=660 heap_int_largest=448 heap_psram=12353132 evt_depth=20 evt_drop=0 ring=16 dl_viol=3009 dl_late=1003 dl_early=2006 dl_degraded=1
