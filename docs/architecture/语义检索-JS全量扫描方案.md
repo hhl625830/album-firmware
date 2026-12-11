@@ -2,7 +2,7 @@
 
 > 定位：把向量召回从「最近 200 条截断」改为「keyset 流式全库扫描 + 有界 topK + 双预算」。
 > 约束：pglite 无 pgvector、零新增依赖、零新增进程、对外契约逐字节不变。
-> 状态：**P1-a 已实施**（2026-12-10：keyset 全库扫描 + 双预算 + 批内词面兜底 + 覆盖测试，后端测试全绿）。P1-b（BM25/RRF）与 P1-c（ANN）未做。
+> 状态：**P1-a、P1-b 已实施**（2026-12-11：P1-a keyset 全库扫描 + 双预算；P1-b BM25/RRF 融合与回归测试 + R1 降级误报修正）。P1-c（ANN）未做。
 
 ## 一、先纠正一个事实：当前不是「全量拉」
 
@@ -29,7 +29,7 @@
 
 1. **契约不变**：`{status, items, engine, degraded_from}` 四字段原样，不新增错误码。
 2. **白名单不变**：`toHits()` 仍是 asset_id 二次校验唯一落点。
-3. **降级链不变**：上游故障 → `recent_fallback`；召回不足 → `keyword_fallback`。
+3. **降级链不变**：上游故障 → `recent_fallback`；**向量一路全空** → `keyword_fallback`（两路都有命中一律正常 `hybrid`，见 §6.1 R1 修正）。
 
 ### 3.2 四个改动
 
@@ -72,10 +72,10 @@ SELECT a.id, a.created_at, a.content_sha256, ai.search_text, ai.embedding
 
 原实现是「先向量 topK，不足再对**同批 rows** 跑词面」。改成流式后，`rows` 不再是一次性全量，所以：
 
-- 每批算完余弦后，**同时**对该批 `search_text` 跑 `rank()`，把向量命中与词面命中都喂进同一个 topK 结构（各带来源标记）。
-- 扫描结束再按「向量优先、词面补足」合并，保持 `useKeyword = keywordHits.length >= vectorHits.length` 的原判定（`:239`）。
+- 每批算完余弦后，**同时**对该批 `search_text` 跑词面打分（P1-b 起为 `rankBm25`），把向量命中与词面命中都喂进同一个 topK 结构（各带来源标记）。
+- 扫描结束再经 `reciprocalRankFusion()` 融合两路（见 §6.1），不再有旧的「向量优先、词面补足」二选一判定。
 
-这样 `keyword_fallback` 的触发条件与今天逐字节一致，只是数据来源从「一批」变成「多批合并」。
+`keyword_fallback` 的触发条件以 §6.1 当前口径为准（仅向量一路全空）；旧文档里的 `useKeyword = keywordHits.length >= vectorHits.length` 已废弃——它会在两路都有命中、只是词面更强时误标降级。
 
 ## 四、数字估算（为什么不需要 ANN）
 
@@ -104,7 +104,14 @@ SELECT a.id, a.created_at, a.content_sha256, ai.search_text, ai.embedding
 - 本方案是 **O(N) 精确扫描**：全库覆盖、无近似损失、零依赖；代价是线性延迟。
 - 升级阈值（写进文档，满足任一再切）：单户资产 > 5 万，或单次检索 P95 > 300ms，或扫描预算命中率 > 10%。
 - 切法：`search_engine` 配置切 `pgvector_hnsw`（仅 postgres 生产）；pglite e2e 永远走本方案，保证测试与服务端语义同构。
-- BM25 / RRF / rerank 是**排序质量**问题，与本方案的「召回覆盖」正交，可后续叠加，不互相阻塞。
+- rerank 是后续排序质量工作，与本方案的「召回覆盖」正交，不互相阻塞。
+
+### 6.1 P1-b：BM25 与 RRF 融合（已实施）
+
+- BM25 使用本次检索扫描到的全部文本计算 IDF、词频与文档长度归一化，取前 `topK`；`k1=1.2`、`b=0.75`，RRF 排名常数为 `60`，均为固定内部参数，不增加配置项或依赖。
+- 向量与 BM25 各自提供有序 topK，按 `1 / (60 + rank)` 累加互惠名次分，再取融合 topK；同分依次按名次和、asset_id 倒序，保证结果可复现。
+- 输出 `score`、`low_confidence` 保持来源内语义：同一资产命中两路时优先保留向量余弦，只有词面命中的资产使用 token 命中率；RRF 只改变候选排序，响应字段及固件/小程序契约不变。扫描截断标记仍保留。
+- **R1 降级口径（2026-12-11 修正）**：`keyword_fallback` 只在**向量一路全空**（`topVector.length === 0` 且词面有命中）时才标记——这是真正「语义完全没召回、纯靠词面兜底」的降级。两路都有命中、只是词面排名更强时一律保持 `engine=hybrid` / `degraded_from=null`，正常吸收两路候选，不再误标降级。理由：前端 `chat.js` 用 `degraded_from` 显示「只检查了部分照片，结果可能不完整」，健康融合结果被误标会让用户收到错误提示。
 
 ## 七、验收标准
 
@@ -118,5 +125,5 @@ SELECT a.id, a.created_at, a.content_sha256, ai.search_text, ai.embedding
 ## 八、分阶段
 
 - **P1-a（已完成 2026-12-10）**：修覆盖——keyset 全量 + 双预算 + 批内词面兜底。改动 `search.service.ts`（新增 `scanCandidates`）、`search.types.ts`（`scan_batch`/`scan_max_rows`/`scan_budget_ms`）；`search-service.mjs` 增覆盖用例。后端 `npm test` 全绿。
-- **P1-b（未做）**：排序质量——BM25 词面打分 + RRF 融合向量/词面两路。
+- **P1-b（已完成 2026-12-11）**：排序质量——BM25 词面打分 + RRF 融合向量/词面两路；既有分数字段口径不变；含 R1 降级误报修正（仅向量全空才标 keyword_fallback）。验收指标见 `docs/prd/BM25混合排序-验收指标.md`。
 - **P1-c（未做）**：大库——postgres 切 HNSW，pglite 保持全量；接口不变。
