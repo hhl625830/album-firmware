@@ -11,6 +11,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
+import { Logger } from '@nestjs/common'
 
 const require = createRequire(import.meta.url)
 const { SearchService } = require('../dist/search/search.service.js')
@@ -258,6 +259,28 @@ test('hybrid 正常命中：engine=hybrid、degraded_from=null、余弦分保留
   assert.equal(out.items[0].score, 1)
 })
 
+test('hybrid 用 BM25/RRF 融合词面与向量排名', async () => {
+  const assets = [
+    asset('a-vector', HH_A, { created_at: '2025-03-03' }),
+    asset('b-shared', HH_A, { created_at: '2025-03-02' }),
+    asset('c-lexical', HH_A, { created_at: '2025-03-01' })
+  ]
+  const store = storeOf(assets, {
+    'a-vector': { search_text: '海边', embedding: seaVec },
+    'b-shared': { search_text: '海边 旅行', embedding: [0.8, 0.6] },
+    'c-lexical': { search_text: '海边 海边 旅行 旅行', embedding: catVec }
+  })
+  const svc = buildSearch(fakeDb(store), embedderOk(seaVec), {
+    INDEX_MODE: 'real',
+    SEARCH_ENGINE: 'hybrid'
+  })
+  const out = await svc.search(HH_A, '海边 旅行', 2)
+
+  assert.equal(out.engine, ENGINE.HYBRID)
+  assert.deepEqual(out.items.map((item) => item.asset_id), ['b-shared', 'c-lexical'])
+  assert.deepEqual(out.items.map((item) => item.score), [0.8, 1])
+})
+
 test('recent_fallback：ai-service 504/502/熔断任意失败都返回完整契约', async () => {
   const assets = [1, 2, 3].map((n) => asset(`r${n}`, HH_A, { created_at: `2025-03-0${n}` }))
   const store = storeOf([...assets, b1])
@@ -297,10 +320,11 @@ test('recent_fallback 无候选：status=not_found 但 degraded_from 仍为 hybr
   assert.equal(out.degraded_from, DEGRADED_FROM.HYBRID)
 })
 
-test('keyword_fallback：向量召回不足 topK 时改用词面结果并打降级标记', async () => {
+test('keyword_fallback：向量一路全空时纯靠词面兜底，打真降级标记', async () => {
   const assets = [1, 2, 3].map((n) => asset(`k${n}`, HH_A, { created_at: `2025-03-0${n}` }))
+  // 全部 embedding 与查询正交（catVec），向量路零命中；词面能命中「海边」。
   const entries = {
-    k1: { search_text: '海边 海浪', embedding: seaVec },
+    k1: { search_text: '海边 海浪', embedding: catVec },
     k2: { search_text: '海边', embedding: catVec },
     k3: { search_text: '海边', embedding: catVec }
   }
@@ -313,6 +337,27 @@ test('keyword_fallback：向量召回不足 topK 时改用词面结果并打降�
   assert.equal(out.degraded_from, DEGRADED_FROM.HYBRID)
   assert.equal(out.status, 'matched')
   assert.equal(out.items.length, 3)
+})
+
+test('R1 回归：两路都有命中、词面更强也不误标降级（保持 hybrid）', async () => {
+  // 与旧 keyword_fallback 测试同一现场：k1 向量命中、三张词面都命中。
+  // 修正前会因 keyword(3) >= topVector(1) 被误标 keyword_fallback；
+  // 修正后两路健康融合 = 正常 hybrid，前端不得显示「只检查了部分照片」。
+  const assets = [1, 2, 3].map((n) => asset(`r${n}`, HH_A, { created_at: `2025-03-0${n}` }))
+  const entries = {
+    r1: { search_text: '海边 海浪', embedding: seaVec },
+    r2: { search_text: '海边', embedding: catVec },
+    r3: { search_text: '海边', embedding: catVec }
+  }
+  const svc = buildSearch(fakeDb(storeOf(assets, entries)), embedderOk(seaVec), {
+    INDEX_MODE: 'real',
+    SEARCH_ENGINE: 'hybrid'
+  })
+  const out = await svc.search(HH_A, '找海边', 3)
+  assert.equal(out.engine, ENGINE.HYBRID)
+  assert.equal(out.degraded_from, DEGRADED_FROM.NONE)
+  assert.equal(out.status, 'matched')
+  assert.ok(out.items.length >= 1)
 })
 
 test('真无匹配（hybrid）：向量与词面都空 → not_found 且 degraded_from=null', async () => {
@@ -492,4 +537,53 @@ test('覆盖：200 条之外的老照片也能被向量召回（keyset 全库扫
   assert.ok(scans.length >= 6, `应多批扫描，实得 ${scans.length} 次`)
   assert.ok(scans.some((c) => c.sql.includes('(a.created_at, a.id) <')), '应从第二批起带 keyset 游标')
   assert.ok(!scans.some((c) => c.sql.toUpperCase().includes('OFFSET')), '不得用 OFFSET 深翻页')
+})
+
+/* ============ A1 埋点：search_observe 结构化日志（BM25 验收指标 §4）============ */
+
+test('A1 search_observe 字段齐全、query 只记长度不记原文、household 哈希', async () => {
+  const captured = []
+  Logger.overrideLogger({
+    log: (m) => captured.push(String(m)),
+    error: () => {},
+    warn: () => {},
+    debug: () => {},
+    verbose: () => {}
+  })
+  try {
+    const ONE = '11111111-0000-4000-8000-000000000009'
+    const one = asset('obs-1', HH_A, { created_at: '2025-03-01' })
+    const store = storeOf([one], {
+      'obs-1': { search_text: '海边 旅行', embedding: seaVec }
+    })
+    const svc = buildSearch(fakeDb(store), embedderOk(seaVec), {
+      INDEX_MODE: 'real',
+      SEARCH_ENGINE: 'hybrid'
+    })
+    const query = '找海边的旅行照片'
+    await svc.search(HH_A, query, 5, 'trace-observe-001')
+
+    const lines = captured.filter((m) => m.includes('search_observe'))
+    assert.equal(lines.length, 1, `应恰好一行 search_observe，实得 ${lines.length}`)
+    const payload = JSON.parse(lines[0])
+    const fields = [
+      'event', 'trace', 'household', 'query_len', 'status', 'engine', 'degraded_from',
+      'hit_count', 'low_conf_count', 'rrf_second_path_count', 'topvector_count',
+      'scanned_rows', 'truncated', 'latency_ms'
+    ]
+    for (const f of fields) assert.ok(f in payload, `缺字段 ${f}`)
+    assert.equal(payload.event, 'search_observe')
+    assert.equal(payload.trace, 'trace-observe-001')
+    assert.equal(payload.query_len, Array.from(query).length)
+    assert.ok(!lines[0].includes(query), '日志不得包含查询原文')
+    assert.ok(!lines[0].includes(HH_A), '日志不得包含明文 household')
+    assert.match(payload.household, /^[0-9a-f]{12}$/, 'household 必须是 sha256 前 12 位')
+    assert.equal(payload.status, 'matched')
+    assert.equal(payload.engine, ENGINE.HYBRID)
+    assert.equal(payload.degraded_from, DEGRADED_FROM.NONE)
+    assert.ok(payload.latency_ms >= 0)
+    assert.ok(payload.hit_count >= 1)
+  } finally {
+    Logger.overrideLogger(false)
+  }
 })

@@ -39,6 +39,11 @@ export function normalize(text: string): string {
 
 /** 中文 2-gram + 英文整词 + 同义词归一 + 去重 */
 export function tokenize(text: string): string[] {
+  return Array.from(new Set(tokenizeTerms(text)))
+}
+
+/** Tokenize without de-duplication so document term frequency remains available to BM25. */
+function tokenizeTerms(text: string): string[] {
   const tokens: string[] = []
   for (const seg of normalize(text).split(' ')) {
     if (!seg) continue
@@ -53,8 +58,7 @@ export function tokenize(text: string): string[] {
       for (let i = 0; i < chars.length - 1; i++) tokens.push(chars[i] + chars[i + 1])
     }
   }
-  const canonical = tokens.map((t) => SYNONYMS[t] || t)
-  return Array.from(new Set(canonical))
+  return tokens.map((t) => SYNONYMS[t] || t)
 }
 
 /** 命中数 / 总 token 数；search_text 侧也做同义词归一，避免「沙滩」漏掉「海边」 */
@@ -105,4 +109,107 @@ export function rank(tokens: readonly string[], rows: readonly LexicalRow[], k: 
     score: row.value,
     low_confidence: row.value < 0.5
   }))
+}
+
+/**
+ * BM25 lexical ranking for hybrid search. The returned score keeps the existing
+ * overlap/confidence contract; BM25 only determines lexical rank.
+ */
+export function rankBm25(tokens: readonly string[], rows: readonly LexicalRow[], k: number): RankedHit[] {
+  const queryTerms = Array.from(new Set(tokens.filter(Boolean)))
+  if (queryTerms.length === 0 || rows.length === 0 || k <= 0) return []
+
+  const docs = rows.map((row) => {
+    const terms = tokenizeTerms(row.search_text || '')
+    const frequencies = new Map<string, number>()
+    for (const term of terms) frequencies.set(term, (frequencies.get(term) || 0) + 1)
+    return {
+      id: String(row.id),
+      created: timeOf(row.created_at),
+      length: terms.length,
+      frequencies,
+      confidence: score(queryTerms, row.search_text || '')
+    }
+  })
+
+  const averageLength = docs.reduce((sum, doc) => sum + doc.length, 0) / docs.length
+  const documentFrequency = new Map<string, number>()
+  for (const term of queryTerms) {
+    documentFrequency.set(term, docs.reduce((count, doc) => count + Number(doc.frequencies.has(term)), 0))
+  }
+
+  const k1 = 1.2
+  const b = 0.75
+  const ranked = docs
+    .map((doc) => {
+      let bm25 = 0
+      for (const term of queryTerms) {
+        const frequency = doc.frequencies.get(term) || 0
+        if (frequency === 0) continue
+        const df = documentFrequency.get(term) || 0
+        const idf = Math.log(1 + (docs.length - df + 0.5) / (df + 0.5))
+        const lengthNorm = averageLength > 0 ? doc.length / averageLength : 0
+        const denominator = frequency + k1 * (1 - b + b * lengthNorm)
+        bm25 += idf * (frequency * (k1 + 1)) / denominator
+      }
+      return { ...doc, bm25 }
+    })
+    .filter((doc) => doc.bm25 > 0)
+
+  ranked.sort((a, b) => {
+    if (a.bm25 !== b.bm25) return b.bm25 - a.bm25
+    if (a.created !== b.created) return b.created - a.created
+    return desc(a.id, b.id)
+  })
+
+  return ranked.slice(0, k).map((doc) => ({
+    id: doc.id,
+    score: doc.confidence,
+    low_confidence: doc.confidence < 0.5
+  }))
+}
+
+/**
+ * Fuse already-ranked lists. Scores keep the primary ranker's meaning when a hit
+ * appears in both lists; secondary-only hits retain their own source score.
+ */
+export function reciprocalRankFusion(
+  first: readonly RankedHit[],
+  second: readonly RankedHit[],
+  k: number
+): RankedHit[] {
+  if (k <= 0) return []
+  const rankConstant = 60
+  const fused = new Map<
+    string,
+    { score: number; low_confidence: boolean; fusionScore: number; rankSum: number }
+  >()
+
+  for (const list of [first, second]) {
+    for (let i = 0; i < list.length; i++) {
+      const hit = list[i]
+      const current = fused.get(hit.id)
+      const contribution = 1 / (rankConstant + i + 1)
+      if (!current) {
+        fused.set(hit.id, {
+          score: hit.score,
+          low_confidence: hit.low_confidence,
+          fusionScore: contribution,
+          rankSum: i + 1
+        })
+      } else {
+        current.fusionScore += contribution
+        current.rankSum += i + 1
+      }
+    }
+  }
+
+  return Array.from(fused, ([id, hit]) => ({ id, ...hit }))
+    .sort((a, b) => {
+      if (a.fusionScore !== b.fusionScore) return b.fusionScore - a.fusionScore
+      if (a.rankSum !== b.rankSum) return a.rankSum - b.rankSum
+      return desc(a.id, b.id)
+    })
+    .slice(0, k)
+    .map(({ id, score, low_confidence }) => ({ id, score, low_confidence }))
 }

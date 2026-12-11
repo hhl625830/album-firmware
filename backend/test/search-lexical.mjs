@@ -9,7 +9,7 @@ import assert from 'node:assert/strict'
 import { createRequire } from 'node:module'
 
 const require = createRequire(import.meta.url)
-const { normalize, tokenize, score, rank } = require('../dist/search/lexical.js')
+const { normalize, tokenize, score, rank, rankBm25, reciprocalRankFusion } = require('../dist/search/lexical.js')
 const { demoTextFor, DEMO_VOCAB, STOPWORDS, SYNONYMS } = require('../dist/search/vocab.js')
 const {
   resolveSearchConfig,
@@ -139,6 +139,81 @@ test('rank 的 low_confidence = score < 0.5', () => {
   assert.equal(hit[0].low_confidence, false)
   const low = rank(tokenize('火箭发射'), [{ id: 'x', created_at: '2025-01-01', search_text: '火箭' }], 9)
   assert.equal(low[0].low_confidence, true) // 1/3 < 0.5
+})
+
+test('BM25 用词频排序，同时保留原有 overlap score 语义', () => {
+  const hits = rankBm25(
+    tokenize('beach trip'),
+    [
+      { id: 'short', created_at: '2025-01-01', search_text: 'beach trip' },
+      { id: 'repeat', created_at: '2025-01-01', search_text: 'beach beach beach trip trip' }
+    ],
+    2
+  )
+  assert.deepEqual(hits.map((hit) => hit.id), ['repeat', 'short'])
+  assert.deepEqual(hits.map((hit) => hit.score), [1, 1])
+  assert.deepEqual(hits.map((hit) => hit.low_confidence), [false, false])
+})
+
+test('BM25 对无关长文本做长度归一化', () => {
+  const hits = rankBm25(
+    tokenize('beach trip'),
+    [
+      { id: 'long', created_at: '2025-01-02', search_text: 'beach trip filler filler filler filler filler filler' },
+      { id: 'short', created_at: '2025-01-01', search_text: 'beach trip' }
+    ],
+    2
+  )
+  assert.deepEqual(hits.map((hit) => hit.id), ['short', 'long'])
+})
+
+test('BM25 稀有查询词的 IDF 高于常见词', () => {
+  const hits = rankBm25(
+    tokenize('beach sunset'),
+    [
+      { id: 'common', created_at: '2025-01-03', search_text: 'beach' },
+      { id: 'rare', created_at: '2025-01-01', search_text: 'sunset' },
+      { id: 'other-common', created_at: '2025-01-02', search_text: 'beach filler' }
+    ],
+    2
+  )
+  assert.deepEqual(hits.map((hit) => hit.id), ['rare', 'common'])
+})
+
+test('RRF 优先兼具语义与词面排名的结果，重复命中保留主列表分数', () => {
+  const hits = reciprocalRankFusion(
+    [
+      { id: 'semantic', score: 0.99, low_confidence: false },
+      { id: 'shared', score: 0.7, low_confidence: false }
+    ],
+    [
+      { id: 'shared', score: 1, low_confidence: false },
+      { id: 'lexical', score: 0.8, low_confidence: false }
+    ],
+    2
+  )
+  assert.deepEqual(hits, [
+    { id: 'shared', score: 0.7, low_confidence: false },
+    { id: 'semantic', score: 0.99, low_confidence: false }
+  ])
+})
+
+test('RRF 排名同分时按 asset_id 倒序稳定排序', () => {
+  const hits = reciprocalRankFusion(
+    [{ id: 'z', score: 1, low_confidence: false }],
+    [{ id: 'a', score: 1, low_confidence: false }],
+    2
+  )
+  assert.deepEqual(hits.map((hit) => hit.id), ['z', 'a'])
+})
+
+test('RRF 保留扫描截断造成的 low_confidence', () => {
+  const [hit] = reciprocalRankFusion(
+    [{ id: 'truncated', score: 1, low_confidence: true }],
+    [{ id: 'truncated', score: 1, low_confidence: true }],
+    1
+  )
+  assert.equal(hit.low_confidence, true)
 })
 
 /* ---------------- 确定性 / not_found 可复现（P0-3） ---------------- */

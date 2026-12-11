@@ -3,7 +3,7 @@
  *
  * 职责边界：
  *   - mock：读 asset_index.search_text（无行则用 demoTextFor 兜底），进程内词面匹配，不调 ai-service；
- *   - real：调 ai-service 取 query 向量 → 拉本户 asset_index.embedding → JS 手算余弦 → 排序；
+ *   - real：调 ai-service 取 query 向量 → 余弦与 BM25 双路排名 → RRF 融合；
  *   - 降级全部在 backend 这一层完成：上游故障 → recent_fallback；召回不足 → keyword_fallback；
  *   - **白名单二次校验唯一落点** = toHits()：先按 household 重取 id/layers，再 presignGet。
  *     ai-service 返回值、客户端字段、caption 注入文本都不得决定 asset_id 或 thumb_url。
@@ -12,11 +12,19 @@
  * 构造阶段调 resolveSearchConfig() 做启动自检（配置矛盾 → DI 失败 → 进程起不来）。
  */
 import { Injectable, Logger } from '@nestjs/common'
+import { createHash } from 'crypto'
 import { isProduction } from '../common/config'
 import { Db } from '../common/db'
 import { StorageService } from '../common/storage'
 import { EmbeddingClient } from './embedding-client'
-import { rank, tokenize, type LexicalRow, type RankedHit } from './lexical'
+import {
+  rank,
+  rankBm25,
+  reciprocalRankFusion,
+  tokenize,
+  type LexicalRow,
+  type RankedHit
+} from './lexical'
 import { parseIntent, type PlaceOption, type QueryIntent } from './query-intent'
 import {
   DEGRADED_FROM,
@@ -43,6 +51,25 @@ interface Candidate extends RankedHit {}
 interface VecHit extends Candidate {
   created: number
 }
+
+/**
+ * hybrid 分支独有的观测字段 —— 由 hybridSearch() 在扫描/融合后就地填写。
+ * search() 持有这个可变对象，返回前把结果字段补齐后落一行 `search_observe`。
+ * 只读日志、不进 SearchResult 契约，因此不违反「不新增响应字段」。
+ */
+interface ObserveExtra {
+  rrfSecondPathCount: number
+  topvectorCount: number
+  scannedRows: number
+  truncated: boolean
+}
+
+const emptyObserveExtra = (): ObserveExtra => ({
+  rrfSecondPathCount: 0,
+  topvectorCount: 0,
+  scannedRows: 0,
+  truncated: false
+})
 
 @Injectable()
 export class SearchService {
@@ -83,17 +110,25 @@ export class SearchService {
 
   /** householdId 只能由 guard 注入；text 消费；topK 在内核 clamp */
   async search(householdId: string, text: string, topK: number, requestId = ''): Promise<SearchResult> {
+    const started = Date.now()
     const k = this.effectiveTopKFor(topK)
     const intent = await this.parseIntent(householdId, text)
-    if (this.config.index_mode === 'mock') {
-      return this.lexicalSearch(householdId, intent, k)
-    }
-    return this.hybridSearch(householdId, intent, k, requestId)
+    const extra = emptyObserveExtra()
+    const result = this.config.index_mode === 'mock'
+      ? await this.lexicalSearch(householdId, intent, k, extra)
+      : await this.hybridSearch(householdId, intent, k, requestId, extra)
+    this.logObserve(text, householdId, requestId, result, extra, Date.now() - started)
+    return result
   }
 
   /* ---------------- mock：进程内词面匹配 ---------------- */
 
-  private async lexicalSearch(householdId: string, intent: QueryIntent, k: number): Promise<SearchResult> {
+  private async lexicalSearch(
+    householdId: string,
+    intent: QueryIntent,
+    k: number,
+    extra: ObserveExtra
+  ): Promise<SearchResult> {
     const tokens = tokenize(intent.text)
     const filter = this.assetFilter(intent)
     const rows = await this.db.query<any>(
@@ -108,6 +143,7 @@ export class SearchService {
         LIMIT $${filter.params.length + 2}`,
       [householdId, ...filter.params, MAX_CANDIDATES]
     )
+    extra.scannedRows = rows.length
     const lexicalRows: LexicalRow[] = rows.map((r) => ({
       id: String(r.id),
       created_at: r.created_at,
@@ -206,7 +242,8 @@ export class SearchService {
     householdId: string,
     intent: QueryIntent,
     k: number,
-    requestId: string
+    requestId: string,
+    extra: ObserveExtra
   ): Promise<SearchResult> {
     const text = intent.text
     const filter = this.assetFilter(intent)
@@ -254,6 +291,8 @@ export class SearchService {
       maxRows: this.config.scan_max_rows,
       budgetMs: this.config.scan_budget_ms
     })
+    extra.scannedRows = rows.length
+    extra.truncated = truncated
 
     /* 向量命中：跳过没有向量的行（mock→real 切换期的存量资产），它们交给下面的
      * 词面兜底。扫描被预算截断时，结果一律标 low_confidence —— 用户拿到的是
@@ -279,33 +318,19 @@ export class SearchService {
     }
 
     const topVector = vectorHits.slice(0, k)
-
-    if (topVector.length >= k) {
-      const items = await this.toHits(householdId, topVector)
-      return {
-        status: items.length ? 'matched' : 'not_found',
-        items,
-        engine: ENGINE.HYBRID,
-        degraded_from: DEGRADED_FROM.NONE,
-        parsed: this.parsedOf(intent)
-      }
-    }
-
-    // 按设计 §4.1：召回不足 topK → 在**已扫描的行**上重跑词面匹配。
-    // 流式扫描后 rows 不再是单批，但语义不变：仍覆盖本轮实际看过的全部候选。
+    extra.topvectorCount = topVector.length
     const tokens = tokenize(text)
     const lexicalRows: LexicalRow[] = rows.map((r) => ({
       id: String(r.id),
       created_at: r.created_at,
       search_text: this.textOf(r)
     }))
-    const keywordHits = rank(tokens, lexicalRows, k)
+    const keywordHits = rankBm25(tokens, lexicalRows, k)
     if (truncated) {
       for (const hit of keywordHits) hit.low_confidence = true
     }
 
-    // 词面更强或相等 → 标记 keyword_fallback；向量本来就更好则不必假降级。
-    // 两边都空 = 真无匹配：按 PRD §4.3 记 not_found + degraded_from=null。
+    // Both rankers contribute when available. "Fused" is now the normal healthy path.
     if (keywordHits.length === 0 && topVector.length === 0) {
       return {
         status: 'not_found',
@@ -315,9 +340,14 @@ export class SearchService {
         parsed: this.parsedOf(intent)
       }
     }
-    const useKeyword = keywordHits.length >= topVector.length
+    // R1 (BM25 验收指标 §5): 只有向量一路全空、纯靠词面兜底才算真降级。
+    // 两路都有命中、只是词面更强时保持 hybrid —— 避免前端误报「只检查了部分照片」。
+    // 观测专用：第二路（词面）独有的命中数，证明 BM25 真的在补位，不进响应契约。
+    const vectorIds = new Set(topVector.map((h) => h.id))
+    extra.rrfSecondPathCount = keywordHits.filter((h) => !vectorIds.has(h.id)).length
+    const useKeyword = topVector.length === 0 && keywordHits.length > 0
     if (useKeyword) this.logDegraded(ENGINE.KEYWORD_FALLBACK, householdId, requestId)
-    const chosen = useKeyword ? keywordHits : topVector
+    const chosen = reciprocalRankFusion(topVector, keywordHits, k)
     const items = await this.toHits(householdId, chosen)
     return {
       status: items.length ? 'matched' : 'not_found',
@@ -440,6 +470,38 @@ export class SearchService {
     this.logger.warn(
       `search_degraded engine=${engine} degraded_from=hybrid household=${householdId} trace=${requestId || '-'}`
     )
+  }
+
+  /**
+   * BM25 验收指标 §4：一行结构化日志，字段口径见 docs/prd/BM25混合排序-验收指标.md。
+   * 隐私纪律（沿用 V1.7 §3.1）：query 只记字符数不记原文；household 取 sha256 前 12 位；
+   * 坐标 / 原图 / EXIF 一律不落日志。
+   */
+  private logObserve(
+    text: string,
+    householdId: string,
+    requestId: string,
+    result: SearchResult,
+    extra: ObserveExtra,
+    latencyMs: number
+  ): void {
+    const payload = {
+      event: 'search_observe',
+      trace: requestId || '-',
+      household: createHash('sha256').update(householdId).digest('hex').slice(0, 12),
+      query_len: Array.from(text).length,
+      status: result.status,
+      engine: result.engine,
+      degraded_from: result.degraded_from,
+      hit_count: result.items.length,
+      low_conf_count: result.items.filter((h) => h.low_confidence).length,
+      rrf_second_path_count: extra.rrfSecondPathCount,
+      topvector_count: extra.topvectorCount,
+      scanned_rows: extra.scannedRows,
+      truncated: extra.truncated,
+      latency_ms: latencyMs
+    }
+    this.logger.log(JSON.stringify(payload))
   }
 }
 
