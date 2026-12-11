@@ -357,6 +357,10 @@ app_err_t app_state_set_current_asset(const char *asset_id)
     taskENTER_CRITICAL(&s_state_lock);
     memcpy(s_state.cur_asset_id, asset_id, n);
     s_state.cur_asset_id[n] = '\0';
+    s_state.cur_asset_revision++;
+    if (s_state.cur_asset_revision == 0U) {
+        s_state.cur_asset_revision++;
+    }
     taskEXIT_CRITICAL(&s_state_lock);
     return APP_OK;
 }

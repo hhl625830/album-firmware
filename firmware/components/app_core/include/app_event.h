@@ -38,8 +38,9 @@ typedef enum {
     EV_PHOTO_FAIL,
     EV_CACHE_EVICT,
     EV_CACHE_LOW_SPACE,
-    /* 命令主链路（轮询 → 执行 → ack）在 app_photo 域内闭环，不经过事件总线：
-     * 对外只有结果（EV_PHOTO_READY / EV_PHOTO_FAIL）。这一条是给加速器用的
+    /* 命令主链路（轮询 → 执行 → ack）在 app_photo 域内闭环；仅异步渲染回执跨域。
+     * EV_PHOTO_READY / EV_PHOTO_FAIL 是业务结果；EV_PHOTO_RENDER_RESULT 用于确认画面。
+     * 这一条是给加速器用的
      * 「有命令，立刻拉一次」提示 —— MQTT 只做加速，丢了也不影响正确性。 */
     EV_CMD_NUDGE,
     EV_OTA_AVAILABLE,
@@ -160,6 +161,9 @@ typedef enum {
      * 与 EV_UI_SELECT 的区别：那条带的是**候选表**里的总下标（检索结果，可能未缓存），
      * 这条只是方向（缓存里已存在的照片，必定能直接上屏）。 */
     EV_PHOTO_BROWSE,
+    /* 展示结果回执：p.raw[0..3]=app_state.cur_asset_revision，p.raw[4]=1 成功 / 0 失败。
+     * 只在渲染层解码并应用到 LVGL 后发送；app_photo 用 revision 关联在途命令。 */
+    EV_PHOTO_RENDER_RESULT,
     EV_ID_MAX
 } app_event_id_t;
 

@@ -356,10 +356,12 @@ async function run() {
 
   const ack = await api(`/v1/devices/pending/${cmd.command_id}/ack`, { method: 'POST', device: deviceToken })
   ok(ack.body.acked === true, '10.6 ack 成功')
+  eq(ack.body.result, 'displayed', '10.6a 空请求体兼容旧设备，默认按 displayed 处理')
   const afterAck = await api('/v1/devices/pending', { device: deviceToken })
   eq(afterAck.body.commands.length, 0, '10.7 ack 后不再下发')
   const ack2 = await api(`/v1/devices/pending/${cmd.command_id}/ack`, { method: 'POST', device: deviceToken })
   eq(ack2.status, 200, '10.8 重复 ack 幂等成功（设备重启场景）')
+  eq(ack2.body.result, 'displayed', '10.8a 重复 ack 保留原执行结果')
 
   const disp3 = await api(`/v1/devices/${deviceId}/display`, {
     method: 'POST',
@@ -381,6 +383,29 @@ async function run() {
   // 10.15：generation 2 未 ack，不能顶掉 generation 1 的展示记录
   const hhPending = await api('/v1/households/me', { token })
   eq(hhPending.body.devices[0].now_showing.since, show.since, '10.15 未 ack 的新命令不改写 now_showing')
+
+  const failedPending = await api('/v1/devices/pending', { device: deviceToken })
+  const failedCommand = failedPending.body.commands[0]
+  const failedAck = await api(`/v1/devices/pending/${failedCommand.command_id}/ack`, {
+    method: 'POST',
+    device: deviceToken,
+    body: { result: 'failed' }
+  })
+  eq({ status: failedAck.status, result: failedAck.body.result }, { status: 200, result: 'failed' }, '10.16 ack 保留设备渲染失败结果')
+  const failedAckReplay = await api(`/v1/devices/pending/${failedCommand.command_id}/ack`, {
+    method: 'POST',
+    device: deviceToken,
+    body: { result: 'failed' }
+  })
+  eq({ status: failedAckReplay.status, result: failedAckReplay.body.result }, { status: 200, result: 'failed' }, '10.16a 重复失败 ack 保留原结果')
+  const invalidAck = await api(`/v1/devices/pending/${failedCommand.command_id}/ack`, {
+    method: 'POST',
+    device: deviceToken,
+    body: { result: 'unknown' }
+  })
+  eq({ status: invalidAck.status, code: invalidAck.body.code }, { status: 400, code: 'INVALID_ARGUMENT' }, '10.16b 非法 ack 结果明确拒绝')
+  const hhFailed = await api('/v1/households/me', { token })
+  eq(hhFailed.body.devices[0].now_showing, null, '10.17 最新展示命令失败时不伪报已上屏')
 
   /* ---------- 11. 幂等键 ---------- */
   const key = 'e2e-' + randomUUID()

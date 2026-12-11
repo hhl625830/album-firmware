@@ -64,6 +64,8 @@ typedef struct {
     int         purge_i;
 
     bool cached;
+    bool render_failure;
+    ce_ack_result_t last_ack_result;
 
     /* 调用记录 */
     ce_action_t log[FAKE_LOG_MAX];
@@ -161,20 +163,25 @@ static ce_result_t p_commit(void *user, const char *asset_id, uint32_t bytes)
     return pick(f->commit, f->commit_n, &f->commit_i);
 }
 
-static ce_result_t p_show(void *user, const char *asset_id)
+static ce_result_t p_show(void *user, const char *asset_id, uint32_t *revision)
 {
     fake_t *f = user;
     record(f, CE_ACT_SHOW);
     snprintf(f->shown_id, sizeof(f->shown_id), "%s", asset_id);
+    if (revision != NULL) {
+        *revision = 7U;
+    }
     return pick(f->show, f->show_n, &f->show_i);
 }
 
-static ce_result_t p_ack(void *user, const char *command_id, uint64_t generation)
+static ce_result_t p_ack(void *user, const char *command_id, uint64_t generation,
+                         ce_ack_result_t result)
 {
     fake_t *f = user;
     record(f, CE_ACT_ACK);
     (void)command_id;
     (void)generation;
+    f->last_ack_result = result;
     f->ack_calls++;
     return pick(f->ack, f->ack_n, &f->ack_i);
 }
@@ -239,12 +246,16 @@ static ce_action_t step(fake_t *f, cmd_exec_t *ce, uint32_t now_ms)
 {
     uint32_t sleep_ms = 0;
     const ce_action_t act = cmd_exec_next(ce, now_ms, &sleep_ms);
+    cmd_exec_job_t *job = (cmd_exec_job_t *)cmd_exec_job(ce);
     if (act == CE_ACT_WAIT) {
+        return act;
+    }
+    if (act == CE_ACT_WAIT_RENDER) {
+        cmd_exec_render_result(ce, now_ms, job->render_revision, !f->render_failure);
         return act;
     }
 
     ce_result_t r = CE_OK;
-    cmd_exec_job_t *job = (cmd_exec_job_t *)cmd_exec_job(ce);
 
     switch (act) {
     case CE_ACT_POLL:     r = p_poll(f, job); break;
@@ -255,9 +266,9 @@ static ce_action_t step(fake_t *f, cmd_exec_t *ce, uint32_t now_ms)
     case CE_ACT_DOWNLOAD: r = p_download(f, job->asset_id, job->url, &job->bytes); break;
     case CE_ACT_COMMIT:   r = p_commit(f, job->asset_id, job->bytes); break;
     case CE_ACT_PURGE:    r = p_purge(f); break;
-    case CE_ACT_SHOW:     r = p_show(f, job->asset_id); break;
+    case CE_ACT_SHOW:     r = p_show(f, job->asset_id, &job->render_revision); break;
     case CE_ACT_ACK:
-        r = p_ack(f, job->command_id, job->generation);
+        r = p_ack(f, job->command_id, job->generation, ce->ack_result);
         if (r == CE_OK && f->acked_n < FAKE_SEQ_MAX) {
             snprintf(f->acked_id[f->acked_n], CE_CMD_ID_MAX, "%s", job->command_id);
             f->acked_gen[f->acked_n] = job->generation;
@@ -265,6 +276,7 @@ static ce_action_t step(fake_t *f, cmd_exec_t *ce, uint32_t now_ms)
         }
         break;
     case CE_ACT_WAIT:
+    case CE_ACT_WAIT_RENDER:
     default:
         return act;
     }
@@ -389,6 +401,7 @@ int main(void)
         t_eq_int(f.acked_n, 1, "2.2 ack 恰好一次");
         t_eq_str(f.acked_id[0], "cmd-0001", "2.3 ack 带的是命令 id");
         t_eq_int((long)f.acked_gen[0], 7, "2.4 ack 带 generation");
+        t_eq_int(f.last_ack_result, CE_ACK_DISPLAYED, "2.4b ack 明确标记实际显示成功");
         t_eq_str(f.shown_id, ASSET_A, "2.5 展示的是命令里的 asset");
         t_eq_int(count_signal(&f, CE_SIG_CMD_ACCEPTED), 1, "2.6 播报准入");
         /* 真机「点一下没反应最长 12s」的修复点：要下载就必须先播报加载态 */
@@ -399,6 +412,73 @@ int main(void)
         t_eq_int((long)ce.stat_polls, 2, "2.10 排空队列只多一次 poll");
         t_eq_int((long)ce.poll_due_ms, (long)(now + CE_POLL_INTERVAL_MS),
                  "2.11 队列空了才回到空闲心跳");
+    }
+
+    /* 2b. 显示失败必须以 failed ack 收尾，不能发出 ready 信号 */
+    {
+        fake_t f;
+        fake_reset(&f);
+        f.cached = true;
+        f.render_failure = true;
+        cmd_gate_reset();
+        script_one(&f, "cmd-render-fail", 71, ASSET_A);
+        cmd_exec_ports_t ports = make_ports(&f);
+        cmd_exec_t ce;
+        cmd_exec_init(&ce, &ports);
+
+        uint32_t now = 0;
+        run_to_wait(&f, &ce, &now);
+        t_eq_int(f.last_ack_result, CE_ACK_FAILED, "2b.1 解码/渲染失败 ack 标记 failed");
+        t_eq_int(count_signal(&f, CE_SIG_PHOTO_READY), 0, "2b.2 失败不播报照片就绪");
+        t_eq_int(count_signal(&f, CE_SIG_PHOTO_FAIL), 1, "2b.3 失败播报照片错误");
+    }
+
+    /* 2c. 只接受与当前 show 对应的渲染 revision */
+    {
+        fake_t f;
+        fake_reset(&f);
+        f.cached = true;
+        cmd_gate_reset();
+        script_one(&f, "cmd-render-revision", 72, ASSET_A);
+        cmd_exec_ports_t ports = make_ports(&f);
+        cmd_exec_t ce;
+        cmd_exec_init(&ce, &ports);
+
+        step(&f, &ce, 0U); /* poll */
+        step(&f, &ce, 0U); /* show */
+        t_eq_int(ce.state, CE_RENDER, "2c.1 show 后等待异步渲染");
+        cmd_exec_render_result(&ce, 1U, ce.job.render_revision + 1U, true);
+        t_eq_int(ce.state, CE_RENDER, "2c.2 旧 revision 回执不完成当前命令");
+        t_eq_int(count_signal(&f, CE_SIG_PHOTO_READY), 0, "2c.3 revision 不匹配不播报就绪");
+        cmd_exec_render_result(&ce, 2U, ce.job.render_revision, true);
+        t_eq_int(ce.state, CE_ACK, "2c.4 正确 revision 完成渲染");
+        t_eq_int(count_signal(&f, CE_SIG_PHOTO_READY), 1, "2c.5 正确 revision 才播报就绪");
+        step(&f, &ce, 2U);
+        t_eq_int(f.last_ack_result, CE_ACK_DISPLAYED, "2c.6 正确 revision 使用 displayed ack");
+    }
+
+    /* 2d. 渲染回执超时必须收敛到 failed，而不是悬挂或误报成功 */
+    {
+        fake_t f;
+        fake_reset(&f);
+        f.cached = true;
+        cmd_gate_reset();
+        script_one(&f, "cmd-render-timeout", 73, ASSET_A);
+        cmd_exec_ports_t ports = make_ports(&f);
+        cmd_exec_t ce;
+        cmd_exec_init(&ce, &ports);
+
+        step(&f, &ce, 0U); /* poll */
+        step(&f, &ce, 0U); /* show */
+        uint32_t sleep_ms = 0U;
+        t_eq_int(cmd_exec_next(&ce, CE_JOB_DEADLINE_MS - 1U, &sleep_ms),
+                 CE_ACT_WAIT_RENDER, "2d.1 deadline 前仍等待渲染");
+        t_eq_int(cmd_exec_next(&ce, CE_JOB_DEADLINE_MS, &sleep_ms),
+                 CE_ACT_ACK, "2d.2 deadline 到达转入 ack");
+        step(&f, &ce, CE_JOB_DEADLINE_MS);
+        t_eq_int(f.last_ack_result, CE_ACK_FAILED, "2d.3 渲染超时标记 failed");
+        t_eq_int(count_signal(&f, CE_SIG_PHOTO_READY), 0, "2d.4 渲染超时不播报就绪");
+        t_eq_int(count_signal(&f, CE_SIG_PHOTO_FAIL), 1, "2d.5 渲染超时播报照片错误");
     }
 
     /* 3. 命中缓存：跳过换凭证/下载/校验 */

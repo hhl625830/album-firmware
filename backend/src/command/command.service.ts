@@ -143,29 +143,34 @@ export class CommandService {
     }
   }
 
-  async ack(deviceId: string, householdId: string, commandId: string) {
+  async ack(
+    deviceId: string,
+    householdId: string,
+    commandId: string,
+    result: 'displayed' | 'failed' | 'ignored' = 'displayed'
+  ) {
     const row = await this.db.one<{ generation: string }>(
       `UPDATE pending_commands
-          SET acked_at = now()
+          SET acked_at = now(), execution_result = $4
         WHERE id = $1 AND device_id = $2 AND household_id = $3 AND acked_at IS NULL
         RETURNING generation`,
-      [commandId, deviceId, householdId]
+      [commandId, deviceId, householdId, result]
     )
     if (!row) {
       // 重复 ack 幂等成功：设备重启后重放 ack 不该报错
-      const exists = await this.db.one('SELECT id FROM pending_commands WHERE id = $1 AND device_id = $2', [
-        commandId,
-        deviceId
-      ])
+      const exists = await this.db.one<{ id: string; execution_result: string | null }>(
+        'SELECT id, execution_result FROM pending_commands WHERE id = $1 AND device_id = $2',
+        [commandId, deviceId]
+      )
       if (!exists) throw notFound('COMMAND_NOT_FOUND', '命令不存在')
-      return { command_id: commandId, acked: true }
+      return { command_id: commandId, acked: true, result: exists.execution_result || 'displayed' }
     }
 
     await this.db.query(
       'UPDATE devices SET acked_generation = GREATEST(acked_generation, $2) WHERE id = $1',
       [deviceId, Number(row.generation)]
     )
-    return { command_id: commandId, acked: true, generation: Number(row.generation) }
+    return { command_id: commandId, acked: true, generation: Number(row.generation), result }
   }
 
   /**

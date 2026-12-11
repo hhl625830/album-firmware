@@ -95,14 +95,16 @@ export class HouseholdService {
     if (deviceIds.length === 0) return out
 
     const rows = await this.db.query<any>(
-      `SELECT DISTINCT ON (device_id) device_id, payload, acked_at
+      `SELECT DISTINCT ON (device_id) device_id, payload, acked_at, execution_result
          FROM pending_commands
         WHERE device_id = ANY($1::uuid[]) AND type = 'show_assets' AND acked_at IS NOT NULL
+          AND COALESCE(execution_result, 'displayed') <> 'ignored'
         ORDER BY device_id, acked_at DESC`,
       [deviceIds]
     )
 
     const pairs = rows
+      .filter((r) => r.execution_result !== 'failed')
       .map((r) => ({ deviceId: r.device_id as string, assetId: r.payload?.asset_ids?.[0] as string, since: r.acked_at as Date }))
       .filter((r) => !!r.assetId)
     if (pairs.length === 0) return out

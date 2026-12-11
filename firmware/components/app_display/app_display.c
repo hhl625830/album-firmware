@@ -58,6 +58,7 @@ static int                    s_fb_count;
 static disp_env_t   s_env;
 static disp_frame_t s_last;
 static bool         s_has_last = false;
+static uint32_t     s_last_asset_revision;
 /* 夜间策略状态：1Hz 节拍更新，与 33ms 帧回调解耦。 */
 static night_policy_t s_night;
 static float          s_lux = -1.0f; /* <0 = 尚无有效照度 */
@@ -87,6 +88,20 @@ static void log_frame(const char *why, const disp_frame_t *f)
              why, (int)f->main, (int)f->photo, (unsigned)f->badges, (unsigned)f->progress,
              (unsigned)f->entry_len, (int)f->led.on, (int)f->backlight,
              (int)f->show_strip, (unsigned)f->cand_count, (unsigned)f->strip_page);
+}
+
+static void post_photo_render_result(uint32_t revision, bool success)
+{
+    app_event_t ev = {0};
+    ev.id = EV_PHOTO_RENDER_RESULT;
+    ev.len = 5U;
+    memcpy(ev.p.raw, &revision, sizeof(revision));
+    ev.p.raw[4] = success ? 1U : 0U;
+    const app_err_t err = app_event_post(&ev);
+    if (err != APP_OK) {
+        APP_LOGW(TAG, "render_result_post_fail", "revision=%u result=%d err=%d",
+                 (unsigned)revision, (int)success, (int)err);
+    }
 }
 
 #if CONFIG_ESP_BOARD_DEV_DISPLAY_LCD_SUPPORT
@@ -206,6 +221,7 @@ app_err_t display_init(void)
     memset(s_last_text, 0, sizeof(s_last_text));
     memset(s_last_asset, 0, sizeof(s_last_asset));
     s_has_last = false;
+    s_last_asset_revision = 0U;
     s_env.led_enabled = true;
     s_new_photo_hint = false;
     (void)app_event_subscribe(EV_NEW_PHOTO_HINT, on_new_photo_hint, NULL);
@@ -361,13 +377,14 @@ void display_tick(void)
     const bool same_text = (strncmp(s_last_title, snap.title, sizeof(s_last_title)) == 0) &&
                            (strncmp(s_last_text, snap.text, sizeof(s_last_text)) == 0);
     const bool same_asset = (strncmp(s_last_asset, snap.asset_id, sizeof(s_last_asset)) == 0);
+    const bool same_asset_revision = (s_last_asset_revision == st.cur_asset_revision);
 
     /* 缩略图是**后到的**：检索结果先到、帧先画（空卡片），L2 再由 photo 域
      * 一张张取下来。只按帧差异判断的话，那些格子永远是空的 —— 帧里没有任何
      * 字段会因为「某格多了张图」而变化。 */
     const bool thumbs_due = f.show_strip && photo_view_thumb_due();
 
-    if (same_frame && same_text && same_asset && !thumbs_due) {
+    if (same_frame && same_text && same_asset && same_asset_revision && !thumbs_due) {
         return; /* 30fps 循环里绝大多数时候什么都不用做 */
     }
 
@@ -376,6 +393,7 @@ void display_tick(void)
     memcpy(s_last_title, snap.title, sizeof(s_last_title));
     memcpy(s_last_text, snap.text, sizeof(s_last_text));
     memcpy(s_last_asset, snap.asset_id, sizeof(s_last_asset));
+    s_last_asset_revision = st.cur_asset_revision;
     if (!same_frame) {
         log_frame("change", &f);
     } else if (!same_text || !same_asset) {
@@ -394,28 +412,39 @@ void display_tick(void)
     photo_view_t main_px; /* 必须在函数作用域：set.photo 会指向它并活到加锁之后 */
     photo_view_t pair_px[2]; /* A09：两张既有 L1；任一解码失败就整对回退单张 */
     photo_set_t  set;
+    bool main_decode_failed = false;
     memset(&set, 0, sizeof(set));
     memset(thumbs, 0, sizeof(thumbs));
     memset(&main_px, 0, sizeof(main_px));
     memset(pair_px, 0, sizeof(pair_px));
 
     /* A09 竖屏配对：云端 playlist 附带 asset_id 对，设备只按既有 L1 左右拼版。
-     * 无配对 / 只有一张 / 任一解码失败 → set.pair 保持 NULL，走完整适配单张。 */
+     * 只有原尺寸能并排放下时才跳过主图解码；否则仍准备单图回退。 */
+    bool pair_ready = false;
     if (f.photo == DISP_PHOTO_READY && snap.asset_id[0] != '\0') {
         char peer[UI_MODEL_ASSET_MAX];
         if (display_config_pair_for(display_config_snapshot(), snap.asset_id,
                                     peer, sizeof(peer)) &&
             photo_view_load_pair(snap.asset_id, peer, pair_px) == APP_OK) {
-            set.pair = pair_px;
+            const disp_pair_layout_t pair_layout =
+                disp_pair_layout(s_w, s_h, pair_px[0].w, pair_px[0].h,
+                                 pair_px[1].w, pair_px[1].h);
+            if (pair_layout.pair) {
+                set.pair = pair_px;
+                pair_ready = true;
+            }
         }
     }
 
     if (f.photo == DISP_PHOTO_READY && snap.asset_id[0] != '\0') {
-        const app_err_t derr = photo_view_load(snap.asset_id, &main_px);
-        if (derr == APP_OK) {
-            set.photo = &main_px;
-        } else {
-            APP_LOGW(TAG, "photo_unavailable", "asset=%.8s err=%d", snap.asset_id, (int)derr);
+        if (!pair_ready) {
+            const app_err_t derr = photo_view_load(snap.asset_id, &main_px);
+            if (derr == APP_OK) {
+                set.photo = &main_px;
+            } else {
+                APP_LOGW(TAG, "photo_unavailable", "asset=%.8s err=%d", snap.asset_id, (int)derr);
+                main_decode_failed = true;
+            }
         }
     } else {
         /* 没有照片 / 还在下载：忘掉当前 asset。下次同一张回来时会重新解一次，
@@ -450,10 +479,24 @@ void display_tick(void)
      * 从别的任务调。统一在这里加锁，两条路径都不会在改控件时被渲染抢占。 */
     if (!lvgl_port_lock(200)) {
         APP_LOGW(TAG, "lock_timeout", "stage=tick");
+        s_has_last = false;
         return;
     }
     display_ui_apply(&f, snap.title, snap.text, &set);
     lvgl_port_unlock();
+
+    if (f.photo == DISP_PHOTO_READY && snap.asset_id[0] != '\0' &&
+        strcmp(snap.asset_id, st.cur_asset_id) == 0) {
+        const bool pair_rendered = pair_ready && pair_px[0].pixels != NULL &&
+                                   pair_px[1].pixels != NULL;
+        const bool rendered = pair_rendered || (set.photo != NULL && set.photo->pixels != NULL);
+        if (rendered || main_decode_failed) {
+            post_photo_render_result(st.cur_asset_revision, rendered);
+        }
+    }
+    if (main_decode_failed) {
+        photo_view_reset();
+    }
 
     /*
      * 首帧画完才允许点亮背光（削上电峰值、避免花屏）。

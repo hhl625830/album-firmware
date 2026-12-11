@@ -55,6 +55,11 @@ static const char *TAG = "app_photo";
 static cmd_exec_t       s_exec;
 static cmd_exec_ports_t s_ports;
 static char             s_cur_asset[CE_ASSET_ID_MAX]; /* 已钉住的照片，用于解钉上一张 */
+static volatile uint32_t s_expected_render_revision;
+static portMUX_TYPE      s_render_result_lock = portMUX_INITIALIZER_UNLOCKED;
+static bool              s_render_result_pending;
+static uint32_t          s_render_result_revision;
+static bool              s_render_result_success;
 
 /**
  * 待处理的点选请求（候选总下标），-1 = 无。
@@ -456,9 +461,21 @@ static ce_result_t port_purge(void *user)
 
 /* -------------------------------------------------------------------- show */
 
-static ce_result_t port_show(void *user, const char *asset_id)
+static ce_result_t port_show(void *user, const char *asset_id, uint32_t *revision)
 {
     (void)user;
+    if (revision == NULL) {
+        return CE_FATAL;
+    }
+
+    app_state_t state;
+    if (app_state_get(&state) != APP_OK) {
+        return CE_RETRY;
+    }
+    uint32_t next_revision = state.cur_asset_revision + 1U;
+    if (next_revision == 0U) {
+        next_revision++;
+    }
 
     if (s_cur_asset[0] != '\0' && strcmp(s_cur_asset, asset_id) != 0) {
         (void)cache_index_pin(s_cur_asset, false); /* 上一张可以淘汰了 */
@@ -467,16 +484,21 @@ static ce_result_t port_show(void *user, const char *asset_id)
     if (err != APP_OK) {
         return CE_FATAL;
     }
+    __atomic_store_n(&s_expected_render_revision, next_revision, __ATOMIC_RELEASE);
+    if (app_state_set_current_asset(asset_id) != APP_OK) {
+        __atomic_store_n(&s_expected_render_revision, 0U, __ATOMIC_RELEASE);
+        return CE_RETRY;
+    }
     snprintf(s_cur_asset, sizeof(s_cur_asset), "%s", asset_id);
-    /* 「现在屏上是哪张」只有 photo 域写：渲染层读 app_state / ui_model 快照 */
-    (void)app_state_set_current_asset(asset_id);
+    *revision = next_revision;
     last_asset_store(asset_id); /* 相纸心智：掉电/重启后还能从上次的画面醒来 */
     return CE_OK;
 }
 
 /* --------------------------------------------------------------------- ack */
 
-static ce_result_t port_ack(void *user, const char *command_id, uint64_t generation)
+static ce_result_t port_ack(void *user, const char *command_id, uint64_t generation,
+                            ce_ack_result_t result)
 {
     (void)user;
 
@@ -486,7 +508,17 @@ static ce_result_t port_ack(void *user, const char *command_id, uint64_t generat
     char idem[64]; /* 幂等键用 command_id：同一条命令重复 ack 只会生效一次 */
     snprintf(idem, sizeof(idem), "ack-%s", command_id);
 
-    static const char body[] = "{}";
+    const char *result_text = "ignored";
+    if (result == CE_ACK_DISPLAYED) {
+        result_text = "displayed";
+    } else if (result == CE_ACK_FAILED) {
+        result_text = "failed";
+    }
+    char body[48];
+    const int body_len = snprintf(body, sizeof(body), "{\"result\":\"%s\"}", result_text);
+    if (body_len < 0 || (size_t)body_len >= sizeof(body)) {
+        return CE_FATAL;
+    }
     app_http_req_t rq = {
         .method = "POST",
         .url = url,
@@ -494,7 +526,7 @@ static ce_result_t port_ack(void *user, const char *command_id, uint64_t generat
         .idem_key = idem,
         .content_type = "application/json",
         .body = (const uint8_t *)body,
-        .body_len = sizeof(body) - 1U,
+        .body_len = (size_t)body_len,
     };
 
     app_http_resp_t rs = {0};
@@ -972,9 +1004,11 @@ static ce_result_t run_action(ce_action_t act)
     case CE_ACT_PURGE:
         return port_purge(s_ports.user);
     case CE_ACT_SHOW:
-        return port_show(s_ports.user, job->asset_id);
+        return port_show(s_ports.user, job->asset_id, &s_exec.job.render_revision);
     case CE_ACT_ACK:
-        return port_ack(s_ports.user, job->command_id, job->generation);
+        return port_ack(s_ports.user, job->command_id, job->generation, s_exec.ack_result);
+    case CE_ACT_WAIT_RENDER:
+        return CE_OK;
     case CE_ACT_WAIT:
     default:
         return CE_OK;
@@ -992,6 +1026,7 @@ static const char *act_name(ce_action_t a)
     case CE_ACT_PURGE:    return "purge";
     case CE_ACT_SHOW:     return "show";
     case CE_ACT_ACK:      return "ack";
+    case CE_ACT_WAIT_RENDER: return "wait_render";
     case CE_ACT_WAIT:
     default:              return "wait";
     }
@@ -1090,8 +1125,27 @@ static void photo_task(void *arg)
             /* run_unbind_local() 末尾会重启，走不到这里 */
         }
 
+        uint32_t render_revision = 0U;
+        bool render_success = false;
+        taskENTER_CRITICAL(&s_render_result_lock);
+        if (s_render_result_pending) {
+            render_revision = s_render_result_revision;
+            render_success = s_render_result_success;
+            s_render_result_pending = false;
+        }
+        taskEXIT_CRITICAL(&s_render_result_lock);
+        if (render_revision != 0U) {
+            cmd_exec_render_result(&s_exec, app_core_uptime_ms(), render_revision, render_success);
+            __atomic_store_n(&s_expected_render_revision, 0U, __ATOMIC_RELEASE);
+        }
+
         uint32_t sleep_ms = CE_POLL_INTERVAL_MS;
         const ce_action_t act = cmd_exec_next(&s_exec, app_core_uptime_ms(), &sleep_ms);
+
+        if (act == CE_ACT_WAIT_RENDER) {
+            (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(sleep_ms));
+            continue;
+        }
 
         if (act == CE_ACT_WAIT) {
             /* 新一轮检索先落地：它会让上一轮的点选失去意义（候选表已被替换）。
@@ -1168,6 +1222,25 @@ static void on_event(const app_event_t *ev, void *ctx)
     if (ev == NULL) {
         return;
     }
+    if (ev->id == EV_PHOTO_RENDER_RESULT) {
+        if (ev->len < 5U) {
+            APP_LOGW(TAG, "render_result_invalid", "len=%u", (unsigned)ev->len);
+            return;
+        }
+        uint32_t revision = 0U;
+        memcpy(&revision, ev->p.raw, sizeof(revision));
+        if (revision == 0U ||
+            revision != __atomic_load_n(&s_expected_render_revision, __ATOMIC_ACQUIRE)) {
+            return;
+        }
+        taskENTER_CRITICAL(&s_render_result_lock);
+        s_render_result_revision = revision;
+        s_render_result_success = ev->p.raw[4] != 0U;
+        s_render_result_pending = true;
+        taskEXIT_CRITICAL(&s_render_result_lock);
+        (void)app_task_notify(APP_TASK_PHOTO);
+        return;
+    }
     if (ev->id == EV_DISPLAY_CONFIG) {
         /* 云端改了轮播间隔：只更新策略实例，不产生命令、不打断当前命令链 */
         slideshow_init(&s_slideshow, display_config_snapshot()->slideshow.interval_ms);
@@ -1234,6 +1307,9 @@ app_err_t photo_init(void)
     if (app_event_subscribe(EV_DISPLAY_CONFIG, on_event, NULL) != APP_OK) {
         APP_LOGW(TAG, "subscribe_fail", "event=display_config");
     }
+    if (app_event_subscribe(EV_PHOTO_RENDER_RESULT, on_event, NULL) != APP_OK) {
+        APP_LOGW(TAG, "subscribe_fail", "event=photo_render_result");
+    }
     if (app_event_subscribe(EV_UI_SELECT, on_select, NULL) != APP_OK) {
         APP_LOGW(TAG, "subscribe_fail", "event=ui_select");
     }
@@ -1277,7 +1353,8 @@ app_err_t photo_show(const char *asset_id)
         APP_LOGW(TAG, "show_not_cached", "asset=%s", asset_id);
         return APP_ERR_NOT_CACHED;
     }
-    if (port_show(NULL, asset_id) != CE_OK) {
+    uint32_t revision = 0U;
+    if (port_show(NULL, asset_id, &revision) != CE_OK) {
         return APP_ERR_INVALID_STATE;
     }
     port_emit(NULL, CE_SIG_PHOTO_READY);

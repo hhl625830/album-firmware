@@ -1,6 +1,6 @@
 import { Body, Controller, Get, HttpCode, Param, Post, Req, UseGuards } from '@nestjs/common'
 import { CtxRequest, DeviceGuard, SessionGuard, ctxOf } from '../common/auth'
-import { asObject, optString, reqPositiveInt, reqUuid } from '../common/http'
+import { asObject, badRequest, optString, reqPositiveInt, reqUuid } from '../common/http'
 import { CommandService } from './command.service'
 
 /** 路由仍在 /v1/devices 下（契约如此），实现归 command 模块 */
@@ -19,9 +19,16 @@ export class CommandController {
   @Post('pending/:commandId/ack')
   @HttpCode(200)
   @UseGuards(DeviceGuard)
-  ack(@Req() req: CtxRequest, @Param('commandId') commandId: string) {
+  ack(@Req() req: CtxRequest, @Param('commandId') commandId: string, @Body() body: unknown) {
     const ctx = ctxOf(req)
-    return this.commands.ack(ctx.deviceId!, ctx.householdId, commandId)
+    const result = body === undefined ? undefined : asObject(body).result
+    let executionResult: 'displayed' | 'failed' | 'ignored' = 'displayed'
+    if (result === 'displayed' || result === 'failed' || result === 'ignored') {
+      executionResult = result
+    } else if (result !== undefined) {
+      throw badRequest('INVALID_ARGUMENT', 'result 必须是 displayed、failed 或 ignored')
+    }
+    return this.commands.ack(ctx.deviceId!, ctx.householdId, commandId, executionResult)
   }
 
   /** 小程序下发「当前展示哪张」：202 受理 */

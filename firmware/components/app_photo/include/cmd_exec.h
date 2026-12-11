@@ -95,6 +95,7 @@ typedef enum {
 
 typedef enum {
     CE_ACT_WAIT = 0, /* 无事可做，按 *sleep_ms 睡 */
+    CE_ACT_WAIT_RENDER, /* 等待显示层对当前 asset 的渲染回执 */
     CE_ACT_POLL,
     CE_ACT_RESERVE,
     CE_ACT_TICKET,
@@ -132,8 +133,15 @@ typedef enum {
     CE_COMMIT,
     CE_PURGE,
     CE_SHOW,
+    CE_RENDER,
     CE_ACK
 } ce_state_t;
+
+typedef enum {
+    CE_ACK_IGNORED = 0, /* 未执行展示（旧命令/不支持的命令/非展示命令） */
+    CE_ACK_DISPLAYED,
+    CE_ACK_FAILED
+} ce_ack_result_t;
 
 /** 当前命令。端口实现只读；由 poll 端口填写，其余字段由引擎推进 */
 typedef struct {
@@ -146,6 +154,7 @@ typedef struct {
     char     url[CE_URL_MAX]; /* ticket 端口填入，download 端口使用 */
     uint32_t bytes;           /* download 端口回填实际字节数 */
     uint32_t ttl_s;           /* ticket 有效期，仅供日志与自检 */
+    uint32_t render_revision; /* show 端口填写，匹配异步渲染回执 */
 } cmd_exec_job_t;
 
 /**
@@ -167,10 +176,11 @@ typedef struct {
     ce_result_t (*download)(void *user, const char *asset_id, const char *url, uint32_t *bytes);
     /** 校验长度并把临时文件转正、登记缓存索引 */
     ce_result_t (*commit)(void *user, const char *asset_id, uint32_t bytes);
-    /** 交给展示层（钉住 + 通知），不含解码 */
-    ce_result_t (*show)(void *user, const char *asset_id);
-    /** 回 ack。执行成功、DUP、STALE、致命失败都要走这里 */
-    ce_result_t (*ack)(void *user, const char *command_id, uint64_t generation);
+    /** 请求展示；返回的 revision 用于关联显示层稍后发回的渲染结果 */
+    ce_result_t (*show)(void *user, const char *asset_id, uint32_t *revision);
+    /** 回 ack，显式携带是否实际完成了展示 */
+    ce_result_t (*ack)(void *user, const char *command_id, uint64_t generation,
+                       ce_ack_result_t result);
 
     /** 本地是否已有该图（命中则跳过下载三步） */
     bool        (*cached)(void *user, const char *asset_id);
@@ -194,6 +204,9 @@ typedef struct {
     uint32_t   job_started_ms;
     uint8_t    attempts;      /* 当前步骤已尝试次数 */
     uint8_t    commit_rounds; /* 已重下轮数 */
+    ce_ack_result_t ack_result;
+    char       last_result_command_id[CE_CMD_ID_MAX];
+    ce_ack_result_t last_result;
     bool       kick_pending;
     /* 统计：遥测与联调只读，测试用来断言「没偷偷多拉一次」 */
     uint32_t   stat_polls;
@@ -222,6 +235,8 @@ ce_action_t cmd_exec_next(cmd_exec_t *ce, uint32_t now_ms, uint32_t *out_sleep_m
 
 /** 提交上一步端口调用的结果，推进状态机 */
 void cmd_exec_result(cmd_exec_t *ce, uint32_t now_ms, ce_result_t result);
+/** 提交渲染层的异步结果；revision 不匹配或状态不在等待时安全忽略。 */
+void cmd_exec_render_result(cmd_exec_t *ce, uint32_t now_ms, uint32_t revision, bool success);
 
 /** 当前命令（端口实现读 asset_id / url / bytes） */
 const cmd_exec_job_t *cmd_exec_job(const cmd_exec_t *ce);

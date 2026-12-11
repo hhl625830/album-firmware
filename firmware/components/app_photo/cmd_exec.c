@@ -7,6 +7,7 @@
  */
 #include "cmd_exec.h"
 
+#include <stdio.h>
 #include <string.h>
 
 #include "cmd_gate.h"
@@ -39,6 +40,7 @@ static void job_clear(cmd_exec_t *ce)
     memset(&ce->job, 0, sizeof(ce->job));
     ce->attempts = 0;
     ce->commit_rounds = 0;
+    ce->ack_result = CE_ACK_IGNORED;
 }
 
 /* 退避翻倍：0 → MIN → 2×MIN → … → MAX */
@@ -70,10 +72,18 @@ static void job_abandon(cmd_exec_t *ce, uint32_t now_ms)
 static void job_fail(cmd_exec_t *ce, bool photo_fail)
 {
     ce->stat_failed++;
+    ce->ack_result = CE_ACK_FAILED;
     if (photo_fail) {
         emit(ce, CE_SIG_PHOTO_FAIL);
     }
     ce->state = CE_ACK;
+}
+
+static void remember_result(cmd_exec_t *ce)
+{
+    snprintf(ce->last_result_command_id, sizeof(ce->last_result_command_id), "%s",
+             ce->job.command_id);
+    ce->last_result = ce->ack_result;
 }
 
 /* ------------------------------------------------------------------ 各步 */
@@ -89,6 +99,7 @@ static void on_poll(cmd_exec_t *ce, uint32_t now_ms, ce_result_t r)
         ce->job_started_ms = now_ms;
         ce->attempts = 0;
         ce->commit_rounds = 0;
+        ce->ack_result = CE_ACK_IGNORED;
         ce->stat_commands++;
 
         switch (cmd_gate_admit(ce->job.generation, ce->job.command_id)) {
@@ -125,9 +136,18 @@ static void on_poll(cmd_exec_t *ce, uint32_t now_ms, ce_result_t r)
             break;
 
         case CMD_GATE_DUP:
-        case CMD_GATE_STALE:
             /* 已经执行过 / 已被更新的命令取代。**照常 ack**：
              * 不 ack 的话云端认定没送到，会一直重投到设备重启。 */
+            ce->ack_result =
+                strcmp(ce->job.command_id, ce->last_result_command_id) == 0
+                    ? ce->last_result
+                    : CE_ACK_IGNORED;
+            ce->state = CE_ACK;
+            break;
+
+        case CMD_GATE_STALE:
+            /* 旧命令没有被展示；ack 仅用于清理，不能覆盖云端的当前展示记录。 */
+            ce->ack_result = CE_ACK_IGNORED;
             ce->state = CE_ACK;
             break;
 
@@ -265,6 +285,18 @@ ce_action_t cmd_exec_next(cmd_exec_t *ce, uint32_t now_ms, uint32_t *out_sleep_m
         return CE_ACT_WAIT;
     }
 
+    if (ce->state == CE_RENDER) {
+        const uint32_t deadline = ce->job_started_ms + CE_JOB_DEADLINE_MS;
+        if (reached(now_ms, deadline)) {
+            job_fail(ce, true);
+            return CE_ACT_ACK;
+        }
+        if (out_sleep_ms != NULL) {
+            *out_sleep_ms = ms_until(now_ms, deadline);
+        }
+        return CE_ACT_WAIT_RENDER;
+    }
+
     switch (ce->state) {
     case CE_RESERVE:  return CE_ACT_RESERVE;
     case CE_TICKET:   return CE_ACT_TICKET;
@@ -289,7 +321,7 @@ void cmd_exec_result(cmd_exec_t *ce, uint32_t now_ms, ce_result_t result)
 
     /* 单条命令兜底：卡在同一张图上超过 20s 就放弃（不 ack，下一轮重来）。
      * CE_ACK 不在其列：ack 失败的重试路径自带 2s 间隔且靠 DUP 自愈，不需要超时。 */
-    if (ce->state >= CE_RESERVE && ce->state <= CE_SHOW &&
+    if (ce->state >= CE_RESERVE && ce->state <= CE_RENDER &&
         reached(now_ms, ce->job_started_ms + CE_JOB_DEADLINE_MS)) {
         job_abandon(ce, now_ms);
         return;
@@ -363,8 +395,7 @@ void cmd_exec_result(cmd_exec_t *ce, uint32_t now_ms, ce_result_t result)
 
     case CE_SHOW:
         if (result == CE_OK) {
-            emit(ce, CE_SIG_PHOTO_READY);
-            ce->state = CE_ACK;
+            ce->state = CE_RENDER;
         } else {
             /* 照片已在 SD 上，展示层失败重来也一样 → 记失败并 ack，不堵队列 */
             job_fail(ce, true);
@@ -372,6 +403,7 @@ void cmd_exec_result(cmd_exec_t *ce, uint32_t now_ms, ce_result_t result)
         break;
 
     case CE_ACK:
+        remember_result(ce);
         if (result == CE_OK) {
             emit(ce, CE_SIG_CMD_ACKED);
             ce->stat_acked++;
@@ -388,10 +420,30 @@ void cmd_exec_result(cmd_exec_t *ce, uint32_t now_ms, ce_result_t result)
             ce->poll_due_ms = now_ms + CE_ACK_RETRY_MS;
             job_clear(ce);
         }
+
         break;
 
     case CE_IDLE:
     default:
         break;
+    }
+}
+
+void cmd_exec_render_result(cmd_exec_t *ce, uint32_t now_ms, uint32_t revision, bool success)
+{
+    if (ce == NULL || ce->state != CE_RENDER || ce->job.render_revision != revision) {
+        return;
+    }
+    if (reached(now_ms, ce->job_started_ms + CE_JOB_DEADLINE_MS)) {
+        job_fail(ce, true);
+        return;
+    }
+
+    if (success) {
+        ce->ack_result = CE_ACK_DISPLAYED;
+        emit(ce, CE_SIG_PHOTO_READY);
+        ce->state = CE_ACK;
+    } else {
+        job_fail(ce, true);
     }
 }
