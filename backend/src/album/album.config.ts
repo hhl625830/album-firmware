@@ -62,6 +62,14 @@ export const PLAYLIST_MAX = 9
 /** 最近收到只回看最近 N 条命令，避免扫全表；与单页上限同量级的有界扫描 */
 export const RECENT_RECEIVED_SCAN = 50
 
+/**
+ * 拍摄偏移（`assets.captured_at_offset_min`）的合法区间：UTC±14h，单位分钟。
+ * 与迁移 `202612121100_asset_capture_offset.sql` 的 CHECK（-840..840）同源，
+ * 改一处必须改另一处 —— 客户端/接口校验与数据库约束不能给出两个区间。
+ */
+export const TZ_OFFSET_MIN = -840
+export const TZ_OFFSET_MAX = 840
+
 /** 预签名 GET 有效期：storage.ts 契约 ≤15min，环境配置再大也夹紧 */
 function presignTtlS(): number {
   const raw = Number(process.env.GET_TTL_S || 900)

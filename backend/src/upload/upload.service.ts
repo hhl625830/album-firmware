@@ -40,6 +40,11 @@ export interface TicketInput {
   perceptual_hash?: string | null
   /** V1.6 可选粗地名；禁止坐标，只接受 EXIF 逆地理文本 */
   place?: unknown
+  /**
+   * V1.8 可选：解释 `captured_at` 所用的本地时区偏移（分钟，东正西负，UTC±14h）。
+   * 缺失时**不写键**，保持老请求体逐字节等价；存在时必须是 -840..840 的整数。
+   */
+  captured_at_offset_min?: number
 }
 
 const PLACE_FIELD_MAX = 32
@@ -83,11 +88,38 @@ export function checkPlace(raw: unknown): PlaceInput | null {
   }
 }
 
+/**
+ * V1.8 拍摄偏移校验：可选字段。
+ *
+ * 语义：这是"解释 captured_at 所用的本地偏移"（分钟，东正西负），
+ * 不是位置信息，无法反推坐标。缺失（undefined/null）返回 undefined —— 调用方据此
+ * 决定"不写这一列"，让老请求体的落库结果与 V1.7 逐字节一致（NULL）。
+ * 存在则必须是 -840..840 的整数（UTC±14h），否则 400。
+ */
+export function checkOffsetMin(raw: unknown): number | undefined {
+  if (raw === undefined || raw === null) return undefined
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < -840 || raw > 840) {
+    throw badRequest('INVALID_ARGUMENT', 'captured_at_offset_min 必须是 -840..840 的整数')
+  }
+  return raw
+}
+
 @Injectable()
 export class UploadService {
   constructor(private readonly db: Db, private readonly storage: StorageService) {}
 
-  async createTickets(householdId: string, input: TicketInput) {
+  /**
+   * 申请三层预签名 PUT。
+   *
+   * @param actorUserId 发起上传的成员（来自会话令牌的 `sub`，**不从 body 取**）。
+   *   写入 `assets.uploaded_by_user_id`，用途**只有溯源**（列表里显示「谁传的」），
+   *   **永不参与授权**（规则 R3：不实现"我传的只有我能删"，否则造出第二种权限模型）。
+   */
+  async createTickets(
+    householdId: string,
+    input: TicketInput,
+    actorUserId: string | null = null
+  ) {
     if (!/^[0-9a-f]{64}$/i.test(input.content_sha256)) {
       throw badRequest('INVALID_ARGUMENT', 'content_sha256 必须是 64 位十六进制')
     }
@@ -95,6 +127,7 @@ export class UploadService {
     const mediaType = checkMediaType(input.media_type)
     const phash = checkPhash(input.perceptual_hash)
     const place = checkPlace(input.place)
+    const offsetMin = checkOffsetMin(input.captured_at_offset_min)
     const got = new Set(input.layers.map((l) => l.layer))
     for (const layer of LAYERS) {
       if (!got.has(layer)) throw badRequest('INVALID_ARGUMENT', `缺少 ${layer} 层`)
@@ -145,35 +178,52 @@ export class UploadService {
        * 新列在发票阶段就写进 assets（与 captured_at 同一载体）——
        * uploads 表保持零结构变更，续传也不需要新字段来搬运这两项元数据。
        * confirm 再用 COALESCE 回写可选覆盖值；不传时这里的值原样保留。
+       *
+       * `captured_at_offset_min`：缺失时写 NULL（`offsetMin ?? null`），列默认即 NULL，
+       * 与"不写这一列"在 data 上完全等价 —— 老请求体逐字节等价。
        */
       await this.db.query(
         `INSERT INTO assets
-           (id, household_id, content_sha256, bytes, captured_at, media_type, perceptual_hash,
-            place_name, place_city, place_district, place_source)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+           (id, household_id, content_sha256, bytes, captured_at, captured_at_offset_min,
+            media_type, perceptual_hash,
+            place_name, place_city, place_district, place_source,
+            uploaded_by_user_id)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
         [
           assetId,
           householdId,
           sha,
           input.bytes,
           input.captured_at,
+          offsetMin ?? null,
           mediaType,
           phash,
           place?.name || '',
           place?.city || '',
           place?.district || '',
-          place?.source || ''
+          place?.source || '',
+          /*
+           * 上传者溯源。历史行恒 NULL（`uploads` 表没有 user_id 列，回填等于**造事实**：
+           * 户内曾 2 人、一人退出后剩 1 人时，按"只剩一人"推定会把退出者的照片记到
+           * 留下者名下）。接口对 NULL 返回 `uploaded_by: null`，客户端显示"家庭共享"。
+           */
+          actorUserId ?? null
         ]
       )
-    } else if (mediaType || phash || place) {
-      // 换票续传：只刷新新传入的元数据，不碰 upload_status / layers 等既有状态
+    } else if (mediaType || phash || place || offsetMin !== undefined || actorUserId) {
+      // 换票续传：只刷新新传入的元数据，不碰 upload_status / layers 等既有状态。
+      // captured_at_offset_min 用 COALESCE 只填空、**不覆盖已落库值**（老票重放不该改口径）。
+      // uploaded_by_user_id 同一思路：`COALESCE(已落库, $10)` —— 第一次发票时写下的那个人
+      // 才是"谁传的"，续传的人可能只是弱网重试的另一台手机，覆盖等于篡改溯源。
       await this.db.query(
         `UPDATE assets SET media_type = COALESCE($3, media_type),
                            perceptual_hash = COALESCE($4, perceptual_hash),
+                           captured_at_offset_min = COALESCE(captured_at_offset_min, $9::smallint),
                            place_name = CASE WHEN place_name = '' THEN $5 ELSE place_name END,
                            place_city = CASE WHEN place_city = '' THEN $6 ELSE place_city END,
                            place_district = CASE WHEN place_district = '' THEN $7 ELSE place_district END,
-                           place_source = CASE WHEN place_source = '' THEN $8 ELSE place_source END
+                           place_source = CASE WHEN place_source = '' THEN $8 ELSE place_source END,
+                           uploaded_by_user_id = COALESCE(uploaded_by_user_id, $10::uuid)
           WHERE id = $1 AND household_id = $2`,
         [
           assetId,
@@ -183,7 +233,9 @@ export class UploadService {
           place?.name || '',
           place?.city || '',
           place?.district || '',
-          place?.source || ''
+          place?.source || '',
+          offsetMin ?? null,
+          actorUserId ?? null
         ]
       )
     }

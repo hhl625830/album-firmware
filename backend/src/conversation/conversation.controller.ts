@@ -1,10 +1,10 @@
 import { Body, Controller, Get, Param, Post, Req, UseGuards } from '@nestjs/common'
-import { CtxRequest, SessionGuard, ctxOf } from '../common/auth'
+import { CtxRequest, MemberGuard, SessionGuard, ctxOf } from '../common/auth'
 import { asObject, badRequest, optString, reqString } from '../common/http'
 import { ConversationService } from './conversation.service'
 
 @Controller('v1/dialog')
-@UseGuards(SessionGuard)
+@UseGuards(SessionGuard, MemberGuard)
 export class ConversationController {
   constructor(private readonly conversation: ConversationService) {}
 

@@ -18,7 +18,10 @@ import {
 } from '../album/album.config'
 import { AlbumService } from '../album/album.service'
 import { Db } from '../common/db'
+import type { QueryFn } from '../common/db'
 import { badRequest, notFound } from '../common/http'
+import type { CommandResult, CommandResultReason } from '../household/household.types'
+import { asCommandResultReason } from '../household/household.types'
 import { MqttNudgeService } from '../mqtt/mqtt-nudge.service'
 
 const ONLINE_WINDOW_S = Number(process.env.DEVICE_ONLINE_WINDOW_S || 120)
@@ -26,6 +29,20 @@ const MAX_TTL_S = 7 * 24 * 3600
 const DEFAULT_TTL_S = 24 * 3600
 /** 免打扰时间格式 HH:MM（24h）；来源：架构 §4.4 display_config 示例 */
 const HHMM_RE = /^([01]\d|2[0-3]):[0-5]\d$/
+
+/**
+ * 「作废未执行命令」的唯一 SQL。两个入口（事务内 / 事务外）共用同一段文本：
+ * 两处各写一份，改一处忘另一处就是"解绑作废了、解散没作废"这类沉默的漏。
+ *
+ * `$2::uuid IS NULL` → 整户；给定 device_id → 只这一台（见方法注释）。
+ */
+const VOID_PENDING_SQL = `UPDATE pending_commands
+     SET expires_at = now()
+   WHERE household_id = $1
+     AND ($2::uuid IS NULL OR device_id = $2::uuid)
+     AND acked_at IS NULL
+     AND expires_at > now()
+   RETURNING id`
 
 interface QuietHours {
   start: string
@@ -104,13 +121,21 @@ export class CommandService {
     await this.db.query('UPDATE devices SET last_seen_at = now() WHERE id = $1', [deviceId])
 
     const rows = await this.db.query<any>(
+      /*
+       * `AND household_id = $3` 是 V1.7 补上的**跨户隔离**条件（风险 R-7）。
+       *
+       * 少了它：设备解绑后被另一户 claim 走，而旧户还有未 ack 的命令留在表里
+       * （按 device_id 查就能查到）→ 新户设备第一次轮询就把旧户命令拉走。
+       * 拿不到图（凭证换出 404）但会在设备上刷一次失败，也直接违反"跨户 = 0"的表述。
+       * 解绑时作废 pending（voidPendingForHouseholdInTx）是第一道闸，这一条是第二道。
+       */
       `SELECT id, type, payload, generation, created_at
          FROM pending_commands
-        WHERE device_id = $1 AND acked_at IS NULL AND expires_at > now()
+        WHERE device_id = $1 AND household_id = $3 AND acked_at IS NULL AND expires_at > now()
           AND generation <= $2
         ORDER BY generation ASC
         LIMIT 20`,
-      [deviceId, device.cmd_generation]
+      [deviceId, device.cmd_generation, householdId]
     )
 
     if (rows.length) {
@@ -143,34 +168,64 @@ export class CommandService {
     }
   }
 
+  /**
+   * 设备回执三态 + 可选原因（T26）。
+   *
+   * `reason` 是**可选**字段：老固件不传 → 存 NULL → 客户端走兜底文案，
+   * 与今天逐字节等价（规则 R-5）。未知值同样存 NULL，绝不让一条脏字段
+   * 把整个 ack 打成 400 —— 回执链路断了，小程序就永远停在"已受理"。
+   *
+   * `displayed` 一律不带 reason：能显示就没有"没显示的原因"，
+   * 留着会出现"已显示 + 因为相框忙"这种自相矛盾的一屏。
+   */
   async ack(
     deviceId: string,
     householdId: string,
     commandId: string,
-    result: 'displayed' | 'failed' | 'ignored' = 'displayed'
+    result: CommandResult = 'displayed',
+    reason: CommandResultReason | null = null
   ) {
+    const normalizedReason: CommandResultReason | null = result === 'displayed' ? null : reason
+
     const row = await this.db.one<{ generation: string }>(
       `UPDATE pending_commands
-          SET acked_at = now(), execution_result = $4
+          SET acked_at = now(), execution_result = $4, execution_result_reason = $5
         WHERE id = $1 AND device_id = $2 AND household_id = $3 AND acked_at IS NULL
         RETURNING generation`,
-      [commandId, deviceId, householdId, result]
+      [commandId, deviceId, householdId, result, normalizedReason]
     )
     if (!row) {
       // 重复 ack 幂等成功：设备重启后重放 ack 不该报错
-      const exists = await this.db.one<{ id: string; execution_result: string | null }>(
-        'SELECT id, execution_result FROM pending_commands WHERE id = $1 AND device_id = $2',
-        [commandId, deviceId]
+      const exists = await this.db.one<{
+        id: string
+        execution_result: string | null
+        execution_result_reason: string | null
+      }>(
+        `SELECT id, execution_result, execution_result_reason
+           FROM pending_commands WHERE id = $1 AND device_id = $2 AND household_id = $3`,
+        [commandId, deviceId, householdId]
       )
       if (!exists) throw notFound('COMMAND_NOT_FOUND', '命令不存在')
-      return { command_id: commandId, acked: true, result: exists.execution_result || 'displayed' }
+      const stored = exists.execution_result || 'displayed'
+      return {
+        command_id: commandId,
+        acked: true,
+        result: stored,
+        reason: asReasonOf(stored, exists.execution_result_reason)
+      }
     }
 
     await this.db.query(
       'UPDATE devices SET acked_generation = GREATEST(acked_generation, $2) WHERE id = $1',
       [deviceId, Number(row.generation)]
     )
-    return { command_id: commandId, acked: true, generation: Number(row.generation), result }
+    return {
+      command_id: commandId,
+      acked: true,
+      generation: Number(row.generation),
+      result,
+      reason: normalizedReason
+    }
   }
 
   /**
@@ -196,6 +251,69 @@ export class CommandService {
       [householdId, assetId]
     )
     return rows.length
+  }
+
+  /**
+   * 作废「整户 / 整台设备」的未执行命令（T25）。
+   *
+   * 两个触发点，语义不同但动作一样（置 `expires_at = now()`，不 ack）：
+   *   - **解绑**：设备即将/已经不在本户，队列里指向本户照片的命令必须立刻作废，
+   *     否则换户窗口内它会被新户设备拉走（风险 R-7）。
+   *   - **解散**：整户照片都没了，队列里的东西一条都不该再被执行。
+   *
+   * 为什么传入 `deviceId` 时只作废这一台：`unbind` 是**单台设备**的动作，
+   * 一户两台相框时把另一台的待执行命令一起吞掉，是制造"点了没反应"的 bug。
+   * 传入 null 才是"整户"（解散用）。
+   *
+   * 只作废、不 ack：ack 的语义是「设备确认执行过」，这里设备根本没执行。
+   */
+  async voidPendingForHousehold(householdId: string, deviceId: string | null = null): Promise<number> {
+    const rows = await this.db.query<{ id: string }>(VOID_PENDING_SQL, [householdId, deviceId])
+    return rows.length
+  }
+
+  /**
+   * 同上，但在调用方的事务里执行（`device.service.unbind` 要求"解绑"与"作废队列"
+   * 原子完成：只解绑不作废会留下跨户可拉的命令，只作废不解绑会让设备继续轮询到命令）。
+   */
+  async voidPendingForHouseholdInTx(
+    q: QueryFn,
+    householdId: string,
+    deviceId: string | null = null
+  ): Promise<{ id: string }[]> {
+    return q<{ id: string }>(VOID_PENDING_SQL, [householdId, deviceId])
+  }
+
+  /**
+   * claim / 转赠成功后写一条 `purge_all`（T25）。
+   *
+   * 为什么需要双保险：设备解绑时自己会清本地缓存（`app_photo.c` 的
+   * `cache_purge_household()`），但**离线解绑**的设备根本没收到过那次清理指令；
+   * 它上线后第一件事是换令牌拿到新户身份，此时一条 `purge_all` 能保证
+   * "旧户照片的缩略图缓存"不会成为下一张被 `photo_restore_last()` 捞出来的图。
+   *
+   * `generation` 必须 > 设备当前代次：claim 时 `cmd_generation` 已被重置为 0，
+   * 这里再 +1 → 命令代次 1，设备一上线就能拉到（fresh）。
+   * 固件 `cmd_exec.c:108` 已原生识别 `CE_TYPE_PURGE_ALL`，payload 不需要 asset_ids。
+   */
+  async enqueuePurgeAllInTx(q: QueryFn, householdId: string, deviceId: string): Promise<string> {
+    const bumped = await q<{ cmd_generation: string }>(
+      'UPDATE devices SET cmd_generation = cmd_generation + 1 WHERE id = $1 RETURNING cmd_generation',
+      [deviceId]
+    )
+    const generation = Number(bumped[0]?.cmd_generation || 1)
+    const commandId = randomUUID()
+    await q(
+      `INSERT INTO pending_commands (id, household_id, device_id, type, payload, generation, expires_at)
+       VALUES ($1, $2, $3, 'purge_all', $4, $5, now() + ($6 || ' seconds')::interval)`,
+      [commandId, householdId, deviceId, JSON.stringify({ reason: 'household_changed' }), generation, String(DEFAULT_TTL_S)]
+    )
+    return commandId
+  }
+
+  /** 同上的非事务入口（claim 的子事务外补发，失败不影响已成功的绑定） */
+  async enqueuePurgeAll(householdId: string, deviceId: string): Promise<string> {
+    return this.db.tx((q) => this.enqueuePurgeAllInTx(q, householdId, deviceId))
   }
 
   /**
@@ -230,8 +348,8 @@ export class CommandService {
       if (!asset) throw notFound('ASSET_NOT_FOUND', '照片不存在或尚未上传完成')
 
       const latest = (
-        await q<{ id: string; generation: string; payload: any; expires_at: Date }>(
-          `SELECT id, generation, payload, expires_at FROM pending_commands
+        await q<{ id: string; generation: string; payload: any; expires_at: Date; created_at: Date }>(
+          `SELECT id, generation, payload, expires_at, created_at FROM pending_commands
             WHERE device_id = $1 AND acked_at IS NULL AND expires_at > now()
             ORDER BY generation DESC LIMIT 1`,
           [deviceId]
@@ -249,6 +367,8 @@ export class CommandService {
           accepted: true,
           device_online: this.isOnline(device.last_seen_at),
           expires_at: new Date(latest.expires_at).toISOString(),
+          // 重复点击必须返回**原命令的**受理时刻，否则客户端拿到错误的"晚到确认"时间栅栏
+          created_at: new Date(latest.created_at).toISOString(),
           duplicate: true
         }
       }
@@ -260,22 +380,25 @@ export class CommandService {
       const generation = Number(bumped[0].cmd_generation)
       const commandId = randomUUID()
 
-      await q(
-        `INSERT INTO pending_commands (id, household_id, device_id, type, payload, generation, expires_at)
-         VALUES ($1, $2, $3, 'show_assets', $4, $5, now() + ($6 || ' seconds')::interval)`,
-        [
-          commandId,
-          householdId,
-          deviceId,
-          JSON.stringify({
-            asset_ids: [input.asset_id],
-            display_policy: policy,
-            turn_id: input.turn_id || null
-          }),
-          generation,
-          String(ttl)
-        ]
-      )
+      const inserted = (
+        await q<{ created_at: Date }>(
+          `INSERT INTO pending_commands (id, household_id, device_id, type, payload, generation, expires_at)
+         VALUES ($1, $2, $3, 'show_assets', $4, $5, now() + ($6 || ' seconds')::interval)
+         RETURNING created_at`,
+          [
+            commandId,
+            householdId,
+            deviceId,
+            JSON.stringify({
+              asset_ids: [input.asset_id],
+              display_policy: policy,
+              turn_id: input.turn_id || null
+            }),
+            generation,
+            String(ttl)
+          ]
+        )
+      )[0]
 
       return {
         command_id: commandId,
@@ -283,6 +406,9 @@ export class CommandService {
         accepted: true,
         device_online: this.isOnline(device.last_seen_at),
         expires_at: new Date(Date.now() + ttl * 1000).toISOString(),
+        // 服务端时钟的受理时刻：客户端用它做"晚到 ack"的时间栅栏（since >= created_at）。
+        // 复用同批 INSERT 的 now()，保证与数据库写入时刻一致。
+        created_at: new Date(inserted.created_at).toISOString(),
         duplicate: false
       }
     })
@@ -296,4 +422,10 @@ export class CommandService {
     if (!lastSeen) return false
     return Date.now() - new Date(lastSeen).getTime() <= ONLINE_WINDOW_S * 1000
   }
+}
+
+/** 重复 ack 的回带：displayed 不带原因（能显示就没有"没显示的原因"） */
+function asReasonOf(result: string, raw: string | null): CommandResultReason | null {
+  if (result === 'displayed') return null
+  return asCommandResultReason(raw)
 }

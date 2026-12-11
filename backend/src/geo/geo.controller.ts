@@ -1,5 +1,5 @@
 import { Body, Controller, Delete, Post, Req, UseGuards } from '@nestjs/common'
-import { CtxRequest, SessionGuard, ctxOf } from '../common/auth'
+import { CtxRequest, MemberGuard, SessionGuard, ctxOf } from '../common/auth'
 import { asObject, badRequest } from '../common/http'
 import { GeoService } from './geo.service'
 
@@ -10,7 +10,7 @@ import { GeoService } from './geo.service'
  * 失败返回空地名（200），不阻断上传链路。
  */
 @Controller('v1/geo')
-@UseGuards(SessionGuard)
+@UseGuards(SessionGuard, MemberGuard)
 export class GeoController {
   constructor(private readonly geo: GeoService) {}
 

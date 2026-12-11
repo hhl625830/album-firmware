@@ -1,0 +1,82 @@
+%% V1.7 归属与终态 — 时序图（三条关键链路）
+%% 对应文档：docs/architecture/V1.7-世界级交付-增量设计与任务分解.md
+%% 1) 邀请 → 加入 → 上传 → 上屏（Batch A 最小可发布切片）
+%% 2) 上屏结果四态贯通（P0-2）
+%% 3) 解绑 / 转赠（新户看不到旧户照片）
+
+sequenceDiagram
+    autonumber
+    actor O as 户主(微信)
+    actor M as 新成员(微信·异地)
+    participant API as 后端 API
+    participant DB as Postgres/pglite
+    participant D as 相框固件
+
+    Note over O,D: ① 邀请 → 加入 → 上传 → 上屏（§5.1 第 1/2 行）
+    O->>API: POST /v1/households/invites (owner only)
+    API->>DB: SELECT role FROM members WHERE user_id=$1 AND household_id=$2 AND left_at IS NULL
+    API->>DB: SELECT count(*) FROM members WHERE household_id=$1 AND left_at IS NULL FOR UPDATE
+    alt 已达 8 人
+        API-->>O: 400 MEMBER_LIMIT_REACHED「已达 8 人上限」
+    else 未达上限
+        API->>DB: INSERT INTO member_invites(code, household_id, expires_at=now+24h)
+        API-->>O: {code, qr_payload, expires_at}
+    end
+    O->>M: 转发 6 位码 / 二维码
+    M->>API: POST /v1/households/invites/{code}/accept {display_name}
+    API->>DB: 事务: 校验 code 未用且未过期 FOR UPDATE
+    API->>DB: SELECT 1 FROM members WHERE user_id=$me AND left_at IS NULL (规则 R5)
+    alt 该微信号已在另一户
+        API-->>M: 400 ALREADY_IN_HOUSEHOLD「你已在另一个家庭，需先退出」
+    else 校验通过
+        API->>DB: INSERT members(...) ON CONFLICT(household_id,user_id) DO UPDATE SET left_at=NULL, role='member'
+        API->>DB: UPDATE member_invites SET used_at=now()
+        API-->>M: 200 {household, role:'member', token}(重签会话, hh 指向新户)
+    end
+    M->>API: POST /v1/uploads/tickets (带 place?)
+    API->>DB: resolveIndexPolicy(household) → enabled/epoch
+    API->>DB: 写入闸: 只写 layers/captured_at; place 看 w.ok（§3.4）
+    API-->>M: 200 {tickets, place_ignored?}
+    M->>API: PUT 三层 → POST confirm
+    API->>DB: confirm 事务: upload_status=verified + 对账清 place(epoch)
+    API-->>M: 200
+    M->>API: POST /v1/devices/{id}/display {asset_id}
+    API->>DB: INSERT pending_commands(gen=N+1, expires_at=now+24h)
+    API-->>M: 202 {command_id, created_at, device_online}
+    D->>API: GET /v1/devices/pending (3s 轮询)
+    API-->>D: {commands:[...], display_config}
+    D->>D: 解码 → 上屏
+    D->>API: POST /v1/devices/pending/{cmdId}/ack {result, reason?}
+    API->>DB: UPDATE pending_commands SET acked_at=now(), execution_result=$, execution_result_reason=$
+
+    Note over O,D: ② 四态贯通（§5.2）—— 事实分开，出口两个
+    M->>API: GET /v1/households/me (2/6/14/30s 轮询)
+    API->>DB: now_showing: DISTINCT ON(device_id) ... WHERE COALESCE(result,'displayed')='displayed'
+    API->>DB: last_command: DISTINCT ON(device_id) ... ORDER BY created_at DESC, id DESC（不过滤 ack）
+    API-->>M: {devices:[{now_showing, last_command:{result,reason,acked_at,expired}}]}
+    M->>M: deriveDisplayState() 查共享判定表(9 行) → 已受理/已显示/未显示-原因/相框正在浏览
+    alt result='failed'
+        M-->>M: 「相框没能显示这张」+ 重试按钮（不得出现"已显示"）
+    else result='ignored' && reason='superseded'
+        M-->>M: 「已被更新的操作取代」不可重试
+    else acked_at=null && expired=true
+        M-->>M: 「已过期，需重新发送」（不静默消失）
+    else now_showing.asset_id=本张 && since>=created_at
+        M-->>M: 收敛为「已在相框上」（晚到 ack 优先）
+    end
+
+    Note over O,D: ③ 解绑 / 转赠（§1.4-C）—— 新户看不到旧户任何照片
+    O->>API: POST /v1/devices/{id}/unbind
+    API->>DB: devices.unbound_at=now, secret_hash=NULL
+    API->>DB: UPDATE pending_commands SET expires_at=now() WHERE household_id=$old AND device_id=$1 AND acked_at IS NULL
+    API-->>D: 下次轮询 401 DEVICE_UNBOUND
+    D->>D: run_unbind_local(): cache_purge_household() + last_asset_clear() → 重启进配对页
+    Note over D: 设备离线时：上线第一件事即收到 401 → 自清（app_photo.c:600-606 已实现）
+    actor N as 新户户主(微信)
+    N->>API: POST /v1/devices/claim {sn, code}（要求 unbound_at 非空）
+    API->>DB: 事务: devices.household_id=新户, bound_at=now, unbound_at=NULL
+    API->>DB: INSERT pending_commands(type='purge_all')（新增，T25）
+    API-->>N: 200 {device_id, token(新户)}
+    D->>API: GET /v1/devices/pending → purge_all → 再清一次缓存（双保险）
+    N->>API: POST display（新户照片）
+    Note over API: 旧户 assets 的 ticket 一律 404（household 不匹配）→ 旧图不可能出现

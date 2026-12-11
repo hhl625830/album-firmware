@@ -67,21 +67,38 @@ export class AssetService {
     private readonly jobs: LabelJobService
   ) {}
 
+  /**
+   * 资产列表（游标，不用 offset）。
+   *
+   * `uploaded_by`（T25）：**只溯源、不授权**（规则 R3）。取数方式刻意是
+   * `LEFT JOIN members ON (user_id, household_id)` **且不带 `left_at IS NULL`** ——
+   * 成员退出/被移除后，「这张是谁传的」仍然要能读（§1.1 软删不删行就是为这个）。
+   * `members UNIQUE (household_id, user_id)` 保证这个 join 每个 asset 至多命中一行，
+   * 不会复制行、也不会改变游标语义。
+   *
+   * 历史行 `uploaded_by_user_id` 恒 NULL（不回填，见 §1.6）→ 返回 `null`，
+   * 客户端显示"家庭共享"。迟到的真相不如明确的未知。
+   */
   async list(householdId: string, limit: number, cursor: string | null) {
     const params: any[] = [householdId]
-    let where = 'household_id = $1 AND deleted_at IS NULL'
+    let where = 'a.household_id = $1 AND a.deleted_at IS NULL'
     if (cursor) {
       const decoded = this.decodeCursor(cursor)
       params.push(decoded.createdAt, decoded.id)
-      where += ` AND (created_at, id) < ($2::timestamptz, $3::uuid)`
+      where += ` AND (a.created_at, a.id) < ($2::timestamptz, $3::uuid)`
     }
     params.push(limit + 1)
 
     const rows = await this.db.query<any>(
-      `SELECT id, layers, upload_status, index_status, created_at, captured_at, favorite, media_type,
-              place_name, place_city, place_district
-         FROM assets WHERE ${where}
-        ORDER BY created_at DESC, id DESC
+      `SELECT a.id, a.layers, a.upload_status, a.index_status, a.created_at, a.captured_at, a.favorite,
+              a.media_type, a.place_name, a.place_city, a.place_district,
+              u.user_id AS uploader_id, u.display_name AS uploader_name
+         FROM assets a
+         LEFT JOIN members u
+                ON u.user_id = a.uploaded_by_user_id
+               AND u.household_id = a.household_id
+        WHERE ${where}
+        ORDER BY a.created_at DESC, a.id DESC
         LIMIT $${params.length}`,
       params
     )
@@ -110,7 +127,11 @@ export class AssetService {
         /** V1.6：只给粗地名文本，不返回坐标 */
         place_name: r.place_name || '',
         place_city: r.place_city || '',
-        place_district: r.place_district || ''
+        place_district: r.place_district || '',
+        /** V1.7：谁传的（仅溯源）；历史行为 null */
+        uploaded_by: r.uploader_id
+          ? { user_id: r.uploader_id as string, display_name: (r.uploader_name as string) || '' }
+          : null
       })),
       next_cursor: rows.length > limit ? this.encodeCursor(last.created_at, last.id) : null
     }

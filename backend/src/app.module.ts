@@ -13,6 +13,7 @@ import { HouseholdModule } from './household/household.module'
 import { MaintenanceModule } from './maintenance/maintenance.module'
 import { OtaModule } from './ota/ota.module'
 import { LabelModule } from './label/label.module'
+import { MemberModule } from './member/member.module'
 import { MqttModule } from './mqtt/mqtt.module'
 import { IndexerModule } from './search/indexer.module'
 import { UploadModule } from './upload/upload.module'
@@ -26,6 +27,7 @@ import { HealthController } from './dev/health.controller'
   imports: [
     CommonModule,
     AuthModule,
+    MemberModule,
     HouseholdModule,
     DeviceModule,
     CommandModule,

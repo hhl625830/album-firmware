@@ -10,6 +10,7 @@
  */
 import { Injectable } from '@nestjs/common'
 import { createHash, randomBytes, randomInt, randomUUID, timingSafeEqual } from 'node:crypto'
+import { CommandService } from '../command/command.service'
 import { Db } from '../common/db'
 import { badRequest, conflict, notFound, unauthorized } from '../common/http'
 import { signDevice } from '../common/tokens'
@@ -47,7 +48,7 @@ function secretMatches(secret: string, storedHex: string): boolean {
 export class DeviceService {
   private readonly throttle = new ClaimThrottle()
 
-  constructor(private readonly db: Db) {}
+  constructor(private readonly db: Db, private readonly commands: CommandService) {}
 
   /**
    * 6 位配对码：家庭侧生成，设备侧输入。TTL 10min，一次性。
@@ -117,6 +118,8 @@ export class DeviceService {
     const secret = newSecret()
     const secretHash = hashSecret(secret)
     let replayed = false
+    /** 这台设备是否**从别的家庭转过来**（决定要不要补一条 purge_all） */
+    let rebound = false
 
     const out = await this.db.tx(async (q) => {
       const row = (
@@ -172,6 +175,14 @@ export class DeviceService {
       let deviceId: string
       if (existing) {
         deviceId = existing.id
+        /*
+         * 只有"从别的家庭转过来"才需要 purge_all：
+         * 换户后设备本地缓存里可能还留着旧户照片的缩略图，而 `photo_restore_last()`
+         * 会在断网/重启时把它捞出来上屏 —— 那就是串户。
+         * 全新绑定没有任何旧缓存可清，也就不写这条命令（少一条命令 = 少一次设备空转，
+         * 也让首个 show_assets 的 generation 仍是 1）。
+         */
+        rebound = existing.household_id !== row.household_id
         await q(
           `UPDATE devices
               SET household_id = $2, fw = $3, name = COALESCE($4, name),
@@ -196,6 +207,15 @@ export class DeviceService {
         ...signDevice(deviceId, row.household_id)
       }
     })
+
+    /*
+     * 转赠后的 purge_all 放在事务**之后**补发：它是「双保险」，不是绑定成立的必要条件。
+     * 补发失败绝不能让一次已经成功的绑定变成 500 —— 设备此刻已经拿到新令牌了，
+     * 回滚会把"我已换户"变成"两户都对不上"。
+     */
+    if (rebound) {
+      await this.commands.enqueuePurgeAll(out.household_id, out.device_id).catch(() => '')
+    }
 
     return { ...out, device_secret: secret, replayed }
   }
@@ -229,6 +249,8 @@ export class DeviceService {
 
     const secret = newSecret()
     const secretHash = hashSecret(secret)
+    /** 与 claim 同一口径：只有从别的家庭转过来才补 purge_all */
+    let rebound = false
 
     const deviceId = await this.db.tx(async (q) => {
       /* FOR UPDATE 锁住设备行：两户同时扫同一台时，后者等到前者提交后能看到新的
@@ -248,6 +270,7 @@ export class DeviceService {
       }
 
       if (existing) {
+        rebound = existing.household_id !== householdId
         await q(
           `UPDATE devices
               SET household_id = $2, fw = COALESCE($3, fw), name = COALESCE($4, name),
@@ -268,6 +291,10 @@ export class DeviceService {
       )
       return id
     })
+
+    if (rebound) {
+      await this.commands.enqueuePurgeAll(householdId, deviceId).catch(() => '')
+    }
 
     return {
       device_id: deviceId,
@@ -311,15 +338,26 @@ export class DeviceService {
     }
   }
 
-  /** 解除绑定：清掉长期凭据（换不出令牌），设备侧下次拉命令会拿到 404 */
+  /**
+   * 解除绑定：清掉长期凭据（换不出令牌），设备侧下次拉命令会拿到 404。
+   *
+   * **解绑与「作废本机未执行命令」必须原子完成**（V1.7 T25）：
+   * 只解绑不作废，队列里那条还没被拉走的命令会在设备换户后被新户设备捞走
+   * （`pending()` 已补 household_id 过滤作为第二道闸，但那张旧行也不该留在队列里）；
+   * 只作废不解绑，设备会继续轮询到已作废之外的命令。
+   * 记 `expires_at = now()` 而不是 ack —— 设备根本没执行，不能伪造回执。
+   */
   async unbind(householdId: string, deviceId: string) {
-    const row = await this.db.one(
-      `UPDATE devices SET unbound_at = now(), secret_hash = NULL
-        WHERE id = $1 AND household_id = $2 AND unbound_at IS NULL RETURNING id`,
-      [deviceId, householdId]
-    )
-    if (!row) throw notFound('DEVICE_NOT_FOUND', '设备不存在或已解绑')
-    return { device_id: deviceId, unbound: true }
+    return this.db.tx(async (q) => {
+      const rows = await q<{ id: string }>(
+        `UPDATE devices SET unbound_at = now(), secret_hash = NULL
+          WHERE id = $1 AND household_id = $2 AND unbound_at IS NULL RETURNING id`,
+        [deviceId, householdId]
+      )
+      if (!rows.length) throw notFound('DEVICE_NOT_FOUND', '设备不存在或已解绑')
+      await this.commands.voidPendingForHouseholdInTx(q, householdId, deviceId)
+      return { device_id: deviceId, unbound: true as const }
+    })
   }
 
   /**
@@ -353,11 +391,20 @@ export class DeviceService {
    * 而设备侧的解绑流程不接受「服务端说失败」这个结果 —— 它清完本地凭据就重启了。
    */
   async selfUnbind(deviceId: string) {
-    await this.db.query(
-      `UPDATE devices SET unbound_at = COALESCE(unbound_at, now()), secret_hash = NULL
-        WHERE id = $1`,
+    /* 与 unbind 同一套动作：先读 household_id（作废命令要用），再解绑 + 作废，同一事务 */
+    const row = await this.db.one<{ household_id: string }>(
+      'SELECT household_id FROM devices WHERE id = $1',
       [deviceId]
     )
+    if (!row) throw notFound('DEVICE_NOT_FOUND', '设备不存在')
+    await this.db.tx(async (q) => {
+      await q(
+        `UPDATE devices SET unbound_at = COALESCE(unbound_at, now()), secret_hash = NULL
+          WHERE id = $1`,
+        [deviceId]
+      )
+      await this.commands.voidPendingForHouseholdInTx(q, row.household_id, deviceId)
+    })
     return { device_id: deviceId, unbound: true }
   }
 }

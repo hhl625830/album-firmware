@@ -405,7 +405,16 @@ async function run() {
   })
   eq({ status: invalidAck.status, code: invalidAck.body.code }, { status: 400, code: 'INVALID_ARGUMENT' }, '10.16b 非法 ack 结果明确拒绝')
   const hhFailed = await api('/v1/households/me', { token })
-  eq(hhFailed.body.devices[0].now_showing, null, '10.17 最新展示命令失败时不伪报已上屏')
+  /*
+   * V1.7 T26 修正了这条断言的口径（原断言是 `now_showing === null`，编码的是缺陷 B）：
+   * 最新一条 acked 命令是 failed 时，`now_showing` 不该归 null —— 屏上此刻还亮着上一次
+   * **成功展示**的那张（本例里恰好是同一张 assetId，10.11 已展示过）。
+   * 「不伪报已上屏」的正确表达是两条同时成立：
+   *   ① now_showing 仍是上一张成功展示的图；② 失败如实落在 last_command.result。
+   * 两张不同资产的回归（A 上屏 → B 失败 → now_showing 仍为 A）见 display-result-e2e.mjs 2.3。
+   */
+  eq(hhFailed.body.devices[0].now_showing?.asset_id, assetId, '10.17 失败不清空 now_showing（屏上仍是上一张成功展示的图）')
+  eq(hhFailed.body.devices[0].last_command.result, 'failed', '10.17a 失败如实记为 last_command.result=failed（不伪报已显示）')
 
   /* ---------- 11. 幂等键 ---------- */
   const key = 'e2e-' + randomUUID()

@@ -5,13 +5,13 @@
  * 只暴露 6 个固定模板：没有规则编辑器、没有相册创建入口、没有地点 / 补录接口。
  */
 import { Body, Controller, Get, Param, Post, Query, Req, UseGuards } from '@nestjs/common'
-import { CtxRequest, SessionGuard, ctxOf } from '../common/auth'
+import { CtxRequest, MemberGuard, SessionGuard, ctxOf } from '../common/auth'
 import { asObject, badRequest, reqUuid } from '../common/http'
 import { AlbumService } from './album.service'
 import { AlbumConfigInput, isTemplateId } from './album.types'
 
 @Controller('v1/albums')
-@UseGuards(SessionGuard)
+@UseGuards(SessionGuard, MemberGuard)
 export class AlbumController {
   constructor(private readonly albums: AlbumService) {}
 

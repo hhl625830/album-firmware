@@ -1,0 +1,238 @@
+{
+  "version": "display-state-table.v1",
+  "updated_at": "2026-12-13",
+  "authority": "docs/architecture/V1.7-世界级交付-增量设计与任务分解.md §2.3",
+  "note": "四态判定表的唯一可执行副本。后端 e2e（backend/test/display-result-e2e.mjs）与小程序单测【必须】加载同一份文件 —— 仓库分裂下，这是唯一能防双实现漂移的手段，不是文档约定。字段名与 /v1/households/me 的 now_showing / last_command 一一对应。",
+  "states": {
+    "not_sent": { "zh": "未下发", "tone": "muted", "counts_as_failure": false },
+    "accepted": { "zh": "已受理", "tone": "progress", "counts_as_failure": false },
+    "shown": { "zh": "已显示", "tone": "success", "counts_as_failure": false },
+    "browsing": { "zh": "相框正在浏览", "tone": "neutral", "counts_as_failure": false },
+    "not_shown": { "zh": "未显示", "tone": "warning", "counts_as_failure": true }
+  },
+  "copy_keys": {
+    "shown": { "zh": "已显示", "tone": "success" },
+    "accepted": { "zh": "已受理，正在发送", "tone": "progress" },
+    "not_shown.expired": { "zh": "已过期，未显示。请重新发送", "tone": "warning" },
+    "not_shown.failed.asset_gone": { "zh": "照片已被删除，相框无法显示。请重新选一张", "tone": "warning" },
+    "not_shown.failed.storage_full": { "zh": "相框存储已满，无法显示。请清理后重试", "tone": "warning" },
+    "not_shown.failed.decode_failed": { "zh": "相框无法解码这张照片。请换一张再试", "tone": "warning" },
+    "not_shown.failed.unsupported": { "zh": "相框不支持这张照片的格式。请换一张再试", "tone": "warning" },
+    "browsing": {
+      "zh": "相框正在浏览，未切换",
+      "tone": "neutral",
+      "reachable": false,
+      "note": "Batch A 不可达：固件没有「用户正在浏览」事件（cmd_exec.c:43/102/144/150 都不是）。键位保留给 P1 固件增量，届时语义不变；Batch A 实际命中 not_shown.ignored 兜底文案。"
+    },
+    "not_shown.superseded": { "zh": "已被更新的操作取代，未显示", "tone": "neutral" },
+    "not_shown.ignored": {
+      "zh": "相框未切换（可能正在浏览，也可能已被更新的操作取代）",
+      "tone": "neutral"
+    }
+  },
+  "canonical_input": {
+    "now": "2026-12-13T10:00:05.000Z",
+    "prev_asset_id": "a0000000-0000-4000-8000-000000000001",
+    "self_asset_id": "a0000000-0000-4000-8000-000000000002",
+    "self_requested_at": "2026-12-13T10:00:00.000Z"
+  },
+  "rows": [
+    {
+      "row": 1,
+      "when": "从没下发过 show_assets",
+      "given": { "last_command": null, "now_showing": null },
+      "expect": { "state": "not_sent", "copy_key": null, "retryable": false, "counts_as_failure": false }
+    },
+    {
+      "row": 2,
+      "when": "最近一条命令已 ack displayed",
+      "given": {
+        "last_command": {
+          "command_id": "c0000000-0000-4000-8000-000000000001",
+          "asset_id": "a0000000-0000-4000-8000-000000000002",
+          "created_at": "2026-12-13T10:00:00.000Z",
+          "acked_at": "2026-12-13T10:00:03.000Z",
+          "result": "displayed",
+          "reason": null,
+          "expired": false
+        },
+        "now_showing": {
+          "asset_id": "a0000000-0000-4000-8000-000000000002",
+          "since": "2026-12-13T10:00:03.000Z"
+        }
+      },
+      "expect": { "state": "shown", "copy_key": "shown", "retryable": false, "counts_as_failure": false }
+    },
+    {
+      "row": 3,
+      "when": "命令进队列、未 ack、未过期（最长 2/6/14/30s 一个轮询窗口）",
+      "given": {
+        "last_command": {
+          "command_id": "c0000000-0000-4000-8000-000000000002",
+          "asset_id": "a0000000-0000-4000-8000-000000000002",
+          "created_at": "2026-12-13T10:00:00.000Z",
+          "acked_at": null,
+          "result": null,
+          "reason": null,
+          "expired": false
+        },
+        "now_showing": {
+          "asset_id": "a0000000-0000-4000-8000-000000000001",
+          "since": "2026-12-13T09:00:00.000Z"
+        }
+      },
+      "expect": { "state": "accepted", "copy_key": "accepted", "retryable": false, "counts_as_failure": false }
+    },
+    {
+      "row": 4,
+      "when": "命令 TTL 到期仍未 ack（设备离线 >24h）",
+      "given": {
+        "last_command": {
+          "command_id": "c0000000-0000-4000-8000-000000000003",
+          "asset_id": "a0000000-0000-4000-8000-000000000002",
+          "created_at": "2026-12-12T10:00:00.000Z",
+          "acked_at": null,
+          "result": null,
+          "reason": null,
+          "expired": true
+        },
+        "now_showing": {
+          "asset_id": "a0000000-0000-4000-8000-000000000001",
+          "since": "2026-12-12T09:00:00.000Z"
+        }
+      },
+      "expect": {
+        "state": "not_shown",
+        "copy_key": "not_shown.expired",
+        "retryable": true,
+        "counts_as_failure": false
+      }
+    },
+    {
+      "row": 5,
+      "when": "设备明确上报失败（解码 / 存储满 / 照片没了）",
+      "reason_group": ["asset_gone", "storage_full", "decode_failed", "unsupported"],
+      "copy_key_template": "not_shown.failed.{reason}",
+      "given": {
+        "last_command": {
+          "command_id": "c0000000-0000-4000-8000-000000000004",
+          "asset_id": "a0000000-0000-4000-8000-000000000002",
+          "created_at": "2026-12-13T10:00:00.000Z",
+          "acked_at": "2026-12-13T10:00:02.000Z",
+          "result": "failed",
+          "reason": "asset_gone",
+          "expired": false
+        },
+        "now_showing": {
+          "asset_id": "a0000000-0000-4000-8000-000000000001",
+          "since": "2026-12-13T09:00:00.000Z"
+        }
+      },
+      "expect": {
+        "state": "not_shown",
+        "copy_key": "not_shown.failed.asset_gone",
+        "retryable": true,
+        "counts_as_failure": true,
+        "tone": "warning"
+      }
+    },
+    {
+      "row": 6,
+      "when": "用户正在滑动相框（唯一产生 busy_watching 的场景）",
+      "given": {
+        "last_command": {
+          "command_id": "c0000000-0000-4000-8000-000000000005",
+          "asset_id": "a0000000-0000-4000-8000-000000000002",
+          "created_at": "2026-12-13T10:00:00.000Z",
+          "acked_at": "2026-12-13T10:00:01.000Z",
+          "result": "ignored",
+          "reason": "busy_watching",
+          "expired": false
+        },
+        "now_showing": {
+          "asset_id": "a0000000-0000-4000-8000-000000000001",
+          "since": "2026-12-13T09:00:00.000Z"
+        }
+      },
+      "expect": { "state": "browsing", "copy_key": "browsing", "retryable": true, "counts_as_failure": false, "tone": "neutral" }
+    },
+    {
+      "row": 7,
+      "when": "命令被一条更新的命令取代（固件 CMD_GATE_STALE）",
+      "given": {
+        "last_command": {
+          "command_id": "c0000000-0000-4000-8000-000000000006",
+          "asset_id": "a0000000-0000-4000-8000-000000000002",
+          "created_at": "2026-12-13T10:00:00.000Z",
+          "acked_at": "2026-12-13T10:00:01.000Z",
+          "result": "ignored",
+          "reason": "superseded",
+          "expired": false
+        },
+        "now_showing": {
+          "asset_id": "a0000000-0000-4000-8000-000000000001",
+          "since": "2026-12-13T09:00:00.000Z"
+        }
+      },
+      "expect": {
+        "state": "not_shown",
+        "copy_key": "not_shown.superseded",
+        "retryable": false,
+        "counts_as_failure": false,
+        "tone": "neutral"
+      }
+    },
+    {
+      "row": 8,
+      "when": "ignored 但固件没给原因（老固件 / Batch A 的常态）",
+      "given": {
+        "last_command": {
+          "command_id": "c0000000-0000-4000-8000-000000000007",
+          "asset_id": "a0000000-0000-4000-8000-000000000002",
+          "created_at": "2026-12-13T10:00:00.000Z",
+          "acked_at": "2026-12-13T10:00:01.000Z",
+          "result": "ignored",
+          "reason": null,
+          "expired": false
+        },
+        "now_showing": {
+          "asset_id": "a0000000-0000-4000-8000-000000000001",
+          "since": "2026-12-13T09:00:00.000Z"
+        }
+      },
+      "expect": {
+        "state": "not_shown",
+        "copy_key": "not_shown.ignored",
+        "retryable": true,
+        "counts_as_failure": false,
+        "tone": "neutral"
+      }
+    },
+    {
+      "row": 9,
+      "when": "晚到栅栏：now_showing 已是本张且 since >= 本条的 created_at",
+      "given": {
+        "last_command": {
+          "command_id": "c0000000-0000-4000-8000-000000000008",
+          "asset_id": "a0000000-0000-4000-8000-000000000002",
+          "created_at": "2026-12-13T10:00:00.000Z",
+          "acked_at": null,
+          "result": null,
+          "reason": null,
+          "expired": false
+        },
+        "now_showing": {
+          "asset_id": "a0000000-0000-4000-8000-000000000002",
+          "since": "2026-12-13T10:00:04.000Z"
+        }
+      },
+      "expect": { "state": "shown", "copy_key": "shown", "retryable": false, "counts_as_failure": false }
+    }
+  ],
+  "precedence": [
+    "row 1 先判：last_command 为 null 时一律 not_sent（不猜）",
+    "row 2 直判：result === 'displayed' → shown",
+    "row 9 是**收敛优先**：now_showing.asset_id === self.asset_id 且 since >= self.created_at → shown，优先于 row 3/4 的 accepted / not_shown.expired（晚到 ack 必须收敛，不能停在已受理）",
+    "其余按 result + reason 判定，reason=null 时走兜底文案"
+  ]
+}

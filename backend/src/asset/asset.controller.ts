@@ -9,7 +9,7 @@ import {
   Req,
   UseGuards
 } from '@nestjs/common'
-import { CtxRequest, DeviceGuard, SessionGuard, ctxOf } from '../common/auth'
+import { CtxRequest, DeviceGuard, MemberGuard, SessionGuard, ctxOf } from '../common/auth'
 import { asObject, badRequest, notFound, optString, reqString } from '../common/http'
 import { Layer, isLayer } from '../common/storage'
 import { AssetService } from './asset.service'
@@ -29,7 +29,7 @@ export class AssetController {
 
   /** 资产列表（游标，不用 offset） */
   @Get()
-  @UseGuards(SessionGuard)
+  @UseGuards(SessionGuard, MemberGuard)
   list(@Req() req: CtxRequest, @Query('limit') limit?: string, @Query('cursor') cursor?: string) {
     const n = limit === undefined ? 20 : Number(limit)
     if (!Number.isInteger(n) || n <= 0 || n > 50) throw badRequest('INVALID_ARGUMENT', 'limit 必须是 1..50')
@@ -37,14 +37,14 @@ export class AssetController {
   }
 
   @Delete(':assetId')
-  @UseGuards(SessionGuard)
+  @UseGuards(SessionGuard, MemberGuard)
   remove(@Req() req: CtxRequest, @Param('assetId') assetId: string) {
     return this.assets.remove(ctxOf(req).householdId, assetId)
   }
 
   /** 三层 PUT 完成后回填 etags；服务端按对象实况校验。可选 caption/tags 一并落 search_text */
   @Post(':assetId/confirm')
-  @UseGuards(SessionGuard)
+  @UseGuards(SessionGuard, MemberGuard)
   confirm(@Req() req: CtxRequest, @Param('assetId') assetId: string, @Body() body: unknown) {
     const b = asObject(body)
     const etags = asObject(b.etags, 'etags')
@@ -69,7 +69,7 @@ export class AssetController {
    * 漏传 / 传字符串都报 400，避免 undefined 被 SQL 写成 null 破坏 NOT NULL 契约。
    */
   @Post(':assetId/favorite')
-  @UseGuards(SessionGuard)
+  @UseGuards(SessionGuard, MemberGuard)
   favorite(@Req() req: CtxRequest, @Param('assetId') assetId: string, @Body() body: unknown) {
     const b = asObject(body)
     if (typeof b.favorite !== 'boolean') {
@@ -80,7 +80,7 @@ export class AssetController {
 
   /** 重排索引：failed/ready → queued，交 IndexerService 重跑（真模式用） */
   @Post(':assetId/reindex')
-  @UseGuards(SessionGuard)
+  @UseGuards(SessionGuard, MemberGuard)
   reindex(@Req() req: CtxRequest, @Param('assetId') assetId: string) {
     return this.assets.reindex(ctxOf(req).householdId, assetId)
   }

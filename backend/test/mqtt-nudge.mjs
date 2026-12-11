@@ -101,6 +101,9 @@ test('2. broker 不可用：publish 只 warn 不抛；display 仍然返回 202 �
       if (sql.includes('SELECT id FROM assets')) return [{ id: 'asset-1' }]
       if (sql.includes('FROM pending_commands')) return []
       if (sql.includes('UPDATE devices SET cmd_generation')) return [{ cmd_generation: '1' }]
+      // V1.8 起 display 的返回值带服务端受理时刻 created_at（晚到 ack 的时间栅栏），
+      // 假 DB 必须把 INSERT ... RETURNING 的那一行还回去，否则这里会 TypeError。
+      if (sql.includes('INSERT INTO pending_commands')) return [{ created_at: new Date() }]
       return []
     }
     const command = new CommandService({ tx: async (fn) => fn(q) }, {}, service)
@@ -193,7 +196,8 @@ test('5. duplicate 分支同样发 nudge（旧 nudge 可能丢了，重发幂等
           id: 'cmd-1',
           generation: '3',
           payload: { asset_ids: ['asset-1'], display_policy: 'single' },
-          expires_at: new Date(Date.now() + 60_000).toISOString()
+          expires_at: new Date(Date.now() + 60_000).toISOString(),
+          created_at: new Date().toISOString()
         }
       ]
     }

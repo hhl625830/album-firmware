@@ -5,11 +5,11 @@
  * 不提供自动删除/批量删除入口；用户确认删除复用既有 DELETE /v1/assets/{id}。
  */
 import { Controller, Get, Req, UseGuards } from '@nestjs/common'
-import { CtxRequest, SessionGuard, ctxOf } from '../common/auth'
+import { CtxRequest, MemberGuard, SessionGuard, ctxOf } from '../common/auth'
 import { DedupService } from './dedup.service'
 
 @Controller('v1/assets')
-@UseGuards(SessionGuard)
+@UseGuards(SessionGuard, MemberGuard)
 export class DedupController {
   constructor(private readonly dedup: DedupService) {}
 

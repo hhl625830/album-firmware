@@ -1,5 +1,5 @@
 import { Body, Controller, HttpCode, Param, Post, Put, Req, UseGuards } from '@nestjs/common'
-import { CtxRequest, DeviceGuard, SessionGuard, ctxOf } from '../common/auth'
+import { CtxRequest, DeviceGuard, MemberGuard, SessionGuard, ctxOf } from '../common/auth'
 import { asObject, badRequest, optString, reqString, reqUuid, requestIp } from '../common/http'
 import { DeviceService } from './device.service'
 
@@ -15,7 +15,7 @@ export class DeviceController {
 
   /** 小程序生成 6 位配对码（家庭侧） */
   @Post('claim-code')
-  @UseGuards(SessionGuard)
+  @UseGuards(SessionGuard, MemberGuard)
   claimCode(@Req() req: CtxRequest) {
     return this.devices.createClaimCode(ctxOf(req).householdId)
   }
@@ -46,7 +46,7 @@ export class DeviceController {
    */
   @Post('bind-by-qr')
   @HttpCode(200)
-  @UseGuards(SessionGuard)
+  @UseGuards(SessionGuard, MemberGuard)
   bindByQr(@Req() req: CtxRequest, @Body() body: unknown) {
     const b = asObject(body)
     return this.devices.bindByQr(
@@ -100,7 +100,7 @@ export class DeviceController {
    */
   @Put(':deviceId')
   @HttpCode(200)
-  @UseGuards(SessionGuard)
+  @UseGuards(SessionGuard, MemberGuard)
   rename(@Req() req: CtxRequest, @Param('deviceId') deviceId: string, @Body() body: unknown) {
     if (!UUID_RE.test(deviceId)) throw badRequest('INVALID_ARGUMENT', 'deviceId 必须是 uuid')
     const b = asObject(body)
@@ -114,7 +114,7 @@ export class DeviceController {
   /** 解除绑定（小程序侧） */
   @Post(':deviceId/unbind')
   @HttpCode(200)
-  @UseGuards(SessionGuard)
+  @UseGuards(SessionGuard, MemberGuard)
   unbind(@Req() req: CtxRequest, @Param('deviceId') deviceId: string) {
     return this.devices.unbind(ctxOf(req).householdId, deviceId)
   }

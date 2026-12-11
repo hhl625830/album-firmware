@@ -1,0 +1,165 @@
+%% V1.7 归属与终态 — 类图（数据模型 + 服务）
+%% 对应文档：docs/architecture/V1.7-世界级交付-增量设计与任务分解.md
+%% 约定：▲ = 本设计新增；● = 既有（不改语义）；△ = 既有但本设计修正
+
+classDiagram
+    class User {
+        ●uuid id
+        ●text openid
+        ●text unionid
+        ●timestamptz created_at
+    }
+
+    class Household {
+        ●uuid id
+        ●text name
+        ●timestamptz created_at
+        ▲timestamptz dissolved_at
+        ●boolean place_index_enabled
+        ▲bigint place_index_epoch
+        ●timestamptz place_index_updated_at
+        ●uuid place_index_updated_by
+        ●timestamptz place_index_cleared_at
+    }
+
+    class Member {
+        ●uuid id
+        ●uuid household_id
+        ●uuid user_id
+        ●text role "owner|member"
+        ●timestamptz created_at
+        ▲timestamptz left_at
+        ▲uuid removed_by_user_id
+        ▲text display_name
+        ▲timestamptz updated_at
+        +UNIQUE(household_id,user_id)
+        +UNIQUE(household_id) WHERE role=owner AND left_at IS NULL
+        +UNIQUE(user_id) WHERE left_at IS NULL
+    }
+
+    class MemberInvite {
+        ▲text code PK "6 位"
+        ▲uuid household_id
+        ▲timestamptz expires_at "now+24h"
+        ▲timestamptz used_at
+        ▲timestamptz created_at
+        ▲uuid created_by_user_id
+    }
+
+    class Device {
+        ●uuid id
+        ●uuid household_id
+        ●text sn
+        ●text name
+        ●text fw
+        ●bigint cmd_generation
+        ●bigint acked_generation
+        ●timestamptz bound_at
+        ●timestamptz unbound_at
+        ●jsonb prefs
+        ●timestamptz last_seen_at
+    }
+
+    class Asset {
+        ●uuid id
+        ●uuid household_id
+        ●text content_sha256
+        ●jsonb layers
+        ●timestamptz captured_at
+        ●smallint captured_at_offset_min
+        ●text upload_status
+        ●text index_status
+        ●text place_name
+        ●text place_city
+        ●text place_district
+        ●text place_source
+        ▲bigint place_epoch
+        ▲uuid uploaded_by_user_id "仅溯源, 不参与授权"
+        ●timestamptz deleted_at
+    }
+
+    class PendingCommand {
+        ●uuid id
+        ●uuid household_id
+        ●uuid device_id
+        ●text type "show_assets|purge_all"
+        ●jsonb payload
+        ●bigint generation
+        ●timestamptz expires_at
+        ●timestamptz delivered_at
+        ●timestamptz acked_at
+        △text execution_result "displayed|failed|ignored"
+        ▲text execution_result_reason "busy_watching|superseded|..."
+    }
+
+    class MemberService {
+        ▲invite(householdId, actor): InviteOut
+        ▲accept(userId, code, displayName): SessionOut
+        ▲listMembers(householdId): MemberView[]
+        ▲remove(householdId, actor, targetUserId): void
+        ▲leave(householdId, userId): void
+        ▲transferOwner(householdId, actor, targetUserId): void
+        ▲dissolve(householdId, actor): void
+        -assertOwner(actor): void
+        -assertCapacityForUpdate(q, householdId): void
+    }
+
+    class MemberGuard {
+        ▲canActivate(req): boolean "每请求查 members 活跃行"
+    }
+
+    class HouseholdService {
+        ●summary(householdId): HouseholdSummary
+        △nowShowing(householdId, deviceIds) "WHERE 只留 displayed"
+        △lastCommands(householdId, deviceIds) "含 reason / expired"
+    }
+
+    class PlaceIndexPolicy {
+        ▲resolveIndexPolicy(q, householdId): {enabled, epoch}
+    }
+
+    class PrivacyService {
+        ▲get(householdId): PrivacyView
+        ▲setEnabled(householdId, actor, enabled, clientEpoch?): {privacy, cleared}
+    }
+
+    class UploadService {
+        ●createTickets(householdId, input): TicketsOut
+        △写入闸 place: CASE WHEN w.ok ... + place_ignored
+    }
+
+    class CommandService {
+        △pending(deviceId, householdId) "补 household_id 过滤"
+        △ack(deviceId, householdId, commandId, result, reason?)
+        ▲voidPendingForHousehold(householdId): number
+    }
+
+    class DeviceService {
+        △unbind(...) "事务内作废 pending"
+        △claim(...) "改写户 + 写 purge_all"
+    }
+
+    class EvalSearch {
+        ▲eval_search.mjs --mode=replay|live
+        ▲EXPECTED_QUERYSET_SHA256 常量锁
+        ▲exit 0|1|2
+    }
+
+    User "1" --> "0..*" Member : 身份
+    Household "1" --> "0..*" Member : 成员(活跃=left_at IS NULL)
+    Household "1" --> "0..*" MemberInvite : 邀请
+    Household "1" --> "0..*" Device : 设备属户不属人
+    Household "1" --> "0..*" Asset : 照片属户, 不随人走
+    User "1" --> "0..*" Asset : uploaded_by_user_id(仅溯源)
+    Device "1" --> "0..*" PendingCommand : 命令队列
+
+    MemberService ..> MemberGuard : 共用同一判据
+    MemberService ..> Member : 软删/再入
+    HouseholdService ..> PendingCommand : 两视角(now_showing/last_command)
+    PrivacyService ..> PlaceIndexPolicy : 唯一入口
+    PrivacyService ..> Asset : 幂等清空 place_*
+    UploadService ..> PlaceIndexPolicy : 写入闸
+    UploadService ..> Asset : 写 place + uploaded_by
+    CommandService ..> PendingCommand : ack 落 reason
+    DeviceService ..> CommandService : unbind 作废 / claim 写 purge_all
+    EvalSearch ..> PlaceIndexPolicy : 关闭时 place 不参与

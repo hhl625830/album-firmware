@@ -1,5 +1,5 @@
 import { Body, Controller, Post, Req, UseGuards } from '@nestjs/common'
-import { CtxRequest, SessionGuard, ctxOf } from '../common/auth'
+import { CtxRequest, MemberGuard, SessionGuard, ctxOf } from '../common/auth'
 import { asObject, badRequest, optString, reqString } from '../common/http'
 import { Layer, isLayer } from '../common/storage'
 import { UploadService } from './upload.service'
@@ -19,7 +19,7 @@ function parseLayers(raw: unknown): { layer: Layer; width: number; height: numbe
 }
 
 @Controller('v1/uploads')
-@UseGuards(SessionGuard)
+@UseGuards(SessionGuard, MemberGuard)
 export class UploadController {
   constructor(private readonly uploads: UploadService) {}
 
@@ -30,17 +30,23 @@ export class UploadController {
     if (!Number.isFinite(bytes) || bytes <= 0 || bytes > 64 * 1024 * 1024) {
       throw badRequest('INVALID_ARGUMENT', 'bytes 不合法')
     }
-    return this.uploads.createTickets(ctxOf(req).householdId, {
-      filename: optString(b, 'filename', 255),
-      content_sha256: reqString(b, 'content_sha256', 64),
-      bytes,
-      captured_at: optString(b, 'captured_at', 40),
-      layers: parseLayers(b.layers),
-      // A02 可选元数据：不传就不加键/不写列，既有票据请求体逐字节不变
-      media_type: optString(b, 'media_type', 80),
-      perceptual_hash: optString(b, 'perceptual_hash', 16),
-      // V1.6：可选粗地名；checkPlace 会拒绝任何经纬度字段
-      place: b.place
-    })
+    const ctx = ctxOf(req)
+    return this.uploads.createTickets(
+      ctx.householdId,
+      {
+        filename: optString(b, 'filename', 255),
+        content_sha256: reqString(b, 'content_sha256', 64),
+        bytes,
+        captured_at: optString(b, 'captured_at', 40),
+        layers: parseLayers(b.layers),
+        // A02 可选元数据：不传就不加键/不写列，既有票据请求体逐字节不变
+        media_type: optString(b, 'media_type', 80),
+        perceptual_hash: optString(b, 'perceptual_hash', 16),
+        // V1.6：可选粗地名；checkPlace 会拒绝任何经纬度字段
+        place: b.place
+      },
+      // 上传者：只来自会话令牌，仅溯源用（永不参与授权，规则 R3）
+      ctx.userId ?? null
+    )
   }
 }

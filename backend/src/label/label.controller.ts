@@ -5,7 +5,7 @@
  * 运维看到的是状态与计数，不是家庭的私事内容。
  */
 import { Controller, Get, Logger, Param, Post, Req, UseGuards } from '@nestjs/common'
-import { CtxRequest, SessionGuard, ctxOf } from '../common/auth'
+import { CtxRequest, MemberGuard, SessionGuard, ctxOf } from '../common/auth'
 import { conflict, notFound } from '../common/http'
 import { LabelJobService } from './label-job.service'
 
@@ -16,7 +16,7 @@ export class LabelController {
   constructor(private readonly jobs: LabelJobService) {}
 
   @Get(':assetId/label-job')
-  @UseGuards(SessionGuard)
+  @UseGuards(SessionGuard, MemberGuard)
   async status(@Req() req: CtxRequest, @Param('assetId') assetId: string) {
     const view = await this.jobs.statusOf(assetId, ctxOf(req).householdId)
     if (!view) throw notFound('LABEL_JOB_NOT_FOUND', '打标任务不存在')
@@ -24,7 +24,7 @@ export class LabelController {
   }
 
   @Post(':assetId/label-job/retry')
-  @UseGuards(SessionGuard)
+  @UseGuards(SessionGuard, MemberGuard)
   async retry(@Req() req: CtxRequest, @Param('assetId') assetId: string) {
     const view = await this.jobs.retry(assetId, ctxOf(req).householdId)
     if (!view) throw conflict('LABEL_JOB_NOT_RETRYABLE', '只有 failed 状态的任务可以重试')
