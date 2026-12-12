@@ -185,8 +185,10 @@ export class HouseholdService {
    * 与 `nowShowing` 同时发起、共用同一批 IO，但**绝不合并成一个字段** ——
    * 一个字段无法同时表达"屏上是什么"和"我的命令结束了没有"。
    *
-   * `ORDER BY device_id, created_at DESC, id DESC`：同毫秒两条命令时，
-   * 只按 created_at 排序是非确定的（库可以任选一条），补 id 让"最近一条"有唯一定义。
+   * `ORDER BY device_id, created_at DESC, generation DESC, id DESC`：同毫秒两条命令时，
+   * 只按 created_at 排序是非确定的（库可以任选一条）。generation 是设备内严格递增的，
+   * 用它兜底才能保证 202 刚受理的新命令立刻成为 last_command（result:null）——
+   * 否则小程序 display-state.js:82 会把上一条 displayed 误判成"本次已上屏"。
    *
    * 限定 household_id 是硬要求（跨户安全），device_id 又都在本户设备列表内，双保险。
    */
@@ -200,7 +202,7 @@ export class HouseholdService {
               execution_result, execution_result_reason
          FROM pending_commands
         WHERE device_id = ANY($1::uuid[]) AND household_id = $2 AND type = 'show_assets'
-        ORDER BY device_id, created_at DESC, id DESC`,
+        ORDER BY device_id, created_at DESC, generation DESC, id DESC`,
       [deviceIds, householdId]
     )
 
