@@ -349,10 +349,19 @@ export class CommandService {
 
       const latest = (
         await q<{ id: string; generation: string; payload: any; expires_at: Date; created_at: Date }>(
+          /*
+           * `AND household_id = $2` 是**纵深防御**，不是修漏洞：
+           * 上面那句 `SELECT ... FROM devices WHERE id=$1 AND household_id=$2` 已经挡住了
+           * 跨户 device_id，所以这条查询在今天不可利用（改前改后行为一样）。
+           * 但 `pending()` / `nowShowing()` / `lastCommands()` 三处都带 household_id，
+           * 唯独这里不带 —— 一个"哪几句带了户号"要靠记忆的代码库，迟早有一句会漏。
+           * 判据统一成"凡查 pending_commands 必带 household_id"，就不需要记忆了。
+           */
           `SELECT id, generation, payload, expires_at, created_at FROM pending_commands
-            WHERE device_id = $1 AND acked_at IS NULL AND expires_at > now()
+            WHERE device_id = $1 AND household_id = $2
+              AND acked_at IS NULL AND expires_at > now()
             ORDER BY generation DESC LIMIT 1`,
-          [deviceId]
+          [deviceId, householdId]
         )
       )[0]
 

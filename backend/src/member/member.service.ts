@@ -16,7 +16,7 @@
  * 邀请码为什么单独一张表：`claim_codes` 的消费主体是**设备 SN**（`claimed_sn`），
  * 拿它承载「码 → 人」等于开一条"用家庭成员码抢设备"的串户入口。
  */
-import { Injectable } from '@nestjs/common'
+import { Injectable, Logger } from '@nestjs/common'
 import { randomInt, randomUUID } from 'node:crypto'
 import type { QueryFn } from '../common/db'
 import { Db } from '../common/db'
@@ -61,17 +61,41 @@ function isInviteGuessFailure(e: unknown): boolean {
 class InviteThrottle {
   private readonly perIp = new FixedWindowLimiter(INVITE_MAX_FAILS, INVITE_WINDOW_S * 1000)
   private readonly global = new FixedWindowLimiter(INVITE_GLOBAL_FAILS, INVITE_GLOBAL_WINDOW_S * 1000)
+  private readonly logger = new Logger('member.invite')
 
   begin(ip: string): void {
     const g = this.global.take('*')
     if (!g.allowed) {
+      this.warnLimited('global', ip, g.retryAfterS, this.global.peek('*'), INVITE_GLOBAL_WINDOW_S)
       throw tooMany('JOIN_RATE_LIMITED', '加入请求过于频繁，请稍后再试', g.retryAfterS)
     }
     const s = this.perIp.take(ip)
     if (!s.allowed) {
       this.global.refund('*')
+      this.warnLimited('per_ip', ip, s.retryAfterS, this.perIp.peek(ip), INVITE_WINDOW_S)
       throw tooMany('JOIN_RATE_LIMITED', `邀请码错误次数过多，请 ${s.retryAfterS} 秒后再试`, s.retryAfterS)
     }
+  }
+
+  /**
+   * 限流命中必须留下一条**专属 WARN**，不能只靠 http.access 的 429 行。
+   *
+   * 为什么非要有：访问日志只是一行状态码，运维看到 429 时回答不了三个问题 ——
+   * 是被单 IP 还是全局挡的、还有几秒解封、这个人窗口内已经错了几次。
+   * 而"邀请码被猜"是**安全事件**，安全事件不能只以 INFO 级别出现在访问日志里。
+   * 字段固定，便于日志检索与告警规则直接按 `invite_join_rate_limited` 抓。
+   */
+  private warnLimited(
+    reason: 'global' | 'per_ip',
+    ip: string,
+    retryAfterS: number,
+    fails: { count: number; limit: number; resetInS: number },
+    windowS: number
+  ): void {
+    this.logger.warn(
+      `invite_join_rate_limited ip=${ip || 'unknown'} reason=${reason} retry_after_s=${retryAfterS} ` +
+        `fails_in_window=${fails.count} fails_limit=${fails.limit} window_s=${windowS} reset_in_s=${fails.resetInS}`
+    )
   }
 
   /** guilty=true：这次是一次猜错，额度就此消耗；false：把占位退掉 */

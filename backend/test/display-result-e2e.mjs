@@ -13,7 +13,7 @@
  *     并用契约里的 deriveDisplayState 复跑每行（客户端单测读同一份文件）；
  *   - ack 的 `reason` 未知值不让请求失败，只落 NULL（规则 R-5）。
  *
- * 输出：每条越权/异常尝试打印 `REDTEAM <method> <path> <status> <verdict>`
+ * 输出：每条越权/异常尝试打印 `REDTEAM <case_id> <method> <path> <status> <verdict>`
  * 供 infra/ci/gate_cross_household.sh 汇总（G-1）。
  */
 import { spawn } from 'node:child_process'
@@ -41,8 +41,8 @@ function ok(cond, name, extra) {
   }
 }
 const eq = (a, b, name) => ok(JSON.stringify(a) === JSON.stringify(b), name, { got: a, want: b })
-function redteam(method, p, status, verdict) {
-  console.log(`REDTEAM ${method} ${p} ${status} ${verdict}`)
+function redteam(id, method, p, status, verdict) {
+  console.log(`REDTEAM ${id} ${method} ${p} ${status} ${verdict}`)
 }
 
 let BASE = ''
@@ -422,16 +422,36 @@ async function run() {
     const other = await api('/v1/auth/wechat/login', { method: 'POST', body: { code: 'display-other' } })
     const otherMe = await api('/v1/households/me', { token: other.body.token })
     eq(otherMe.body.devices.length, 0, '9.1 另一户看不到本户设备')
+    /*
+     * 跨户 device_id 伪造 —— `display()` 的**每一句** SQL 都必须带 household_id
+     * （V1.7 加固：重复判定那条查询原先漏了，见 command.service.ts 的注释）。
+     * 外部可观测的判据是三条：404、队列不变、上屏状态不变。
+     */
+    const beforeSteal = await me()
     const steal = await api(`/v1/devices/${deviceId}/display`, {
       method: 'POST',
       token: other.body.token,
       body: { asset_id: assetA }
     })
-    eq(steal.status, 404, '9.2 别户不能给本户设备下发命令')
-    redteam('POST', `/v1/devices/${deviceId}/display`, steal.status, 'DENY(跨户下发)')
+    eq(steal.status, 404, '9.2 别户不能给本户设备下发命令（跨户 device_id → 0 命中）')
+    eq(steal.body.code, 'DEVICE_NOT_FOUND', '9.2a 错误码不泄露「设备存在但不属于你」')
+    redteam('display_foreign_device', 'POST', `/v1/devices/${deviceId}/display`, steal.status, 'DENY(跨户下发)')
+    const afterSteal = await me()
+    eq(
+      afterSteal.last_command.command_id,
+      beforeSteal.last_command.command_id,
+      '9.2b 跨户尝试没有产生新命令（本户队列未被改写）'
+    )
+    eq(afterSteal.now_showing.asset_id, beforeSteal.now_showing.asset_id, '9.2c 上屏状态未被改写')
+    const forged = await api('/v1/devices/00000000-0000-4000-8000-000000000000/display', {
+      method: 'POST',
+      token,
+      body: { asset_id: assetA }
+    })
+    eq(forged.status, 404, '9.2d 伪造一个不存在的 device_id → 404')
     const stealAsset = await api(`/v1/assets/${assetA}/download-url?layer=L1`, { device: other.body.token })
     ok(stealAsset.status < 500, '9.3 用会话令牌调设备接口不会 500')
-    redteam('GET', `/v1/assets/${assetA}/download-url`, stealAsset.status, 'DENY(令牌类型)')
+    redteam('download_device_route_with_session', 'GET', `/v1/assets/${assetA}/download-url`, stealAsset.status, 'DENY(令牌类型)')
   } finally {
     server.kill('SIGTERM')
     await new Promise((r) => setTimeout(r, 400))

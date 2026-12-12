@@ -57,6 +57,17 @@ export class FixedWindowLimiter {
     this.buckets.clear()
   }
 
+  /**
+   * 只读快照（不占位、不退还）。用于限流告警里写「窗口内已经用掉几次额度」——
+   * 没有它，运维看到一条 429 只知道"被挡了"，不知道"离解封还差几秒、之前错了几次"。
+   * 桶不存在（从未请求 / 窗口已过）时返回 count=0、resetAt=0。
+   */
+  peek(key: string, now: number = Date.now()): { count: number; limit: number; resetInS: number } {
+    const b = this.buckets.get(key)
+    if (!b || now >= b.resetAt) return { count: 0, limit: this.limit, resetInS: 0 }
+    return { count: b.count, limit: this.limit, resetInS: Math.max(1, Math.ceil((b.resetAt - now) / 1000)) }
+  }
+
   get size(): number {
     return this.buckets.size
   }

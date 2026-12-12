@@ -45,8 +45,8 @@ function ok(cond, name, extra) {
   }
 }
 const eq = (a, b, name) => ok(JSON.stringify(a) === JSON.stringify(b), name, { got: a, want: b })
-function redteam(method, p, status, verdict) {
-  console.log(`REDTEAM ${method} ${p} ${status} ${verdict}`)
+function redteam(id, method, p, status, verdict) {
+  console.log(`REDTEAM ${id} ${method} ${p} ${status} ${verdict}`)
 }
 
 async function api(p, opts = {}) {
@@ -153,7 +153,7 @@ async function run() {
   })
   eq(hijack.status, 409, '2.2 跨户未解绑的 SN 被拒')
   eq(hijack.body.code, 'DEVICE_BOUND_TO_OTHER_HOUSEHOLD', '2.3 错误码指明被绑他户')
-  redteam('POST', '/v1/devices/claim', hijack.status, 'DENY(跨户夺机)')
+  redteam('claim_other_household', 'POST', '/v1/devices/claim', hijack.status, 'DENY(跨户夺机)')
 
   /* 受害者侧不能被改动：归属仍在 A，原 secret 仍能换令牌，B 户看不到设备 */
   const hhA = await api('/v1/households/me', { token: loginA.body.token })
@@ -248,7 +248,7 @@ async function run() {
     body: { asset_id: ticket.body.asset_id }
   })
   eq(dispB.status, 404, '5.5 新户不能用旧户的 asset_id 下发（照片属户不属人）')
-  redteam('POST', `/v1/devices/${deviceId}/display`, dispB.status, 'DENY(跨户资产)')
+  redteam('display_foreign_asset', 'POST', `/v1/devices/${deviceId}/display`, dispB.status, 'DENY(跨户资产)')
 }
 
 /**

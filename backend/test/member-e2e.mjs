@@ -15,7 +15,7 @@
  * 是这条承诺的唯一真实执行点，所以这里必须有一条"移除后再登录"的断言。
  *
  * 输出约定：每条越权/跨户尝试除 PASS/FAIL 外还打印一行
- *   `REDTEAM <method> <path> <status> <verdict>`
+ *   `REDTEAM <case_id> <method> <path> <status> <verdict>`
  * 供 infra/ci/gate_cross_household.sh 逐条列出「路径 + 响应码 + 判定」（G-1）。
  */
 import { spawn } from 'node:child_process'
@@ -44,8 +44,8 @@ function ok(cond, name, extra) {
 const eq = (a, b, name) => ok(JSON.stringify(a) === JSON.stringify(b), name, { got: a, want: b })
 
 /** 越权尝试的结构化留痕（G-1 门禁逐条打印用，不是给人看的 PASS 行） */
-function redteam(method, p, status, verdict) {
-  console.log(`REDTEAM ${method} ${p} ${status} ${verdict}`)
+function redteam(id, method, p, status, verdict) {
+  console.log(`REDTEAM ${id} ${method} ${p} ${status} ${verdict}`)
 }
 
 let BASE = ''
@@ -172,7 +172,7 @@ async function runMain() {
     eq(cross.status, 400, '3.3 跨户加入被拒（不是 500 唯一约束）')
     eq(cross.body.code, 'MEMBER_IN_OTHER_HOUSEHOLD', '3.4 错误码指明「已在其他家庭」')
     ok(/其他家庭/.test(String(cross.body.message)), '3.5 给出中文原因', cross.body.message)
-    redteam('POST', '/v1/members/join', cross.status, 'DENY(跨户)')
+    redteam('join_cross_household', 'POST', '/v1/members/join', cross.status, 'DENY(跨户)')
 
     const codeBad = await api('/v1/members/join', {
       method: 'POST',
@@ -181,7 +181,7 @@ async function runMain() {
     })
     eq(codeBad.status, 400, '3.6 不存在但格式合法的码 → 400')
     eq(codeBad.body.code, 'INVITE_CODE_INVALID', '3.7 错误码区分「码不对」')
-    redteam('POST', '/v1/members/join', codeBad.status, 'DENY(码不存在)')
+    redteam('join_code_not_found', 'POST', '/v1/members/join', codeBad.status, 'DENY(码不存在)')
 
     const codeFmt = await api('/v1/members/join', {
       method: 'POST',
@@ -189,14 +189,14 @@ async function runMain() {
       body: { code: 'abc123' }
     })
     eq(codeFmt.status, 400, '3.8 非数字码 → 400')
-    redteam('POST', '/v1/members/join', codeFmt.status, 'DENY(格式)')
+    redteam('join_code_format', 'POST', '/v1/members/join', codeFmt.status, 'DENY(格式)')
 
     /* ---------- 4. 退出自己的户 → 加入 A 户（§5.1 第 1 行） ---------- */
     console.log('\n4. B 退出自己的户后加入 A 户')
     const bLeave = await api('/v1/members/leave', { method: 'POST', token: b.body.token, body: {} })
     eq(bLeave.status, 409, '4.1 户主不能直接退出（R7：禁止无主 household）')
     eq(bLeave.body.code, 'OWNER_CANNOT_LEAVE', '4.2 错误码指明要先转移或解散')
-    redteam('POST', '/v1/members/leave', bLeave.status, 'DENY(户主退出)')
+    redteam('owner_leave', 'POST', '/v1/members/leave', bLeave.status, 'DENY(户主退出)')
 
     const bDis = await api('/v1/members/dissolve', { method: 'POST', token: b.body.token, body: {} })
     eq(bDis.status, 200, '4.3 户主解散自己的一人户成功')
@@ -204,7 +204,7 @@ async function runMain() {
     eq(bDis.body.assets_deleted, 0, '4.5 没有资产可删')
     const bDis2 = await api('/v1/members/dissolve', { method: 'POST', token: b.body.token, body: {} })
     eq(bDis2.status, 401, '4.6 解散后同一令牌立即失效（MemberGuard）')
-    redteam('POST', '/v1/members/dissolve', bDis2.status, 'DENY(已解散)')
+    redteam('dissolve_after_dissolved', 'POST', '/v1/members/dissolve', bDis2.status, 'DENY(已解散)')
 
     const bJoin = await api('/v1/members/join', {
       method: 'POST',
@@ -225,7 +225,7 @@ async function runMain() {
     })
     eq(bJoinAgain.status, 400, '4.11 邀请码一次性：复用被拒（§5.1 第 8 行）')
     eq(bJoinAgain.body.code, 'INVITE_CODE_USED', '4.12 错误码区分「已使用」')
-    redteam('POST', '/v1/members/join', bJoinAgain.status, 'DENY(码复用)')
+    redteam('join_code_reused', 'POST', '/v1/members/join', bJoinAgain.status, 'DENY(码复用)')
 
     const codeA2 = (await api('/v1/members/invites', { method: 'POST', token: T, body: {} })).body.code
     const bAgain2 = await api('/v1/members/join', {
@@ -242,11 +242,11 @@ async function runMain() {
     const bInv = await api('/v1/members/invites', { method: 'POST', token: TB, body: {} })
     eq(bInv.status, 403, '5.1 非户主不能生成邀请码')
     eq(bInv.body.code, 'OWNER_ONLY', '5.2 错误码 OWNER_ONLY')
-    redteam('POST', '/v1/members/invites', bInv.status, 'DENY(非户主)')
+    redteam('invite_by_member', 'POST', '/v1/members/invites', bInv.status, 'DENY(非户主)')
 
     const bRemove = await api(`/v1/members/${ownerId}`, { method: 'DELETE', token: TB })
     eq(bRemove.status, 403, '5.3 非户主不能移除成员')
-    redteam('DELETE', `/v1/members/${ownerId}`, bRemove.status, 'DENY(非户主)')
+    redteam('remove_by_member', 'DELETE', `/v1/members/${ownerId}`, bRemove.status, 'DENY(非户主)')
 
     const bTransfer = await api('/v1/members/owner', {
       method: 'POST',
@@ -254,16 +254,16 @@ async function runMain() {
       body: { user_id: bId }
     })
     eq(bTransfer.status, 403, '5.4 非户主不能转移户主')
-    redteam('POST', '/v1/members/owner', bTransfer.status, 'DENY(非户主)')
+    redteam('transfer_by_member', 'POST', '/v1/members/owner', bTransfer.status, 'DENY(非户主)')
 
     const bDissolve = await api('/v1/members/dissolve', { method: 'POST', token: TB, body: {} })
     eq(bDissolve.status, 403, '5.5 非户主不能解散家庭')
-    redteam('POST', '/v1/members/dissolve', bDissolve.status, 'DENY(非户主)')
+    redteam('dissolve_by_member', 'POST', '/v1/members/dissolve', bDissolve.status, 'DENY(非户主)')
 
     const ownerSelfRemove = await api(`/v1/members/${ownerId}`, { method: 'DELETE', token: T })
     eq(ownerSelfRemove.status, 400, '5.6 户主不能移除自己')
     eq(ownerSelfRemove.body.code, 'CANNOT_REMOVE_SELF', '5.7 错误码明确')
-    redteam('DELETE', `/v1/members/${ownerId}`, ownerSelfRemove.status, 'DENY(移除自己)')
+    redteam('remove_self', 'DELETE', `/v1/members/${ownerId}`, ownerSelfRemove.status, 'DENY(移除自己)')
 
     /* ---------- 6. 谁传的（§5.1 第 3 行 + T25 溯源） ---------- */
     console.log('\n6. 上传者溯源')
@@ -332,12 +332,12 @@ async function runMain() {
     eq(j9join.status, 400, '7.4 第 9 人 100% 被拒（§5.1 第 7 行）')
     eq(j9join.body.code, 'MEMBER_LIMIT_REACHED', '7.5 错误码指明「已达上限」')
     ok(/8 人上限/.test(String(j9join.body.message)), '7.6 提示文案含「8 人上限」', j9join.body.message)
-    redteam('POST', '/v1/members/join', j9join.status, 'DENY(超上限)')
+    redteam('join_over_limit', 'POST', '/v1/members/join', j9join.status, 'DENY(超上限)')
 
     const invFull = await api('/v1/members/invites', { method: 'POST', token: T, body: {} })
     eq(invFull.status, 400, '7.7 满员后户主也生成不出邀请码')
     eq(invFull.body.code, 'MEMBER_LIMIT_REACHED', '7.8 同一错误码')
-    redteam('POST', '/v1/members/invites', invFull.status, 'DENY(超上限)')
+    redteam('invite_over_limit', 'POST', '/v1/members/invites', invFull.status, 'DENY(超上限)')
 
     /* ---------- 8. 移除 → 即时失效（§5.1 第 4 行，R-2） ---------- */
     console.log('\n8. 户主移除成员 → ≤3s 被拒')
@@ -353,16 +353,16 @@ async function runMain() {
     eq(afterRemove.status, 401, '8.4 移除后同一 token 下一请求立即 401')
     eq(afterRemove.body.code, 'MEMBER_REVOKED', '8.5 错误码 MEMBER_REVOKED')
     ok(elapsed <= 3000, '8.6 失效耗时 ≤3s（实测 ' + elapsed + 'ms）', elapsed)
-    redteam('GET', '/v1/assets', afterRemove.status, 'DENY(已移除)')
+    redteam('removed_assets', 'GET', '/v1/assets', afterRemove.status, 'DENY(已移除)')
 
-    for (const [p, m] of [
-      ['/v1/households/me', 'GET'],
-      ['/v1/members', 'GET'],
-      ['/v1/albums/templates', 'GET']
+    for (const [p, m, caseId] of [
+      ['/v1/households/me', 'GET', 'removed_household_me'],
+      ['/v1/members', 'GET', 'removed_members'],
+      ['/v1/albums/templates', 'GET', 'removed_albums']
     ]) {
       const r = await api(p, { method: m, token: TB })
       eq(r.status, 401, `8.7 ${m} ${p} 同样 401`)
-      redteam(m, p, r.status, 'DENY(已移除)')
+      redteam(caseId, m, p, r.status, 'DENY(已移除)')
     }
     const upAfter = await api('/v1/uploads/tickets', {
       method: 'POST',
@@ -378,7 +378,7 @@ async function runMain() {
       }
     })
     eq(upAfter.status, 401, '8.8 被移除者不能再上传')
-    redteam('POST', '/v1/uploads/tickets', upAfter.status, 'DENY(已移除)')
+    redteam('removed_upload', 'POST', '/v1/uploads/tickets', upAfter.status, 'DENY(已移除)')
 
     /* 移除不动资产：照片仍在（§5.1 第 4 行后半）+ 溯源仍在（§1.1 软删不删行） */
     const ownerList2 = await api('/v1/assets?limit=10', { token: T })
@@ -396,14 +396,14 @@ async function runMain() {
     const revived = await api('/v1/households/me', { token: bRelogin.body.token })
     eq(revived.status, 401, '9.5 用新令牌访问仍是 401（绝不复活）')
     eq(revived.body.code, 'MEMBER_REVOKED', '9.6 还是 MEMBER_REVOKED')
-    redteam('GET', '/v1/households/me', revived.status, 'DENY(复活尝试)')
+    redteam('revive_after_relogin', 'GET', '/v1/households/me', revived.status, 'DENY(复活尝试)')
 
     const refreshDead = await api('/v1/auth/refresh', {
       method: 'POST',
       body: { refresh_token: bRelogin.body.refresh_token }
     })
     eq(refreshDead.status, 401, '9.7 刷新令牌也换不出会话（refresh 同样查 left_at）')
-    redteam('POST', '/v1/auth/refresh', refreshDead.status, 'DENY(已移除)')
+    redteam('refresh_after_removal', 'POST', '/v1/auth/refresh', refreshDead.status, 'DENY(已移除)')
 
     /* ---------- 10. 户主转移（R4：一户恰一 owner） ---------- */
     console.log('\n10. 户主转移')
@@ -423,7 +423,7 @@ async function runMain() {
     eq(afterTr.body.member_count, 7, '10.6 人数未变（8 人里已移除过 B）')
     const oldOwnerRemove = await api(`/v1/members/${newOwnerId}`, { method: 'DELETE', token: T })
     eq(oldOwnerRemove.status, 403, '10.7 被降级后立即失去户主权限')
-    redteam('DELETE', `/v1/members/${newOwnerId}`, oldOwnerRemove.status, 'DENY(非户主)')
+    redteam('remove_by_demoted', 'DELETE', `/v1/members/${newOwnerId}`, oldOwnerRemove.status, 'DENY(非户主)')
     const oldOwnerLeave = await api('/v1/members/leave', { method: 'POST', token: T, body: {} })
     eq(oldOwnerLeave.status, 200, '10.8 非户主现在可以自己退出')
 
@@ -434,7 +434,7 @@ async function runMain() {
     eq(dis.body.members_left, 6, '11.2 6 个活跃成员全部 left_at（8 人 - 移除的 B - 退出的旧户主）')
     const gone = await api('/v1/households/me', { token: joiners[1].token })
     eq(gone.status, 401, '11.3 解散后成员令牌立即失效')
-    redteam('GET', '/v1/households/me', gone.status, 'DENY(已解散)')
+    redteam('dissolved_household_me', 'GET', '/v1/households/me', gone.status, 'DENY(已解散)')
   } finally {
     await stopServer(server)
   }
@@ -467,7 +467,7 @@ async function runExpiry() {
     eq(expired.status, 400, '12.2 过期邀请码 100% 失效')
     eq(expired.body.code, 'INVITE_CODE_EXPIRED', '12.3 错误码区分「已过期」')
     ok(/24 小时/.test(String(expired.body.message)), '12.4 中文提示指向 24 小时有效期', expired.body.message)
-    redteam('POST', '/v1/members/join', expired.status, 'DENY(码过期)')
+    redteam('join_code_expired', 'POST', '/v1/members/join', expired.status, 'DENY(码过期)')
   } finally {
     await stopServer(server)
   }
