@@ -189,8 +189,18 @@ typedef enum {
 typedef enum {
     OTA_SIG_AVAILABLE = 0, /* value = version_code */
     OTA_SIG_PROGRESS,      /* value = 0~100 */
-    OTA_SIG_FAILED,        /* value = ota_fail_t */
-    OTA_SIG_READY          /* 已就绪，即将重启 */
+    OTA_SIG_FAILED,        /* value = ota_fail_t：**已经动过 flash**，要上屏 */
+    OTA_SIG_READY,         /* 已就绪，即将重启 */
+    /**
+     * 后台检查阶段把重试次数用完（清单拉不到 / 服务端 5xx / 令牌失效）。
+     *
+     * 与 OTA_SIG_FAILED 分开是必须的：`OTA_FAIL_GAVE_UP` 描述的是**次数终点**，
+     * 不是**阶段**。把它并进 FAILED 就会出现「设备一块完好、用户什么都没做，
+     * 屏上却永久停在『升级失败』」—— 真机上已经踩到：开机时清单连续失败 5 次
+     * （Wi-Fi 刚起、后端未就绪），屏上就是一块再也退不掉的故障页。
+     * 这条信号只进日志，不上屏。
+     */
+    OTA_SIG_GAVE_UP
 } ota_signal_t;
 
 /** 一片数据的落点。端口填，状态机只读 */
