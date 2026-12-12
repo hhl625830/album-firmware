@@ -7,8 +7,9 @@
 import { Body, Controller, Get, Param, Post, Query, Req, UseGuards } from '@nestjs/common'
 import { CtxRequest, MemberGuard, SessionGuard, ctxOf } from '../common/auth'
 import { asObject, badRequest, reqUuid } from '../common/http'
+import { TZ_OFFSET_MAX, TZ_OFFSET_MIN } from './album.config'
 import { AlbumService } from './album.service'
-import { AlbumConfigInput, isTemplateId } from './album.types'
+import { AlbumConfigInput, AlbumItemsInput, isTemplateId } from './album.types'
 
 @Controller('v1/albums')
 @UseGuards(SessionGuard, MemberGuard)
@@ -25,14 +26,17 @@ export class AlbumController {
     @Req() req: CtxRequest,
     @Param('templateId') templateId: string,
     @Query('cursor') cursor?: string,
-    @Query('limit') limit?: string
+    @Query('limit') limit?: string,
+    @Query('tz_offset_min') tzOffsetMin?: string
   ) {
     this.mustTemplate(templateId)
+    const input: AlbumItemsInput = { tz_offset_min: this.mustTzOffset(tzOffsetMin) }
     return this.albums.items(
       ctxOf(req).householdId,
       templateId,
       cursor || null,
-      limit === undefined ? Number.NaN : this.mustLimit(limit)
+      limit === undefined ? Number.NaN : this.mustLimit(limit),
+      input
     )
   }
 
@@ -57,6 +61,19 @@ export class AlbumController {
   private mustLimit(value: string): number {
     const n = Number(value)
     if (!Number.isInteger(n) || n <= 0) throw badRequest('INVALID_ARGUMENT', 'limit 必须是正整数')
+    return n
+  }
+
+  /** tz_offset_min 可选；越界或非整数一律 400（与 upload.tickets 同一区间常量） */
+  private mustTzOffset(value: string | undefined): number | null {
+    if (value === undefined || value === '') return null
+    const n = Number(value)
+    if (!Number.isInteger(n) || n < TZ_OFFSET_MIN || n > TZ_OFFSET_MAX) {
+      throw badRequest(
+        'INVALID_ARGUMENT',
+        `tz_offset_min 必须是 ${TZ_OFFSET_MIN}..${TZ_OFFSET_MAX} 的整数`
+      )
+    }
     return n
   }
 }

@@ -26,6 +26,7 @@ import {
 } from './album.config'
 import {
   AlbumConfigInput,
+  AlbumItemsInput,
   AlbumTemplateDescriptor,
   SmartAlbumItem,
   TEMPLATE_IDS,
@@ -96,14 +97,16 @@ export class AlbumService {
     householdId: string,
     templateId: string,
     cursorRaw: string | null,
-    limitRaw: number
+    limitRaw: number,
+    input: AlbumItemsInput = {}
   ): Promise<{ items: SmartAlbumItem[]; next_cursor: string | null }> {
     const template = this.mustTemplate(templateId)
     const limit = normalizeLimit(limitRaw)
     const cursor = cursorRaw ? this.decodeCursor(cursorRaw) : null
 
     return this.db.withHousehold(householdId, async (q) => {
-      const page = await this.rowsFor(q, householdId, template, limit, cursor)
+      const tz = await this.resolveTz(q, householdId, input.tz_offset_min)
+      const page = await this.rowsFor(q, householdId, template, limit, cursor, tz)
       const next =
         page.hasMore && page.end
           ? this.encodeCursor(page.end.created_at, String(page.end.id))
@@ -185,7 +188,9 @@ export class AlbumService {
     if (!isTemplateId(templateId)) return []
     const n = Math.max(1, Math.min(PLAYLIST_MAX, Math.floor(Number(max) || PLAYLIST_MAX)))
     return this.db.withHousehold(householdId, async (q) => {
-      const page = await this.rowsFor(q, householdId, templateId, n, null)
+      // 设备 playlist 不接 tz 参数，用该户最近一次上传的偏移（再缺回退 0）保持同一口径
+      const tz = await this.resolveTz(q, householdId, null)
+      const page = await this.rowsFor(q, householdId, templateId, n, null, tz)
       return page.rows.slice(0, n).map((row) => String(row.id))
     })
   }
@@ -200,12 +205,33 @@ export class AlbumService {
     template: TemplateEnum,
     householdId: string,
     limit: number,
-    cursor: Cursor | null
+    cursor: Cursor | null,
+    tz: number
   ): { sql: string; params: any[] } {
     const params: any[] = [householdId]
     const add = (value: any): string => {
       params.push(value)
       return `$${params.length}`
+    }
+
+    /*
+     * P1-3 拍摄日单一口径（设计 §2.8）：
+     *   左侧恒用**该资产自己的** captured_at_offset_min —— 还原"拍摄地那一天"；
+     *   右侧只用 $tz 算"用户此刻所在时区里的今天/去年今天"。
+     * 两侧绝不混用：东京用户看上海照片时，左=上海 9/1、右=东京今天 9/1 → 命中；
+     * 若右侧也套到左侧，上海 9/1 23:30 会被翻成东京 9/2 而在 9/1 消失。
+     * COALESCE(...,0) 让老数据（offset NULL）继续按 UTC 判日，与 V1.7 逐字节一致。
+     * $tz 由 add() 占位，无拼接注入面。
+     */
+    // 只有按拍摄日过滤的模板才占 $tz，其它模板的占位符编号与 V1.7 完全一致
+    const dayExpr = () => {
+      const tzP = add(tz)
+      return {
+        asset:
+          `((a.captured_at AT TIME ZONE 'UTC') + ` +
+          `(COALESCE(a.captured_at_offset_min, 0) || ' minutes')::interval)`,
+        now: `((now() AT TIME ZONE 'UTC') + (${tzP} || ' minutes')::interval)`
+      }
     }
 
     let extra = ''
@@ -214,19 +240,24 @@ export class AlbumService {
         // 上传时间倒序；created_at 就是 upload_time，不用 captured_at
         break
 
-      case 'today_memory':
-        // 拍摄时间必须是今天（UTC）；缺 captured_at 不参与
-        extra = `AND (a.captured_at AT TIME ZONE 'UTC')::date = (now() AT TIME ZONE 'UTC')::date`
+      case 'today_memory': {
+        // 拍摄地本地日 = 用户此刻本地日；缺 captured_at 时 ::date 得 NULL，自然不参与
+        const d = dayExpr()
+        extra = `AND (${d.asset})::date = (${d.now})::date`
         break
+      }
 
-      case 'years_ago':
-        // 同月同日、年份不同；只看 captured_at，created_at 完全不参与判定
+      case 'years_ago': {
+        // 同月同日、年份不同；MONTH/DAY/YEAR 三段共用同一对墙钟表达式，
+        // 不混 session 时区，左侧恒用资产自己的偏移、右侧恒用 $tz。
+        const d = dayExpr()
         extra =
           `AND a.captured_at IS NOT NULL` +
-          ` AND EXTRACT(MONTH FROM a.captured_at AT TIME ZONE 'UTC') = EXTRACT(MONTH FROM now() AT TIME ZONE 'UTC')` +
-          ` AND EXTRACT(DAY FROM a.captured_at AT TIME ZONE 'UTC') = EXTRACT(DAY FROM now() AT TIME ZONE 'UTC')` +
-          ` AND EXTRACT(YEAR FROM a.captured_at AT TIME ZONE 'UTC') <> EXTRACT(YEAR FROM now() AT TIME ZONE 'UTC')`
+          ` AND EXTRACT(MONTH FROM ${d.asset}) = EXTRACT(MONTH FROM ${d.now})` +
+          ` AND EXTRACT(DAY FROM ${d.asset}) = EXTRACT(DAY FROM ${d.now})` +
+          ` AND EXTRACT(YEAR FROM ${d.asset}) <> EXTRACT(YEAR FROM ${d.now})`
         break
+      }
 
       case 'favorite':
         extra = 'AND a.favorite = true'
@@ -289,6 +320,25 @@ export class AlbumService {
 
   /* ------------------------- 白名单与分页 ------------------------- */
 
+  /**
+   * 解析「用户此刻所在时区」：显式参数优先；缺失取本户**最近一次上传记录**的偏移，
+   * 再缺失回退 0（UTC，设计明确定义的降级，不是猜）。仅用于规则等式右侧的 now()。
+   */
+  private async resolveTz(
+    q: QueryFn,
+    householdId: string,
+    explicit: number | null | undefined
+  ): Promise<number> {
+    if (explicit !== undefined && explicit !== null) return explicit
+    const rows = await q<{ captured_at_offset_min: number | null }>(
+      `SELECT captured_at_offset_min FROM assets
+        WHERE household_id = $1 AND deleted_at IS NULL
+        ORDER BY created_at DESC, id DESC LIMIT 1`,
+      [householdId]
+    )
+    return rows[0]?.captured_at_offset_min ?? 0
+  }
+
   private async prefsOf(q: QueryFn, householdId: string): Promise<Map<TemplateEnum, PrefRow>> {
     const rows = await q<PrefRow>(
       'SELECT template_id, enabled, main_asset_id FROM album_prefs WHERE household_id = $1',
@@ -325,7 +375,8 @@ export class AlbumService {
     householdId: string,
     template: TemplateEnum,
     limit: number,
-    cursor: Cursor | null
+    cursor: Cursor | null,
+    tz: number
   ): Promise<RulePage> {
     const prefs = await this.prefsOf(q, householdId)
     if (prefs.get(template)?.enabled === false) {
@@ -333,7 +384,7 @@ export class AlbumService {
     }
 
     // 多取一行作 look-ahead：只有确实还有下一页才发 next_cursor
-    const rule = this.ruleQuery(template, householdId, limit + 1, cursor)
+    const rule = this.ruleQuery(template, householdId, limit + 1, cursor, tz)
     const raw = await q<RuleRow>(rule.sql, rule.params)
     const page = raw.slice(0, limit)
     const allowed = await this.verifyRows(q, householdId, page)
