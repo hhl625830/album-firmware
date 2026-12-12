@@ -1,5 +1,9 @@
 import { Module } from '@nestjs/common'
-import { MemberController } from './member.controller'
+import {
+  ClaimResolveController,
+  HouseholdInviteController,
+  MemberController
+} from './member.controller'
 import { MemberService } from './member.service'
 
 /**
@@ -10,7 +14,8 @@ import { MemberService } from './member.service'
  * 一旦互相 import，两边都会为了"顺手拿个方法"而长成一张网。
  */
 @Module({
-  controllers: [MemberController],
+  // V1.7 治理路由 + V1.8 T12 三个最小加入端点，并存不互相替代
+  controllers: [MemberController, HouseholdInviteController, ClaimResolveController],
   providers: [MemberService],
   exports: [MemberService]
 })

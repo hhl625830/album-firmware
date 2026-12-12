@@ -27,7 +27,10 @@ import { MEMBER_LIMIT } from '../household/household.types'
 import {
   DISPLAY_NAME_MAX,
   DissolveOut,
+  INVITE_CODE_RE,
   INVITE_TTL_S,
+  InviteAcceptOut,
+  InviteIssueOut,
   InviteOut,
   JoinOut,
   MemberActor,
@@ -49,6 +52,10 @@ const INVITE_WINDOW_S = Number(process.env.INVITE_WINDOW_S || 300)
 const INVITE_MAX_FAILS = Number(process.env.INVITE_MAX_FAILS || 8)
 const INVITE_GLOBAL_WINDOW_S = Number(process.env.INVITE_GLOBAL_WINDOW_S || 600)
 const INVITE_GLOBAL_FAILS = Number(process.env.INVITE_GLOBAL_FAILS || 60)
+
+/** T12 签发闸门：同一 owner 60s 最多 5 张（防刷码/猜码），与加入侧猜错限流彼此独立 */
+const ISSUE_WINDOW_MS = 60 * 1000
+const ISSUE_MAX = 5
 
 /** 只有这三种失败算「猜错」；其它错误（数据库故障等）不记在用户头上 */
 function isInviteGuessFailure(e: unknown): boolean {
@@ -114,6 +121,8 @@ class InviteThrottle {
 @Injectable()
 export class MemberService {
   private readonly throttle = new InviteThrottle()
+  /** T12 按 owner 分桶；6 位码空间只有 1e6，签发额度必须独立于猜错额度 */
+  private readonly issueLimiter = new FixedWindowLimiter(ISSUE_MAX, ISSUE_WINDOW_MS)
 
   constructor(private readonly db: Db) {}
 
@@ -460,6 +469,187 @@ export class MemberService {
         assets_deleted: assets.length
       }
     })
+  }
+
+  /* ------------------------------------------------------------------ T12 */
+  /* 以下三个方法是 V1.8 T12 的最小成员加入。刻意与 V1.7 的 list/remove/owner/dissolve
+     分开：T12 只加"签发 + 接受 + 码仲裁"，不新增任何成员治理入口。 */
+
+  /**
+   * T12 签发：仅 owner，60s 内最多 5 张。
+   *
+   * 幂等由全局 `IdempotencyInterceptor` 保证（按 household_id + key 存首次 body），
+   * 所以同一个 key 重放拿到的就是第一次的 code，不会生成第二张码。
+   * 这里只做"签发动作"本身，不碰 V1.7 的 invite()（那是另一条路由、另一种响应形状）。
+   */
+  async issueInvite(householdId: string, actor: MemberActor): Promise<InviteIssueOut> {
+    if (actor.role !== 'owner') throw forbidden('NOT_OWNER', '只有户主可以签发邀请码')
+    const gate = this.issueLimiter.take(actor.userId)
+    if (!gate.allowed) throw tooMany('RATE_LIMITED', '签发邀请过于频繁，请稍后再试', gate.retryAfterS)
+    try {
+      return await this.db.tx(async (q) => {
+        // 二次确认 owner：MemberGuard 已查过，这里防"签发瞬间被降权"的并发窗口
+        const owner = (
+          await q<{ user_id: string }>(
+            `SELECT user_id FROM members
+              WHERE household_id = $1 AND user_id = $2 AND role = 'owner' AND left_at IS NULL`,
+            [householdId, actor.userId]
+          )
+        )[0]
+        if (!owner) throw forbidden('NOT_OWNER', '只有户主可以签发邀请码')
+
+        let code = ''
+        for (let attempt = 0; attempt < 5; attempt++) {
+          const candidate = String(randomInt(100_000, 1_000_000))
+          const row = (
+            await q<{ code: string }>(
+              `INSERT INTO member_invites (code, household_id, role, invited_by, expires_at)
+               VALUES ($1, $2, 'member', $3, now() + ($4 || ' seconds')::interval)
+               ON CONFLICT (code) DO NOTHING
+               RETURNING code`,
+              [candidate, householdId, actor.userId, String(INVITE_TTL_S)]
+            )
+          )[0]
+          if (row) {
+            code = row.code
+            break
+          }
+        }
+        if (!code) throw conflict('INVITE_CODE_EXHAUSTED', '邀请码生成失败，请重试')
+        const exp = (
+          await q<{ expires_at: Date }>('SELECT expires_at FROM member_invites WHERE code = $1', [code])
+        )[0]
+        return { code, expires_at: new Date(exp.expires_at).toISOString(), role: 'member' as const }
+      })
+    } catch (err) {
+      // 签发失败不该吃掉额度（服务端故障不能记在用户头上）
+      this.issueLimiter.refund(actor.userId)
+      throw err
+    }
+  }
+
+  /**
+   * T12 接受：消费主体只来自会话 `user_id`，目标户号**只从码查**，不信客户端。
+   *
+   * 四条防串户缺一不可：①码存在/未用/未过期 ②目标户存在 ③已在目标户→幂等
+   * ④已在其他户→只有"旧户空壳（1 成员 + 0 设备 + 0 有效资产）"才同事务迁入，
+   * 否则 409 且**绝不写任何跨户 members 行**（不静默丢照片）。
+   *
+   * 必须重签会话：旧 token 的 hh 指向旧户，不换发等于"人进了新户、会话还在旧户"。
+   */
+  async acceptInvite(userId: string, code: string): Promise<InviteAcceptOut> {
+    if (!INVITE_CODE_RE.test(code)) throw badRequest('INVALID_ARGUMENT', '邀请码是 6 位数字')
+
+    return this.db.tx(async (q) => {
+      // ① 锁住码行：两人同时消费同一码时，后者看到 used_at 而非双入
+      const invite = (
+        await q<{ household_id: string; expires_at: Date; used_at: Date | null }>(
+          'SELECT household_id, expires_at, used_at FROM member_invites WHERE code = $1 FOR UPDATE',
+          [code]
+        )
+      )[0]
+      if (!invite) throw notFound('INVITE_NOT_FOUND', '邀请码不存在')
+
+      // ② 目标户必须存在（未被物理清理）
+      const target = (
+        await q<{ id: string }>('SELECT id FROM households WHERE id = $1', [invite.household_id])
+      )[0]
+      if (!target) throw notFound('INVITE_NOT_FOUND', '邀请码对应的家庭不存在')
+
+      // ③/④ 锁住 user 的活跃成员行：同一个人并发用两个码时第二个在此排队
+      const active = (
+        await q<{ id: string; household_id: string; role: string }>(
+          `SELECT id, household_id, role FROM members
+            WHERE user_id = $1 AND left_at IS NULL FOR UPDATE`,
+          [userId]
+        )
+      )[0]
+
+      /*
+       * ③ 已在目标户 → 幂等成功，**先于 used_at / 过期判定**：
+       * 用户第一次 accept 成功后码已被标记 used，若先判 used 就会返回 409，
+       * 弱网下"重复点击"会被当成失败（验收⑦要求 200 joined:false）。
+       * SELF_INVITE（自己发自己用）也落在这里，不单独报错。
+       */
+      if (active && active.household_id === invite.household_id) {
+        const tokens = signSession(userId, invite.household_id)
+        return {
+          household_id: invite.household_id,
+          role: active.role === 'owner' ? 'owner' : 'member',
+          joined: false,
+          tokens
+        }
+      }
+
+      // ① 其余情况才校验码状态：用过 → 409，过期 → 410
+      if (invite.used_at) throw conflict('INVITE_USED', '邀请码已被使用')
+      if (new Date(invite.expires_at).getTime() <= Date.now()) {
+        throw new ApiError(410, 'INVITE_EXPIRED', '邀请码已过期')
+      }
+
+      if (active && active.household_id !== invite.household_id) {
+        const empty = (
+          await q<{ members: number; devices: number; assets: number }>(
+            `SELECT (SELECT count(*)::int FROM members
+                      WHERE household_id = $1 AND left_at IS NULL) AS members,
+                    (SELECT count(*)::int FROM devices
+                      WHERE household_id = $1 AND unbound_at IS NULL) AS devices,
+                    (SELECT count(*)::int FROM assets
+                      WHERE household_id = $1 AND deleted_at IS NULL) AS assets`,
+            [active.household_id]
+          )
+        )[0]
+        if (!empty || empty.members !== 1 || empty.devices !== 0 || empty.assets !== 0) {
+          // 不静默丢内容：非空旧户一律拒绝，且事务到此为止 → 不会产生跨户 members 行
+          throw conflict(
+            'HOUSEHOLD_NOT_EMPTY',
+            '你已有一个非空家庭（含其他成员/相框/照片），不能迁入；请先处理原家庭'
+          )
+        }
+        // 空壳户：同事务删旧活跃行（唯一索引要求 user 同时只能有一个活跃户），再插新行
+        await q('DELETE FROM members WHERE id = $1 AND household_id = $2', [
+          active.id,
+          active.household_id
+        ])
+      }
+
+      await q(
+        `INSERT INTO members (id, household_id, user_id, role, display_name, updated_at)
+         VALUES ($1, $2, $3, 'member', $4, now())
+         ON CONFLICT (household_id, user_id) DO UPDATE
+           SET left_at = NULL, role = 'member', updated_at = now()`,
+        [randomUUID(), invite.household_id, userId, '家人']
+      )
+      await q('UPDATE member_invites SET used_at = now(), used_by_user_id = $2 WHERE code = $1', [
+        code,
+        userId
+      ])
+
+      const tokens = signSession(userId, invite.household_id)
+      return { household_id: invite.household_id, role: 'member' as const, joined: true, tokens }
+    })
+  }
+
+  /**
+   * T12 码仲裁：先查设备码再查成员码，都不中返回 none。
+   * 前端 bind 页一个输入框走到底，由服务端裁决 kind —— 客户端猜码类型等于给串户留缝。
+   */
+  async resolveCode(code: string): Promise<'device' | 'member' | 'none'> {
+    /*
+     * 这里是**码仲裁**，不是成员码校验：设备 claim 码由 `randomInt(0,1e6).padStart(6,'0')`
+     * 生成，**允许前导零**；若套用成员码的 `[1-9]\d{5}` 会把约 1/10 的设备码误判成 none。
+     */
+    if (!/^\d{6}$/.test(code)) return 'none'
+    const device = await this.db.one<{ code: string }>(
+      'SELECT code FROM claim_codes WHERE code = $1 AND used_at IS NULL AND expires_at > now()',
+      [code]
+    )
+    if (device) return 'device'
+    const member = await this.db.one<{ code: string }>(
+      'SELECT code FROM member_invites WHERE code = $1 AND used_at IS NULL AND expires_at > now()',
+      [code]
+    )
+    return member ? 'member' : 'none'
   }
 
   /* --------------------------------------------------------------- 内部 */

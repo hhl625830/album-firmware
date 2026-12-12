@@ -99,3 +99,52 @@ export class MemberController {
     return this.members.dissolve(ctx.householdId, memberActorOf(ctx))
   }
 }
+
+/**
+ * T12 · 最小成员加入（三个新端点之一/二）。
+ *
+ * 路由前缀刻意用 `v1/households`（与 `GET /v1/households/me` 同前缀但不同方法/路径），
+ * 因为设计契约写的是这个前缀；与既有 `v1/members/*` 治理路由并存、互不删改。
+ *
+ * 签发挂 SessionGuard + MemberGuard：role 由 MemberGuard 每请求查库得到（不来自令牌），
+ * 非 owner 在 service 里被 403 NOT_OWNER 拒绝。
+ * 接受只挂 SessionGuard：被移除/空壳户的人还没有活跃成员行，挂 MemberGuard 会死锁 ——
+ * 身份取令牌 sub，归属取邀请码，两者都不由客户端填。
+ */
+@Controller('v1/households')
+export class HouseholdInviteController {
+  constructor(private readonly members: MemberService) {}
+
+  /** 签发成员邀请码（仅 owner，201） */
+  @Post('invites')
+  @HttpCode(201)
+  @UseGuards(SessionGuard, MemberGuard)
+  invite(@Req() req: CtxRequest) {
+    const ctx = ctxOf(req)
+    return this.members.issueInvite(ctx.householdId, memberActorOf(ctx))
+  }
+
+  /** 凭码加入并重签会话（200）；body 出现 household_id 由全局 NoHouseholdIdGuard 拦成 400 */
+  @Post('invites/:code/accept')
+  @HttpCode(200)
+  @UseGuards(SessionGuard)
+  accept(@Req() req: CtxRequest, @Param('code') code: string) {
+    if (!INVITE_CODE_RE.test(code)) throw badRequest('INVALID_ARGUMENT', '邀请码是 6 位数字')
+    return this.members.acceptInvite(ctxOf(req).userId as string, code)
+  }
+}
+
+/** T12 · 一次性码仲裁（三个新端点之三）：供 bind 页一个输入框分流，前端不猜码类型 */
+@Controller('v1/claim')
+export class ClaimResolveController {
+  constructor(private readonly members: MemberService) {}
+
+  @Post('resolve')
+  @HttpCode(200)
+  @UseGuards(SessionGuard)
+  async resolve(@Req() req: CtxRequest, @Body() body: unknown) {
+    const b = asObject(body)
+    const code = reqString(b, 'code', INVITE_CODE_LEN)
+    return { kind: await this.members.resolveCode(code) }
+  }
+}

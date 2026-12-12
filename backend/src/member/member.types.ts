@@ -89,3 +89,29 @@ export interface MemberActor {
   userId: string
   role: MemberRole
 }
+
+/* ------------------------------------------------------------------ T12 */
+/* 最小成员加入只新增三个端点；成员治理（列表/移除/权限）仍沿用 V1.7 既有路由，
+   T12 不新增任何治理入口。 */
+
+/** `POST /v1/households/invites` —— 201 */
+export interface InviteIssueOut {
+  code: string
+  expires_at: string
+  role: 'member'
+}
+
+/** `POST /v1/households/invites/:code/accept` —— 200 */
+export interface InviteAcceptOut {
+  household_id: string
+  /** 新加入恒为 'member'；幂等重放（含自己用自己码）返回库里的真实角色 */
+  role: MemberRole
+  /** false = 本来就在目标户（幂等重放/自己用自己码），不消耗邀请码 */
+  joined: boolean
+  tokens: { token: string; refresh_token: string; expires_in: number }
+}
+
+/** `POST /v1/claim/resolve` —— 200，前端 bind 页按 kind 分流，绝不猜码类型 */
+export interface ClaimResolveOut {
+  kind: 'device' | 'member' | 'none'
+}
