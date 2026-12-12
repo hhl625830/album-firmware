@@ -232,7 +232,7 @@
   "precedence": [
     "row 1 先判：last_command 为 null 时一律 not_sent（不猜）",
     "row 2 直判：result === 'displayed' → shown",
-    "row 9 是**收敛优先**：now_showing.asset_id === self.asset_id 且 since >= self.created_at → shown，优先于 row 3/4 的 accepted / not_shown.expired（晚到 ack 必须收敛，不能停在已受理）",
+    "row 9 是**收敛优先**：now_showing.asset_id === self.asset_id 且 since >= self.created_at → shown，优先于 row 3/4/5/6 的 accepted / not_shown.expired / failed / ignored（晚到 ack 必须收敛，不能停在已受理/未显示）",
     "其余按 result + reason 判定，reason=null 时走兜底文案"
   ]
 }
