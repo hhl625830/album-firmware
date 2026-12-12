@@ -52,6 +52,8 @@ export class UploadController {
         perceptual_hash: optString(b, 'perceptual_hash', 16),
         // V1.6：可选粗地名；checkPlace 会拒绝任何经纬度字段
         place: b.place,
+        // V1.8 P1-3：拍摄偏移。缺失就不写键；checkOffsetMin 负责 -840..840 整数校验
+        captured_at_offset_min: b.captured_at_offset_min,
         // V1.7 P0-3：隐私水位；服务端写入闸据此裁决（旧水位 → place_ignored）
         client_epoch: clientEpoch
       },

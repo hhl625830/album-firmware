@@ -43,7 +43,7 @@ export interface TicketInput {
   /** V1.6 可选粗地名；禁止坐标，只接受 EXIF 逆地理文本 */
   place?: unknown
   /**
-   * V1.8 可选：解释 `captured_at` 所用的本地时区偏移（分钟，东正西负，UTC±14h）。
+   * V1.8 P1-3 可选：解释 `captured_at` 所用的本地时区偏移（分钟，东正西负，UTC±14h）。
    * 缺失时**不写键**，保持老请求体逐字节等价；存在时必须是 -840..840 的整数。
    */
   captured_at_offset_min?: number
@@ -96,12 +96,11 @@ export function checkPlace(raw: unknown): PlaceInput | null {
 }
 
 /**
- * V1.8 拍摄偏移校验：可选字段。
+ * V1.8 P1-3 拍摄偏移校验：可选字段。
  *
- * 语义：这是"解释 captured_at 所用的本地偏移"（分钟，东正西负），
- * 不是位置信息，无法反推坐标。缺失（undefined/null）返回 undefined —— 调用方据此
- * 决定"不写这一列"，让老请求体的落库结果与 V1.7 逐字节一致（NULL）。
- * 存在则必须是 -840..840 的整数（UTC±14h），否则 400。
+ * 缺失（undefined/null）返回 undefined —— 落库写 NULL，与"不写这一列"在 data 上
+ * 完全等价（老请求体逐字节等价，按 UTC 判日）；存在则必须是 -840..840 的整数，
+ * 否则 400 INVALID_ARGUMENT。与迁移 `assets_capture_offset_range` 同一区间。
  */
 export function checkOffsetMin(raw: unknown): number | undefined {
   if (raw === undefined || raw === null) return undefined
@@ -216,8 +215,8 @@ export class UploadService {
        * uploads 表保持零结构变更，续传也不需要新字段来搬运这两项元数据。
        * confirm 再用 COALESCE 回写可选覆盖值；不传时这里的值原样保留。
        *
-       * `captured_at_offset_min`：缺失时写 NULL（`offsetMin ?? null`），列默认即 NULL，
-       * 与"不写这一列"在 data 上完全等价 —— 老请求体逐字节等价。
+       * `captured_at_offset_min` 与 `captured_at` 同一载体：缺失写 NULL（列默认即 NULL），
+       * 与"不写这一列"在 data 上完全等价。album 的 today_memory / years_ago 依赖它判本地日。
        */
       await this.db.query(
         `INSERT INTO assets
@@ -251,8 +250,9 @@ export class UploadService {
       )
     } else if (mediaType || phash || place || offsetMin !== undefined || actorUserId) {
       // 换票续传：只刷新新传入的元数据，不碰 upload_status / layers 等既有状态。
-      // captured_at_offset_min 用 COALESCE 只填空、**不覆盖已落库值**（老票重放不该改口径）。
-      // uploaded_by_user_id 同一思路：`COALESCE(已落库, $10)` —— 第一次发票时写下的那个人
+      // captured_at_offset_min 用 COALESCE 只填空、**不覆盖已落库的非 NULL 值** ——
+      // 弱网重放旧票不该把已确认的拍摄时区改回另一个值。
+      // uploaded_by_user_id：`COALESCE(已落库, $10)` —— 第一次发票时写下的那个人
       // 才是"谁传的"，续传的人可能只是弱网重试的另一台手机，覆盖等于篡改溯源。
       await this.db.query(
         `UPDATE assets SET media_type = COALESCE($3, media_type),
