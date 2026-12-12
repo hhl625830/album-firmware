@@ -15,6 +15,7 @@ import { OtaModule } from './ota/ota.module'
 import { LabelModule } from './label/label.module'
 import { MemberModule } from './member/member.module'
 import { MqttModule } from './mqtt/mqtt.module'
+import { PrivacyModule } from './privacy/privacy.module'
 import { IndexerModule } from './search/indexer.module'
 import { UploadModule } from './upload/upload.module'
 import { VoiceModule } from './voice/voice.module'
@@ -28,6 +29,7 @@ import { HealthController } from './dev/health.controller'
     CommonModule,
     AuthModule,
     MemberModule,
+    PrivacyModule,
     HouseholdModule,
     DeviceModule,
     CommandModule,

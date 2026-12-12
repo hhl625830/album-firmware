@@ -1,0 +1,90 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "$id": "https://album.local/schema/search-querieset.v1.json",
+  "title": "V1.7 检索评测查询集",
+  "description": "文件结构约束。注意：结构合法 ≠ 可用于验收；门槛由 scripts/eval_search.mjs 断言（queries>=30 / annotators>=1 / total_assets>=300 / households>=3）。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["version", "annotators", "corpus", "queries"],
+  "properties": {
+    "_warning": { "type": "string" },
+    "version": {
+      "type": "string",
+      "minLength": 1,
+      "description": "每次改题必须 +1；占位文件用 qs-UNLABELED"
+    },
+    "annotators": {
+      "type": "array",
+      "description": "非开发者家属；标注人可追溯（PRD §6.1）",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "relation", "signed_at"],
+        "properties": {
+          "name": { "type": "string", "minLength": 1 },
+          "relation": { "type": "string", "minLength": 1 },
+          "signed_at": { "type": "string", "format": "date-time" }
+        }
+      }
+    },
+    "corpus": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["snapshot_at", "total_assets", "households"],
+      "properties": {
+        "snapshot_at": { "type": "string" },
+        "total_assets": { "type": "integer", "minimum": 0 },
+        "households": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["id", "assets"],
+            "properties": {
+              "id": { "type": "string", "minLength": 1 },
+              "assets": { "type": "integer", "minimum": 0 }
+            }
+          }
+        },
+        "items": {
+          "type": "array",
+          "description": "replay 档的离线语料：只含 search_text 与固定时间，无图、无坐标、无原图",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["asset_id", "search_text"],
+            "properties": {
+              "asset_id": { "type": "string", "minLength": 1 },
+              "search_text": { "type": "string" },
+              "captured_at": { "type": "string" },
+              "place_name": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
+    "queries": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "kind", "text", "expect"],
+        "properties": {
+          "id": { "type": "string", "minLength": 1 },
+          "kind": { "enum": ["visual", "time", "place", "time_place", "negative"] },
+          "text": { "type": "string", "minLength": 1 },
+          "expect": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["status", "asset_ids"],
+            "properties": {
+              "status": { "enum": ["matched", "not_found"] },
+              "asset_ids": { "type": "array", "items": { "type": "string" } }
+            }
+          },
+          "note": { "type": "string" }
+        }
+      }
+    }
+  }
+}

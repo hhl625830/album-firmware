@@ -15,7 +15,9 @@ import { Injectable, Logger } from '@nestjs/common'
 import { createHash } from 'crypto'
 import { isProduction } from '../common/config'
 import { Db } from '../common/db'
+import type { QueryFn } from '../common/db'
 import { StorageService } from '../common/storage'
+import { resolveIndexPolicy } from '../privacy/place-index.policy'
 import { EmbeddingClient } from './embedding-client'
 import {
   rank,
@@ -130,7 +132,7 @@ export class SearchService {
     extra: ObserveExtra
   ): Promise<SearchResult> {
     const tokens = tokenize(intent.text)
-    const filter = this.assetFilter(intent)
+    const filter = await this.assetFilter(intent, householdId)
     const rows = await this.db.query<any>(
       `SELECT a.id, a.created_at, a.content_sha256, a.captured_at, ai.search_text
          FROM assets a
@@ -246,7 +248,7 @@ export class SearchService {
     extra: ObserveExtra
   ): Promise<SearchResult> {
     const text = intent.text
-    const filter = this.assetFilter(intent)
+    const filter = await this.assetFilter(intent, householdId)
     // 只有时间/地点：没有内容词可向量化，直接按时间倒序返回过滤结果
     if (!text.trim()) {
       const candidates = await this.recentFallback(householdId, k, intent)
@@ -360,7 +362,7 @@ export class SearchService {
 
   /** 上游故障兜底：本户最近 ready 资产，score 固定 0.3、low_confidence 恒 true */
   private async recentFallback(householdId: string, k: number, intent: QueryIntent): Promise<Candidate[]> {
-    const filter = this.assetFilter(intent)
+    const filter = await this.assetFilter(intent, householdId)
     const rows = await this.db.query<any>(
       `SELECT a.id FROM assets a
         WHERE a.household_id = $1 AND a.deleted_at IS NULL
@@ -381,6 +383,12 @@ export class SearchService {
 
   /** 本户已落库的粗地名（只取文本，不取坐标）；限量防止大库把内存吃满 */
   private async knownPlaces(householdId: string): Promise<PlaceOption[]> {
+    /*
+     * 读取闸（架构 §3.4）：关闭地点索引后，本户已落库的粗地名不得再参与
+     * 意图识别（place suggest），否则用户关了开关仍能"搜地名找到照片"。
+     */
+    const policy = await resolveIndexPolicy(this.db.query.bind(this.db) as QueryFn, householdId)
+    if (!policy.enabled) return []
     const rows = await this.db.query<any>(
       `SELECT DISTINCT place_name, place_city, place_district
          FROM assets
@@ -397,7 +405,11 @@ export class SearchService {
   }
 
   /** 时间 + 地点过滤；参数占位从 $2 开始，调用方负责补 householdId 与 LIMIT */
-  private assetFilter(intent: QueryIntent): { sql: string; params: any[] } {
+  private async assetFilter(
+    intent: QueryIntent,
+    householdId: string
+  ): Promise<{ sql: string; params: any[] }> {
+    const policy = await resolveIndexPolicy(this.db.query.bind(this.db) as QueryFn, householdId)
     const clauses: string[] = []
     const params: any[] = []
     let n = 2
@@ -406,7 +418,7 @@ export class SearchService {
       params.push(intent.timeRange.start.toISOString(), intent.timeRange.end.toISOString())
       n += 2
     }
-    if (intent.place) {
+    if (intent.place && policy.enabled) {
       clauses.push(`(a.place_city LIKE $${n} OR a.place_name LIKE $${n})`)
       params.push(`%${intent.place}%`)
       n += 1
@@ -429,6 +441,7 @@ export class SearchService {
    */
   private async toHits(householdId: string, candidates: readonly Candidate[]): Promise<SearchHit[]> {
     if (candidates.length === 0) return []
+    const policy = await resolveIndexPolicy(this.db.query.bind(this.db) as QueryFn, householdId)
     const ids = Array.from(new Set(candidates.map((c) => String(c.id))))
     const placeholders = ids.map((_, i) => `$${i + 2}`).join(',')
     const rows = await this.db.query<any>(
@@ -449,7 +462,7 @@ export class SearchService {
         low_confidence: candidate.low_confidence,
         thumb_url: key ? this.storage.presignGet(key, GET_TTL_S) : '',
         capture_time: row.captured_at ? new Date(row.captured_at).toISOString() : null,
-        place_name: String(row.place_name || '')
+        place_name: policy.enabled ? String(row.place_name || '') : ''
       })
     }
     return items

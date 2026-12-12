@@ -1,0 +1,35 @@
+{
+  "_note": "用户可见文案键的唯一清单。G-7 只扫用户可见文案（wxml + JS 文案表），不扫注释与文档。禁止词对用于检测『已受理/已显示』混用；『已删除』属提前宣称，在任何用户可见文案里都不许出现。",
+  "version": "copy-lexicon.v1",
+  "display_states": {
+    "not_sent": "—（不显示状态行）",
+    "accepted": "已受理，正在发送",
+    "shown": "已显示",
+    "browsing": "相框正在浏览，未切换",
+    "not_shown.expired": "已过期，未显示。请重新发送",
+    "not_shown.failed.asset_gone": "照片已被删除，相框无法显示。请重新选一张",
+    "not_shown.failed.storage_full": "相框存储已满，无法显示。请清理后重试",
+    "not_shown.failed.decode_failed": "相框无法解码这张照片。请换一张再试",
+    "not_shown.failed.unsupported": "相框不支持这张照片的格式。请换一张再试",
+    "not_shown.superseded": "已被更新的操作取代，未显示",
+    "not_shown.ignored": "相框未切换（可能正在浏览，也可能已被更新的操作取代）"
+  },
+  "privacy_four_things": {
+    "who_can_see": "谁能看（家庭成员列表）",
+    "where_photos": "照片在哪（只上传 L0/L1/L2 派生层，不上传原图）",
+    "how_to_delete": "怎么删（单张删除 + 家庭清空）",
+    "retention": "保留多久（删除后进入保留期，由存储 GC 回收）"
+  },
+  "forbidden_pairs": [
+    {
+      "words": ["已受理", "已显示"],
+      "reason": "受理 ≠ 已显示；两者不得在同一句用户可见文案里混用（PRD §5.2 第 5 行）"
+    }
+  ],
+  "forbidden_anywhere": [
+    {
+      "word": "已删除",
+      "reason": "软删不等于物理清除；提前宣称『已删除』会在保留期内说谎（G-7）"
+    }
+  ]
+}

@@ -10,8 +10,10 @@ import { Injectable } from '@nestjs/common'
 import { randomUUID } from 'node:crypto'
 import { checkMediaType, checkPhash } from '../asset/asset.service'
 import { Db } from '../common/db'
+import type { QueryFn } from '../common/db'
 import { badRequest, forbidden } from '../common/http'
 import { LAYERS, Layer, StorageService, isLayer } from '../common/storage'
+import { placeWritable, resolveIndexPolicy } from '../privacy/place-index.policy'
 
 const PUT_TTL_S = Number(process.env.PUT_TTL_S || 900)
 const LAYER_SPEC: Record<Layer, { width: number; height: number }> = {
@@ -45,6 +47,11 @@ export interface TicketInput {
    * 缺失时**不写键**，保持老请求体逐字节等价；存在时必须是 -840..840 的整数。
    */
   captured_at_offset_min?: number
+  /**
+   * V1.7 P0-3：客户端从 GET /v1/households/privacy 拿到的清空水位。
+   * 缺失（老客户端）= 只看服务端 enabled；不相等 = 本次 place 被丢弃（200 + place_ignored）。
+   */
+  client_epoch?: number | null
 }
 
 const PLACE_FIELD_MAX = 32
@@ -142,6 +149,21 @@ export class UploadService {
 
     const sha = input.content_sha256.toLowerCase()
 
+    /*
+     * 写入闸（唯一执行点，架构 §3.4）：place 的落库只发生在 createTickets 的两条分支，
+     * 服务端在这里按 resolver 的 enabled + epoch 裁决，客户端"带不带 place"只是建议。
+     * 老客户端不传 client_epoch → 只看 enabled；关→开期间迟到的旧水位 → 丢弃。
+     *
+     * **被拒必须是 200 + place_ignored:true，绝不能 400**（规则 R-5）：
+     * 用户关了地点索引，老版本小程序照样会带 place 上传，返回 4xx 等于把隐私开关
+     * 变成上传故障。
+     */
+    const policy = await resolveIndexPolicy(this.db.query.bind(this.db) as QueryFn, householdId)
+    const clientEpoch = input.client_epoch ?? null
+    const placeOk = placeWritable(policy, clientEpoch)
+    const placeIgnored = !!place && !placeOk
+    const effectivePlace = placeOk ? place : null
+
     const verified = await this.db.one<{ id: string }>(
       `SELECT id FROM assets
         WHERE household_id = $1 AND content_sha256 = $2 AND upload_status = 'verified' AND deleted_at IS NULL`,
@@ -149,18 +171,33 @@ export class UploadService {
     )
     if (verified) {
       // 同 sha 重传时若这次带了地名，只补空值，不覆盖用户已看到的地名
-      if (place) {
+      if (effectivePlace) {
         await this.db.query(
           `UPDATE assets
               SET place_name = CASE WHEN place_name = '' THEN $3 ELSE place_name END,
                   place_city = CASE WHEN place_city = '' THEN $4 ELSE place_city END,
                   place_district = CASE WHEN place_district = '' THEN $5 ELSE place_district END,
-                  place_source = CASE WHEN place_source = '' THEN $6 ELSE place_source END
+                  place_source = CASE WHEN place_source = '' THEN $6 ELSE place_source END,
+                  place_epoch = CASE WHEN place_name = '' THEN $7::bigint ELSE place_epoch END
             WHERE id = $1 AND household_id = $2 AND deleted_at IS NULL`,
-          [verified.id, householdId, place.name, place.city, place.district, place.source]
+          [
+            verified.id,
+            householdId,
+            effectivePlace.name,
+            effectivePlace.city,
+            effectivePlace.district,
+            effectivePlace.source,
+            policy.epoch
+          ]
         )
       }
-      return { upload_id: null, asset_id: verified.id, deduped: true, puts: [] }
+      return {
+        upload_id: null,
+        asset_id: verified.id,
+        deduped: true,
+        puts: [],
+        place_ignored: placeIgnored
+      }
     }
 
     // 去重之后再判配额：同一张照片重传不该被配额挡下（它不占新空间）
@@ -186,9 +223,9 @@ export class UploadService {
         `INSERT INTO assets
            (id, household_id, content_sha256, bytes, captured_at, captured_at_offset_min,
             media_type, perceptual_hash,
-            place_name, place_city, place_district, place_source,
+            place_name, place_city, place_district, place_source, place_epoch,
             uploaded_by_user_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)`,
         [
           assetId,
           householdId,
@@ -198,10 +235,12 @@ export class UploadService {
           offsetMin ?? null,
           mediaType,
           phash,
-          place?.name || '',
-          place?.city || '',
-          place?.district || '',
-          place?.source || '',
+          effectivePlace?.name || '',
+          effectivePlace?.city || '',
+          effectivePlace?.district || '',
+          effectivePlace?.source || '',
+          // 默认 0 = 与存量 epoch 0 对齐；被丢弃的 place 不带上"当前水位"冒充有效数据
+          placeOk && place ? policy.epoch : 0,
           /*
            * 上传者溯源。历史行恒 NULL（`uploads` 表没有 user_id 列，回填等于**造事实**：
            * 户内曾 2 人、一人退出后剩 1 人时，按"只剩一人"推定会把退出者的照片记到
@@ -223,6 +262,7 @@ export class UploadService {
                            place_city = CASE WHEN place_city = '' THEN $6 ELSE place_city END,
                            place_district = CASE WHEN place_district = '' THEN $7 ELSE place_district END,
                            place_source = CASE WHEN place_source = '' THEN $8 ELSE place_source END,
+                           place_epoch = CASE WHEN $11::boolean THEN $12::bigint ELSE place_epoch END,
                            uploaded_by_user_id = COALESCE(uploaded_by_user_id, $10::uuid)
           WHERE id = $1 AND household_id = $2`,
         [
@@ -230,12 +270,14 @@ export class UploadService {
           householdId,
           mediaType,
           phash,
-          place?.name || '',
-          place?.city || '',
-          place?.district || '',
-          place?.source || '',
+          effectivePlace?.name || '',
+          effectivePlace?.city || '',
+          effectivePlace?.district || '',
+          effectivePlace?.source || '',
           offsetMin ?? null,
-          actorUserId ?? null
+          actorUserId ?? null,
+          !!(placeOk && place),
+          policy.epoch
         ]
       )
     }
@@ -261,7 +303,7 @@ export class UploadService {
       }
     })
 
-    return { upload_id: uploadId, asset_id: assetId, deduped: false, puts }
+    return { upload_id: uploadId, asset_id: assetId, deduped: false, puts, place_ignored: placeIgnored }
   }
 
   /**

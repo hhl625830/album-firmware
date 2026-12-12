@@ -31,6 +31,14 @@ export class UploadController {
       throw badRequest('INVALID_ARGUMENT', 'bytes 不合法')
     }
     const ctx = ctxOf(req)
+    let clientEpoch: number | null = null
+    if (b.client_epoch !== undefined && b.client_epoch !== null) {
+      const n = Number(b.client_epoch)
+      if (!Number.isSafeInteger(n) || n < 0) {
+        throw badRequest('INVALID_ARGUMENT', 'client_epoch 必须是非负整数')
+      }
+      clientEpoch = n
+    }
     return this.uploads.createTickets(
       ctx.householdId,
       {
@@ -43,7 +51,9 @@ export class UploadController {
         media_type: optString(b, 'media_type', 80),
         perceptual_hash: optString(b, 'perceptual_hash', 16),
         // V1.6：可选粗地名；checkPlace 会拒绝任何经纬度字段
-        place: b.place
+        place: b.place,
+        // V1.7 P0-3：隐私水位；服务端写入闸据此裁决（旧水位 → place_ignored）
+        client_epoch: clientEpoch
       },
       // 上传者：只来自会话令牌，仅溯源用（永不参与授权，规则 R3）
       ctx.userId ?? null

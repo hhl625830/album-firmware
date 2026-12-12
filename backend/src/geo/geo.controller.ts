@@ -1,6 +1,7 @@
 import { Body, Controller, Delete, Post, Req, UseGuards } from '@nestjs/common'
 import { CtxRequest, MemberGuard, SessionGuard, ctxOf } from '../common/auth'
 import { asObject, badRequest } from '../common/http'
+import { PrivacyService } from '../privacy/privacy.service'
 import { GeoService } from './geo.service'
 
 /**
@@ -12,10 +13,10 @@ import { GeoService } from './geo.service'
 @Controller('v1/geo')
 @UseGuards(SessionGuard, MemberGuard)
 export class GeoController {
-  constructor(private readonly geo: GeoService) {}
+  constructor(private readonly geo: GeoService, private readonly privacy: PrivacyService) {}
 
   @Post('reverse')
-  reverse(@Body() body: unknown) {
+  reverse(@Req() req: CtxRequest, @Body() body: unknown) {
     const b = asObject(body)
     const lat = Number(b.lat)
     const lng = Number(b.lng)
@@ -25,12 +26,15 @@ export class GeoController {
     if (!Number.isFinite(lng) || lng < -180 || lng > 180) {
       throw badRequest('INVALID_ARGUMENT', 'lng 必须是 -180..180 的数字')
     }
-    return this.geo.reverse(lat, lng)
+    return this.geo.reverse(lat, lng, ctxOf(req).householdId)
   }
 
-  /** 关闭地点索引：清空本户粗地名；不触碰照片与坐标（本来就没有坐标） */
+  /**
+   * 兼容别名（老客户端 place.js 直接调它）。**转调 PrivacyService 的同一段清空逻辑**，
+   * 不再保留第二份 UPDATE assets：两份实现必然在 epoch 上漂移，进而触发 R-8。
+   */
   @Delete('places')
   clearPlaces(@Req() req: CtxRequest) {
-    return this.geo.clearPlaces(ctxOf(req).householdId)
+    return this.privacy.clearPlaces(ctxOf(req).householdId)
   }
 }

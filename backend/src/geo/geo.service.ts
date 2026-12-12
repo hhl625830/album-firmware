@@ -13,6 +13,8 @@
  *   tencent — 腾讯位置服务 geocoder
  */
 import { Injectable, Logger } from '@nestjs/common'
+import type { QueryFn } from '../common/db'
+import { resolveIndexPolicy } from '../privacy/place-index.policy'
 import { Db } from '../common/db'
 
 export interface Place {
@@ -111,21 +113,18 @@ export class GeoService {
 
   constructor(private readonly db: Db) {}
 
-  /** 关闭地点索引时清空本户已落库的粗地名；坐标本来就没有，无需清 */
-  async clearPlaces(householdId: string): Promise<{ cleared: number }> {
-    const rows = await this.db.query<any>(
-      `UPDATE assets
-          SET place_name = '', place_city = '', place_district = '', place_source = ''
-        WHERE household_id = $1 AND deleted_at IS NULL
-          AND (place_name <> '' OR place_city <> '' OR place_district <> '' OR place_source <> '')
-        RETURNING id`,
-      [householdId]
-    )
-    this.logger.log(`geo_places_cleared household=${householdId} count=${rows.length}`)
-    return { cleared: rows.length }
-  }
-
-  async reverse(rawLat: number, rawLng: number): Promise<Place> {
+  /**
+   * 逆地理只用于**上传时**给客户端一个粗地名文本，不落库坐标。
+   *
+   * V1.7 T28：先过 resolver。索引关闭时直接返回空地名 —— 就算老客户端还在本地
+   * 显示"地点已开启"，服务端也不该再给它新的地点素材（单向否决，规则 R-5）。
+   * 注意这里**只挡"新增地点"，不清空 caption**：画面描述里的地标词属另一条链路（§3.7）。
+   */
+  async reverse(rawLat: number, rawLng: number, householdId?: string): Promise<Place> {
+    if (householdId) {
+      const policy = await resolveIndexPolicy(this.db.query.bind(this.db) as QueryFn, householdId)
+      if (!policy.enabled) return { ...EMPTY }
+    }
     const lat = Math.round(rawLat * 100) / 100
     const lng = Math.round(rawLng * 100) / 100
     const key = `${lat.toFixed(2)},${lng.toFixed(2)}`

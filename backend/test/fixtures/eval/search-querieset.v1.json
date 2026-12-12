@@ -1,0 +1,12 @@
+{
+  "_warning": "未标注，禁止用于验收：本文件是结构占位，不含任何真实查询/语料/标注人。eval_search.mjs 会因 queries.length<30、annotators 为空、corpus 门槛不足而 exit 2。真实数据由 QA 执行、非开发者家属标注后另行补齐，并同步更新脚本里的 EXPECTED_QUERYSET_SHA256。",
+  "version": "qs-UNLABELED",
+  "annotators": [],
+  "corpus": {
+    "snapshot_at": "",
+    "total_assets": 0,
+    "households": [],
+    "items": []
+  },
+  "queries": []
+}

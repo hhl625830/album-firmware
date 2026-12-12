@@ -13,9 +13,11 @@ import { Injectable, Logger } from '@nestjs/common'
 import { CommandService } from '../command/command.service'
 import { providerModes } from '../common/config'
 import { Db } from '../common/db'
+import type { QueryFn } from '../common/db'
 import { badRequest, notFound } from '../common/http'
 import { LAYERS, Layer, StorageService, isLayer } from '../common/storage'
 import { LabelJobService } from '../label/label-job.service'
+import { resolveIndexPolicy } from '../privacy/place-index.policy'
 import { buildSearchText } from '../search/label-text'
 
 const GET_TTL_S = Number(process.env.GET_TTL_S || 900)
@@ -80,6 +82,11 @@ export class AssetService {
    * 客户端显示"家庭共享"。迟到的真相不如明确的未知。
    */
   async list(householdId: string, limit: number, cursor: string | null) {
+    /*
+     * 读取闸是**兜底**，不替代写入闸：库里若有历史粗地名（关闭前落库的），
+     * 关闭后也必须返回 ''。只靠写入闸时库里仍躺着数据，开关一开就复活。
+     */
+    const policy = await resolveIndexPolicy(this.db.query.bind(this.db) as QueryFn, householdId)
     const params: any[] = [householdId]
     let where = 'a.household_id = $1 AND a.deleted_at IS NULL'
     if (cursor) {
@@ -124,10 +131,14 @@ export class AssetService {
         upload_time: new Date(r.created_at).toISOString(),
         favorite: r.favorite === true,
         media_type: r.media_type ?? null,
-        /** V1.6：只给粗地名文本，不返回坐标 */
-        place_name: r.place_name || '',
-        place_city: r.place_city || '',
-        place_district: r.place_district || '',
+        /**
+         * V1.6/V1.7：只给粗地名文本，不返回坐标；关闭地点索引时脱敏为 ''。
+         * 注意 `media_type` / `caption` / `search_text` 里的画面地标词**不在这里清**——
+         * 那是 VLM 从像素识别出的描述，不是 EXIF 逆地理产物（架构 §3.7）。
+         */
+        place_name: policy.enabled ? r.place_name || '' : '',
+        place_city: policy.enabled ? r.place_city || '' : '',
+        place_district: policy.enabled ? r.place_district || '' : '',
         /** V1.7：谁传的（仅溯源）；历史行为 null */
         uploaded_by: r.uploader_id
           ? { user_id: r.uploader_id as string, display_name: (r.uploader_name as string) || '' }
@@ -190,11 +201,22 @@ export class AssetService {
 
     const verified = await this.db.tx(async (q) => {
       await q('UPDATE uploads SET confirmed_at = now() WHERE id = $1', [upload.id])
+      /*
+       * 对账闸（架构 §3.4）：ticket 发票之后用户可能关了地点索引。
+       * `place_epoch < 当前 epoch` 的资产在这里被清空 —— 在途 ticket 不会把旧地名复活。
+       * `NOT NULL DEFAULT 0` 保证比较不会因 NULL 而失效。
+       */
+      const policy = await resolveIndexPolicy(q, householdId)
       const rows = await q<any>(
         `UPDATE assets
             SET layers = $2, bytes = $3, upload_status = 'verified', index_status = $4,
                 media_type = COALESCE($6::text, media_type),
-                perceptual_hash = COALESCE($7::text, perceptual_hash)
+                perceptual_hash = COALESCE($7::text, perceptual_hash),
+                place_name     = CASE WHEN $8::bigint > place_epoch THEN '' ELSE place_name END,
+                place_city     = CASE WHEN $8::bigint > place_epoch THEN '' ELSE place_city END,
+                place_district = CASE WHEN $8::bigint > place_epoch THEN '' ELSE place_district END,
+                place_source   = CASE WHEN $8::bigint > place_epoch THEN '' ELSE place_source END,
+                place_epoch    = GREATEST(place_epoch, $8::bigint)
           WHERE id = $1 AND household_id = $5 AND deleted_at IS NULL
           RETURNING id, upload_status, index_status`,
         [
@@ -205,7 +227,8 @@ export class AssetService {
           providerModes().index === 'mock' ? 'ready' : 'queued',
           householdId,
           checkMediaType(input.media_type),
-          checkPhash(input.perceptual_hash)
+          checkPhash(input.perceptual_hash),
+          policy.epoch
         ]
       )
       if (!rows.length) throw notFound('ASSET_NOT_FOUND', '资产不存在')
