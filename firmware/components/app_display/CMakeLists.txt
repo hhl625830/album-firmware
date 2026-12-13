@@ -17,6 +17,8 @@ idf_component_register(
         # LV_IMAGE_DECLARE、却没进这个 SRCS —— 于是链接期找不到符号，界面退化成
         # 一个「网」字。图标资源必须在这里登记，否则「声明了」不等于「编进去了」。
         "icons/wifi_icon.c"
+        # 未绑定时铺满屏幕的默认照片（768KB 常量，只读，不进 PSRAM）
+        "icons/default_photo.c"
         "fonts/ui_font_20.c"
         "fonts/ui_font_28.c"
         "fonts/ui_font_48.c"

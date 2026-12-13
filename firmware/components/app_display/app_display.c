@@ -27,6 +27,7 @@
 #include "cand_layout.h" /* 候选条几何：决定本页有几格要解缩略图 */
 #include "night_policy.h"
 #include "photo_view.h"
+#include "icons/default_photo.h"
 
 /* 面板一律由 BSP 的 `display_lcd` 设备描述（800x480 RGB565、PCLK/DE/HS/VS 与 16 根数据线
  * 全在 board_devices.yaml 里）。固件不写第二份引脚表 —— 改了板却没改这里是最难查的故障。 */
@@ -372,7 +373,20 @@ void display_tick(void)
         s_new_photo_hint = false; /* 常态已消费，避免角标永久挂屏 */
     }
 
-    const disp_frame_t f = disp_policy_resolve(&snap, &st, &s_env);
+    /* 可变：未绑定时要把默认图按 READY 交给 apply_photo，只改本帧局部计划。 */
+    disp_frame_t f = disp_policy_resolve(&snap, &st, &s_env);
+
+    /*
+     * 未绑定的初始化画面：用预置雪景照片铺满屏幕，替代黑屏 / 「照片正在加载」占位。
+     * 强制引导页（配网 / 输入配对码）优先，角标与二维码页完全不受影响；
+     * 已绑定后按原逻辑显示用户照片，解绑恢复未绑定态时自然回到默认图。
+     */
+    const bool default_photo_on =
+        (!st.paired &&
+         st.scene != (uint8_t)SCENE_NET_CONFIG &&
+         st.scene != (uint8_t)SCENE_PAIR &&
+         f.main == DISP_MAIN_PHOTO);
+
     const bool same_frame = s_has_last && disp_frame_equal(&f, &s_last);
     const bool same_text = (strncmp(s_last_title, snap.title, sizeof(s_last_title)) == 0) &&
                            (strncmp(s_last_text, snap.text, sizeof(s_last_text)) == 0);
@@ -421,7 +435,7 @@ void display_tick(void)
     /* A09 竖屏配对：云端 playlist 附带 asset_id 对，设备只按既有 L1 左右拼版。
      * 只有原尺寸能并排放下时才跳过主图解码；否则仍准备单图回退。 */
     bool pair_ready = false;
-    if (f.photo == DISP_PHOTO_READY && snap.asset_id[0] != '\0') {
+    if (!default_photo_on && f.photo == DISP_PHOTO_READY && snap.asset_id[0] != '\0') {
         char peer[UI_MODEL_ASSET_MAX];
         if (display_config_pair_for(display_config_snapshot(), snap.asset_id,
                                     peer, sizeof(peer)) &&
@@ -436,7 +450,7 @@ void display_tick(void)
         }
     }
 
-    if (f.photo == DISP_PHOTO_READY && snap.asset_id[0] != '\0') {
+    if (!default_photo_on && f.photo == DISP_PHOTO_READY && snap.asset_id[0] != '\0') {
         if (!pair_ready) {
             const app_err_t derr = photo_view_load(snap.asset_id, &main_px);
             if (derr == APP_OK) {
@@ -450,6 +464,24 @@ void display_tick(void)
         /* 没有照片 / 还在下载：忘掉当前 asset。下次同一张回来时会重新解一次，
          * 但这正是「缓存被淘汰后又能显示」所必需的。 */
         photo_view_reset();
+    }
+
+    /*
+     * 未绑定默认图走与用户照片完全相同的 photo_set_t → apply_photo 路径：
+     * 不新建绘制函数、不绕过 bind_image 的指针缓存，也不触发渲染回执
+     * （没有真实 asset_id，ack 会把「默认图」误当成某张用户照片已上屏）。
+     */
+    photo_view_t default_px;
+    memset(&default_px, 0, sizeof(default_px));
+    if (default_photo_on) {
+        const lv_img_dsc_t *img = default_photo_image();
+        if (img != NULL && img->data != NULL && img->header.w > 0U && img->header.h > 0U) {
+            default_px.pixels = img->data;
+            default_px.w = img->header.w;
+            default_px.h = img->header.h;
+            set.photo = &default_px;
+            f.photo = DISP_PHOTO_READY;
+        }
     }
 
     /* 候选条的缩略图：只有本页可见的那几格值得解（翻页后再解下一页）。
@@ -485,7 +517,7 @@ void display_tick(void)
     display_ui_apply(&f, snap.title, snap.text, &set);
     lvgl_port_unlock();
 
-    if (f.photo == DISP_PHOTO_READY && snap.asset_id[0] != '\0' &&
+    if (!default_photo_on && f.photo == DISP_PHOTO_READY && snap.asset_id[0] != '\0' &&
         strcmp(snap.asset_id, st.cur_asset_id) == 0) {
         const bool pair_rendered = pair_ready && pair_px[0].pixels != NULL &&
                                    pair_px[1].pixels != NULL;
