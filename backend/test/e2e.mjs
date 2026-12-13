@@ -173,7 +173,8 @@ async function run() {
   /* ---------- 3. 未绑定时 households/me ---------- */
   const hh0 = await api('/v1/households/me', { token })
   eq(hh0.body.devices, [], '3.1 新家庭没有设备')
-  ok(hh0.body.name === '我的家', '3.2 家庭名默认值')
+  // 多身份并存后默认家庭名必须可区分：我的家·<MMDD>-<户号前4位>（与迁移 backfill 同格式）
+  ok(/^我的家·\d{4}-[0-9a-f]{4}$/.test(hh0.body.name || ''), '3.2 家庭名默认值可区分', hh0.body.name)
 
   /* ---------- 4. 配对码与设备绑定 ---------- */
   const cc = await api('/v1/devices/claim-code', { method: 'POST', token, body: {} })

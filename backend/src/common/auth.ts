@@ -81,8 +81,9 @@ export class SessionGuard implements CanActivate {
  *
  * 每请求一条
  * `SELECT id, role FROM members WHERE user_id=$1 AND household_id=$2 AND left_at IS NULL`。
- * 走 `members_one_active_household_idx`（`UNIQUE (user_id) WHERE left_at IS NULL`）的
- * 唯一索引扫描，单次 <0.5ms —— 比"令牌短 TTL"方案更直接：条件就是产品要判的那个条件。
+ * 走 `members_active_idx`（`household_id, created_at WHERE left_at IS NULL`）扫描，
+ * 且 user_id + token.hh 双条件是 0 串户的硬边界：多活跃户下一个人可以同时属于多个户，
+ * R5 的 `members_one_active_household_idx` 已按产品决策 DROP，不能再靠那个唯一索引。
  *
  * 设备上下文直接放行：设备不走成员表（一台设备恒属一户，归属由 `devices.household_id`
  * 与设备令牌共同证明，解绑即失效）。

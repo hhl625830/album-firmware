@@ -17,7 +17,7 @@ import { createHash, randomUUID } from 'node:crypto'
 import type { MemberRole } from '../household/household.types'
 import { Db } from '../common/db'
 import type { QueryFn } from '../common/db'
-import { ApiError, badRequest } from '../common/http'
+import { ApiError, badRequest, forbidden } from '../common/http'
 import { signSession, verifyToken } from '../common/tokens'
 
 interface SessionOut {
@@ -39,6 +39,13 @@ interface SessionOut {
   member_active: boolean
   /** 成员身份；member_active=false 时为 null（此时没有身份可言） */
   role: MemberRole | null
+  /**
+   * 多活跃户：active_household_id 为空且该用户活跃户 > 1 → 强制选一次。
+   * 只提示、不拒绝：老客户端忽略此位，仍按 token.hh 正常工作。
+   */
+  needs_selection?: boolean
+  /** 本次会话所属户名；切户响应必带，便于客户端立刻刷新标题 */
+  household_name?: string
 }
 
 @Injectable()
@@ -51,15 +58,36 @@ export class AuthService {
     /*
      * ① 活跃成员行 —— `m.left_at IS NULL` 是硬要求，不是优化。
      * 少了这三个词，被移除者重新登录就回到原户（R-3，最高危的越权复活）。
+     *
+     * 多活跃户：优先取 users.active_household_id（切户后持久化的选择）；
+     * 若它为空且活跃户 > 1，登录仍给一个可用的户，但回 needs_selection=true 强制选一次。
+     * refresh 刻意不做这件事（见 refresh 注释），避免悄悄改掉另一台设备在途会话的户。
      */
-    const active = await this.db.one<{ user_id: string; household_id: string; role: string }>(
-      `SELECT u.id AS user_id, m.household_id, m.role
+    const active = await this.db.one<{
+      user_id: string
+      household_id: string
+      role: string
+      active_household_id: string | null
+      active_count: number | string
+    }>(
+      `SELECT u.id AS user_id, m.household_id, m.role, u.active_household_id,
+              (SELECT count(*) FROM members mm
+                WHERE mm.user_id = u.id AND mm.left_at IS NULL) AS active_count
          FROM users u JOIN members m ON m.user_id = u.id
         WHERE u.openid = $1 AND m.left_at IS NULL
-        ORDER BY m.created_at ASC, m.id ASC LIMIT 1`,
+        ORDER BY (m.household_id = u.active_household_id) DESC, m.created_at ASC, m.id ASC LIMIT 1`,
       [openid]
     )
-    if (active) return this.sessionOut(active.user_id, active.household_id, roleOf(active.role))
+    if (active) {
+      // active_household_id 为空且活跃户 > 1 → needs_selection=true，强制选一次。
+      const needsSelection = Number(active.active_count) > 1 && !active.active_household_id
+      return this.sessionOut(
+        active.user_id,
+        active.household_id,
+        roleOf(active.role),
+        needsSelection
+      )
+    }
 
     /*
      * ② 老账号，但已无活跃成员行（被移除 / 已退出 / 家庭已解散）。
@@ -112,15 +140,46 @@ export class AuthService {
     return this.sessionOut(claims.sub, claims.hh, roleOf(member.role))
   }
 
-  private sessionOut(userId: string, householdId: string, role: MemberRole | null): SessionOut {
+  private sessionOut(
+    userId: string,
+    householdId: string,
+    role: MemberRole | null,
+    needsSelection = false,
+    householdName?: string
+  ): SessionOut {
     const tokens = signSession(userId, householdId)
     return {
       ...tokens,
       user_id: userId,
       household_id: householdId,
       member_active: role !== null,
-      role
+      role,
+      needs_selection: needsSelection,
+      ...(householdName === undefined ? {} : { household_name: householdName })
     }
+  }
+
+  /**
+   * 切换当前户：只改 users.active_household_id（用户级偏好）+ 重签会话，
+   * 不动 members 任何行，也不搬任何数据。旧 token 仍指向旧户且继续有效 ——
+   * 它对该户的成员关系没被删，MemberGuard 的 user_id + token.hh 双条件照常通过。
+   */
+  async switchHousehold(userId: string, targetHouseholdId: string): Promise<SessionOut> {
+    const member = await this.db.one<{ role: string }>(
+      `SELECT role FROM members
+        WHERE user_id = $1 AND household_id = $2 AND left_at IS NULL`,
+      [userId, targetHouseholdId]
+    )
+    if (!member) throw forbidden('NOT_A_MEMBER', '你不是该家庭的成员，不能切换')
+    const house = await this.db.one<{ name: string }>(
+      'SELECT name FROM households WHERE id = $1',
+      [targetHouseholdId]
+    )
+    await this.db.query('UPDATE users SET active_household_id = $2 WHERE id = $1', [
+      userId,
+      targetHouseholdId
+    ])
+    return this.sessionOut(userId, targetHouseholdId, roleOf(member.role), false, house?.name)
   }
 
   private async createAccount(openid: string) {
@@ -168,7 +227,14 @@ export class AuthService {
  */
 async function insertHouseholdWithOwner(q: QueryFn, userId: string): Promise<string> {
   const householdId = randomUUID()
-  await q('INSERT INTO households (id, name) VALUES ($1, $2)', [householdId, '我的家'])
+  // 家庭名默认带 MMDD + 户号前 4 位：多户并存的手机上必须一眼能区分（与迁移 backfill 同格式）
+  await q(
+    `INSERT INTO households (id, name)
+     VALUES ($1, '我的家·' || to_char(now(), 'MMDD') || '-' || left($2, 4))`,
+    // 户号同时以 uuid($1) 与文本($2) 两种形态出现：pglite/postgres 对同一占位符
+    // 做两种类型推导会报 "inconsistent types deduced for parameter"，必须拆成两个参数。
+    [householdId, householdId]
+  )
   await q(
     `INSERT INTO members (id, household_id, user_id, role, display_name, updated_at)
      VALUES ($1, $2, $3, 'owner', '户主', now())`,

@@ -1,8 +1,10 @@
 import { Module } from '@nestjs/common'
+import { AuthModule } from '../auth/auth.module'
 import {
   ClaimResolveController,
   HouseholdInviteController,
-  MemberController
+  MemberController,
+  MyHouseholdsController
 } from './member.controller'
 import { MemberService } from './member.service'
 
@@ -14,8 +16,14 @@ import { MemberService } from './member.service'
  * 一旦互相 import，两边都会为了"顺手拿个方法"而长成一张网。
  */
 @Module({
-  // V1.7 治理路由 + V1.8 T12 三个最小加入端点，并存不互相替代
-  controllers: [MemberController, HouseholdInviteController, ClaimResolveController],
+  imports: [AuthModule], // switchHousehold 在 AuthService（唯一重签会话的入口）
+  // V1.7 治理路由 + V1.8 T12 加入端点 + 多户列/切/改名，并存不互相替代
+  controllers: [
+    MemberController,
+    HouseholdInviteController,
+    ClaimResolveController,
+    MyHouseholdsController
+  ],
   providers: [MemberService],
   exports: [MemberService]
 })

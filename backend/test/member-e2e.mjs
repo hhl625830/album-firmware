@@ -48,6 +48,9 @@ function redteam(id, method, p, status, verdict) {
   console.log(`REDTEAM ${id} ${method} ${p} ${status} ${verdict}`)
 }
 
+/** 取令牌里的 hh：多身份下用它判定"这个 token 仍然寻址哪一户" */
+const tokenHh = (t) => JSON.parse(Buffer.from(t.split('.')[1], 'base64url').toString()).hh
+
 let BASE = ''
 
 async function api(p, opts = {}) {
@@ -159,20 +162,32 @@ async function runMain() {
     eq(inv.body.member_count, 1, '2.5 返回生成时人数')
     const codeA = inv.body.code
 
-    /* ---------- 3. 跨户拒绝（§5.1 第 6 行，R-1） ---------- */
-    console.log('\n3. 跨户邀请码（B 户已有账号）')
+    /* ---------- 3. 跨户多身份并存（R5 已由产品决策放开） ---------- */
+    console.log('\n3. 跨户邀请码（B 户已有账号 → 多身份并存）')
     const b = await login('member-b')
     ok(!!b.body.token, '3.1 B 登录（自动建了自己的户）')
     eq(b.body.member_active, true, '3.2 B 在自己家里是活跃成员')
+    // 独立现造邀请码：§4 仍要复用 codeA，不能被 §3 消耗
+    const codeMulti = (await api('/v1/members/invites', { method: 'POST', token: T, body: {} })).body.code
     const cross = await api('/v1/members/join', {
       method: 'POST',
       token: b.body.token,
-      body: { code: codeA, display_name: '二儿子' }
+      body: { code: codeMulti, display_name: '二儿子' }
     })
-    eq(cross.status, 400, '3.3 跨户加入被拒（不是 500 唯一约束）')
-    eq(cross.body.code, 'MEMBER_IN_OTHER_HOUSEHOLD', '3.4 错误码指明「已在其他家庭」')
-    ok(/其他家庭/.test(String(cross.body.message)), '3.5 给出中文原因', cross.body.message)
-    redteam('join_cross_household', 'POST', '/v1/members/join', cross.status, 'DENY(跨户)')
+    eq(cross.status, 200, '3.3 多身份合法加入 200（一人可属多户）')
+    eq(cross.body.household_id, owner.body.household_id, '3.4 新增成员关系落在 A 户')
+    // 旧户身份原样保留：旧 token 仍能访问旧户、hh 不变，且看不到 A 户任何成员（0 串户）
+    const bMeOld = await api('/v1/households/me', { token: b.body.token })
+    eq(bMeOld.status, 200, '3.5 旧 token 对旧户 GET /v1/households/me 仍 200')
+    eq(tokenHh(b.body.token), b.body.household_id, '3.5a 旧 token hh 仍指向 B 自己户')
+    const bMembersOld = await api('/v1/members', { token: b.body.token })
+    eq(bMembersOld.body.member_count, 1, '3.5b 旧 token 看旧户仍只有 1 人')
+    ok(
+      !bMembersOld.body.members.some((m) => m.user_id === ownerId),
+      '3.5c 旧 token 看不到 A 户成员（0 串户：各自看各自户）',
+      bMembersOld.body
+    )
+    redteam('join_cross_household', 'POST', '/v1/members/join', cross.status, 'ALLOW(多身份)')
 
     const codeBad = await api('/v1/members/join', {
       method: 'POST',
@@ -211,17 +226,20 @@ async function runMain() {
       token: b.body.token,
       body: { code: codeA, display_name: '二儿子' }
     })
-    eq(bJoin.status, 200, '4.7 退出后可加入新家庭（§5.1 第 1 行）')
-    eq(bJoin.body.household_id, owner.body.household_id, '4.8 换发的是新家庭的令牌')
-    eq(bJoin.body.already_member, false, '4.9 标记为首次加入')
-    eq(bJoin.body.member_count, 2, '4.10 加入后人数 2')
+    // §3 已用 codeMulti 让 B 成为 A 户成员；这里再用 codeA 命中"目标户已有活跃行"的幂等分支，
+    // 不消耗码、不重复插行。TB/bId 取幂等响应换发的新令牌，供 §4.11~§5.5 原样使用。
+    eq(bJoin.status, 200, '4.7 已是目标户成员时重扫码：幂等成功 200')
+    eq(bJoin.body.household_id, owner.body.household_id, '4.8 换发的是 A 户的令牌')
+    eq(bJoin.body.already_member, true, '4.9 标记 already_member（幂等，非首次加入）')
+    eq(bJoin.body.member_count, 2, '4.10 A 户人数仍为 2（没有重复建行）')
     const TB = bJoin.body.token
     const bId = bJoin.body.user_id
 
+    // 复用 §3 真正被消耗掉的 codeMulti（幂等分支不消耗 codeA，所以这里不能用 codeA 造夹具）
     const bJoinAgain = await api('/v1/members/join', {
       method: 'POST',
       token: TB,
-      body: { code: codeA }
+      body: { code: codeMulti }
     })
     eq(bJoinAgain.status, 400, '4.11 邀请码一次性：复用被拒（§5.1 第 8 行）')
     eq(bJoinAgain.body.code, 'INVITE_CODE_USED', '4.12 错误码区分「已使用」')

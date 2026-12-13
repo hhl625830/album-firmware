@@ -36,6 +36,8 @@ import {
   MemberActor,
   MemberListOut,
   MemberView,
+  MyHouseholdsOut,
+  MyHouseholdView,
   RemoveOut,
   TransferOut
 } from './member.types'
@@ -233,29 +235,24 @@ export class MemberService {
 
       const householdId = invite.household_id
 
-      /* 锁住 user 行：同一个人并发用两个不同码加入时，第二个会等第一个提交后再判 R5 */
+      /* 锁住 user 行：同一个人并发用两个不同码加入时，第二个会等第一个提交后再判容量 */
       const user = (await q<{ id: string }>('SELECT id FROM users WHERE id = $1 FOR UPDATE', [userId]))[0]
       if (!user) throw unauthorized('USER_NOT_FOUND', '账号不存在，请重新登录')
 
       /*
-       * R5 的**服务层**判定：一个微信号同时只能在一个家庭里。
-       * 必须先给中文 400 —— 只靠 `members_one_active_household_idx` 兜底的话，
-       * 用户看到的是一条唯一约束 500，而 PRD §5.1 第 6 行要的是「给出中文原因」。
+       * 多活跃户语义（R5 已由产品决策放开）：一个人可同时属于多个 household。
+       * 活跃行必须**按目标户查**——不加上 household_id 时，多个活跃户会随机取到其中一户，
+       * 幂等判定与"是否新增"就全乱了。旧户身份不退出、不搬数据。
        */
       const active = (
         await q<{ household_id: string }>(
-          'SELECT household_id FROM members WHERE user_id = $1 AND left_at IS NULL LIMIT 1',
-          [userId]
+          `SELECT household_id FROM members
+            WHERE user_id = $1 AND household_id = $2 AND left_at IS NULL LIMIT 1`,
+          [userId, householdId]
         )
       )[0]
 
       if (active) {
-        if (active.household_id !== householdId) {
-          throw badRequest(
-            'MEMBER_IN_OTHER_HOUSEHOLD',
-            '这个微信号已经加入其他家庭。请先在原家庭退出（户主请先转移户主或解散家庭），再加入新家庭'
-          )
-        }
         // 幂等：本来就是这个家的成员 → 换发令牌，但不消耗邀请码（重扫同一个码不该报错）
         const count = await this.activeCount(q, householdId)
         const tokens = signSession(userId, householdId)
@@ -313,11 +310,13 @@ export class MemberService {
   /* ---------------------------------------------------------------- 移除 */
 
   /**
-   * 户主移除成员。**只动 `members` 一行**：
+   * 户主移除成员。只动 `members` 一行，外加清掉被移除者仍指向本户的当前户指针：
    * 照片（assets）与该成员的 pending 命令一律不动 —— 照片属户不属人（§1.1），
    * 而"照片仍在屏上、后续仍显示"是 PRD §5.1 第 4 行的原文要求。
    *
    * 即时失效不靠这里：`left_at` 一写，被移除者的下一个请求就被 `MemberGuard` 挡住。
+   * `users.active_household_id` 只在仍指向本户时清空；多活跃户下用户后来显式选的其它户
+   * 不能被这次移除抹掉（`GET /v1/households/mine` 直接读这个指针回显）。
    */
   async remove(householdId: string, actor: MemberActor, targetUserId: string): Promise<RemoveOut> {
     this.assertOwner(actor, '移除成员')
@@ -343,6 +342,12 @@ export class MemberService {
           WHERE id = $1 AND household_id = $2`,
         [target.id, householdId, actor.userId]
       )
+      // 被移除者若正把本户当"当前户"，清掉这个选择记录，避免 mine / 登录回显 stale 指针。
+      await q(
+        `UPDATE users SET active_household_id = NULL
+          WHERE id = $1 AND active_household_id = $2`,
+        [targetUserId, householdId]
+      )
       return { user_id: targetUserId, removed: true as const }
     })
   }
@@ -352,6 +357,8 @@ export class MemberService {
    *
    * 户主不能直接退出（R7）：否则立刻出现无主 household，而"一户恰一 owner"是唯一索引
    * 钉死的硬约束。户主只有两条路 —— 转移，或解散。
+   *
+   * 退出时与移除一样清掉仍指向本户的当前户指针，只改自己、不碰其它户的选择记录。
    */
   async leave(householdId: string, userId: string): Promise<RemoveOut> {
     return this.db.tx(async (q) => {
@@ -368,6 +375,11 @@ export class MemberService {
       }
 
       await q('UPDATE members SET left_at = now(), updated_at = now() WHERE id = $1', [row.id])
+      await q(
+        `UPDATE users SET active_household_id = NULL
+          WHERE id = $1 AND active_household_id = $2`,
+        [userId, householdId]
+      )
       return { user_id: userId, removed: true as const }
     })
   }
@@ -414,9 +426,10 @@ export class MemberService {
   /* ---------------------------------------------------------------- 解散 */
 
   /**
-   * 解散家庭（仅户主）。一个事务内四件事，顺序即语义：
-   *   ① 户软删（`dissolved_at`）  ② 成员全部 left_at  ③ 设备全部 unbound
-   *   ④ 照片全部 deleted_at（进保留期），顺带作废 pending 命令与在途邀请码。
+   * 解散家庭（仅户主）。一个事务内五件事，顺序即语义：
+   *   ① 户软删（`dissolved_at`）  ② 成员全部 left_at + 清掉仍指向本户的当前户指针
+   *   ③ 设备全部 unbound  ④ 照片全部 deleted_at（进保留期）
+   *   ⑤ 顺带作废 pending 命令与在途邀请码。
    *
    * 为什么必须先写 `dissolved_at`：它是幂等闸门。重复点解散时 ① 命中 0 行就整体回滚，
    * 不会把"已解散"的家庭再清一遍（也不会把 ③④ 的计数刷成 0 骗人）。
@@ -434,11 +447,21 @@ export class MemberService {
       )[0]
       if (!house) throw conflict('HOUSEHOLD_DISSOLVED', '该家庭已解散')
 
-      const members = await q<{ id: string }>(
+      const members = await q<{ id: string; user_id: string }>(
         `UPDATE members SET left_at = now(), updated_at = now()
-          WHERE household_id = $1 AND left_at IS NULL RETURNING id`,
+          WHERE household_id = $1 AND left_at IS NULL RETURNING id, user_id`,
         [householdId]
       )
+      // 被解散户的成员若正把本户当"当前户"，一并清掉选择记录；
+      // 只清本次 left 的用户且只清仍指向本户的指针，不误伤其后来显式选的其它户。
+      // house 的 dissolved_at 幂等闸门保证重复解散整体回滚，这里不会重复执行。
+      if (members.length > 0) {
+        await q(
+          `UPDATE users SET active_household_id = NULL
+            WHERE active_household_id = $1 AND id = ANY($2::uuid[])`,
+          [householdId, members.map((m) => m.user_id)]
+        )
+      }
       const devices = await q<{ id: string }>(
         `UPDATE devices SET unbound_at = now(), secret_hash = NULL
           WHERE household_id = $1 AND unbound_at IS NULL RETURNING id`,
@@ -529,13 +552,16 @@ export class MemberService {
   }
 
   /**
-   * T12 接受：消费主体只来自会话 `user_id`，目标户号**只从码查**，不信客户端。
+   * 接受邀请：消费主体只来自会话 `user_id`，目标户号**只从码查**，不信客户端。
    *
-   * 四条防串户缺一不可：①码存在/未用/未过期 ②目标户存在 ③已在目标户→幂等
-   * ④已在其他户→只有"旧户空壳（1 成员 + 0 设备 + 0 有效资产）"才同事务迁入，
-   * 否则 409 且**绝不写任何跨户 members 行**（不静默丢照片）。
+   * 多活跃户语义（产品定稿）：加入新家 = **只新增一条目标户成员行**。
+   * 旧户成员身份原样保留（owner / 设备 / 资产 / 命令 / place epoch 一概不动），
+   * 不退出、不搬数据；旧 token 对旧户继续有效（MemberGuard 按 user_id + token.hh 双条件查）。
    *
-   * 必须重签会话：旧 token 的 hh 指向旧户，不换发等于"人进了新户、会话还在旧户"。
+   * 校验三条：①码存在/未用/未过期 ②目标户存在 ③目标户已有活跃行→幂等 joined:false。
+   * 活跃行查询**必须带 household_id**：多身份下不带会随机取到别的户。
+   *
+   * 必须重签会话：新 token 的 hh 指向目标户，否则客户端进的还是旧家。
    */
   async acceptInvite(userId: string, code: string): Promise<InviteAcceptOut> {
     if (!INVITE_CODE_RE.test(code)) throw badRequest('INVALID_ARGUMENT', '邀请码是 6 位数字')
@@ -552,32 +578,36 @@ export class MemberService {
 
       // ② 目标户必须存在（未被物理清理）
       const target = (
-        await q<{ id: string }>('SELECT id FROM households WHERE id = $1', [invite.household_id])
+        await q<{ id: string; name: string }>(
+          'SELECT id, name FROM households WHERE id = $1',
+          [invite.household_id]
+        )
       )[0]
       if (!target) throw notFound('INVITE_NOT_FOUND', '邀请码对应的家庭不存在')
 
-      // ③/④ 锁住 user 的活跃成员行：同一个人并发用两个码时第二个在此排队
+      /*
+       * ③ 查**目标户**的活跃成员行（必须带 household_id，多身份下不可省略）。
+       * 已在目标户 → 幂等成功，先于 used_at / 过期判定：
+       * 第一次 accept 成功后码已 used，若先判 used，弱网重复点击会拿 409。
+       * SELF_INVITE 也落这里，不单独报错。旧户身份一律不查、不动。
+       */
       const active = (
-        await q<{ id: string; household_id: string; role: string }>(
-          `SELECT id, household_id, role FROM members
-            WHERE user_id = $1 AND left_at IS NULL FOR UPDATE`,
-          [userId]
+        await q<{ role: string }>(
+          `SELECT role FROM members
+            WHERE user_id = $1 AND household_id = $2 AND left_at IS NULL FOR UPDATE`,
+          [userId, invite.household_id]
         )
       )[0]
 
-      /*
-       * ③ 已在目标户 → 幂等成功，**先于 used_at / 过期判定**：
-       * 用户第一次 accept 成功后码已被标记 used，若先判 used 就会返回 409，
-       * 弱网下"重复点击"会被当成失败（验收⑦要求 200 joined:false）。
-       * SELF_INVITE（自己发自己用）也落在这里，不单独报错。
-       */
-      if (active && active.household_id === invite.household_id) {
+      if (active) {
         const tokens = signSession(userId, invite.household_id)
         return {
           household_id: invite.household_id,
+          household_name: target.name,
           role: active.role === 'owner' ? 'owner' : 'member',
           joined: false,
-          tokens
+          tokens,
+          previous_households_kept: true
         }
       }
 
@@ -585,32 +615,6 @@ export class MemberService {
       if (invite.used_at) throw conflict('INVITE_USED', '邀请码已被使用')
       if (new Date(invite.expires_at).getTime() <= Date.now()) {
         throw new ApiError(410, 'INVITE_EXPIRED', '邀请码已过期')
-      }
-
-      if (active && active.household_id !== invite.household_id) {
-        const empty = (
-          await q<{ members: number; devices: number; assets: number }>(
-            `SELECT (SELECT count(*)::int FROM members
-                      WHERE household_id = $1 AND left_at IS NULL) AS members,
-                    (SELECT count(*)::int FROM devices
-                      WHERE household_id = $1 AND unbound_at IS NULL) AS devices,
-                    (SELECT count(*)::int FROM assets
-                      WHERE household_id = $1 AND deleted_at IS NULL) AS assets`,
-            [active.household_id]
-          )
-        )[0]
-        if (!empty || empty.members !== 1 || empty.devices !== 0 || empty.assets !== 0) {
-          // 不静默丢内容：非空旧户一律拒绝，且事务到此为止 → 不会产生跨户 members 行
-          throw conflict(
-            'HOUSEHOLD_NOT_EMPTY',
-            '你已有一个非空家庭（含其他成员/相框/照片），不能迁入；请先处理原家庭'
-          )
-        }
-        // 空壳户：同事务删旧活跃行（唯一索引要求 user 同时只能有一个活跃户），再插新行
-        await q('DELETE FROM members WHERE id = $1 AND household_id = $2', [
-          active.id,
-          active.household_id
-        ])
       }
 
       await q(
@@ -626,8 +630,78 @@ export class MemberService {
       ])
 
       const tokens = signSession(userId, invite.household_id)
-      return { household_id: invite.household_id, role: 'member' as const, joined: true, tokens }
+      return {
+        household_id: invite.household_id,
+        household_name: target.name,
+        role: 'member' as const,
+        joined: true,
+        tokens,
+        previous_households_kept: true
+      }
     })
+  }
+
+  /**
+   * `GET /v1/households/mine`：列出我的所有活跃户。
+   * 只读成员表，绝不按 token.hh 过滤（那正好会把"其它家"藏掉）——
+   * 身份由 user_id 界定，数据仍只在各户自己的接口里按 token.hh 取，0 串户。
+   */
+  async myHouseholds(userId: string): Promise<MyHouseholdsOut> {
+    const user = await this.db.one<{ active_household_id: string | null }>(
+      'SELECT active_household_id FROM users WHERE id = $1',
+      [userId]
+    )
+    if (!user) throw unauthorized('USER_NOT_FOUND', '账号不存在，请重新登录')
+
+    const rows = await this.db.query<{
+      household_id: string
+      name: string
+      role: string
+      joined_at: Date
+      member_count: number | string
+      device_count: number | string
+      device_names: string[] | null
+    }>(
+      `SELECT m.household_id, h.name, m.role, m.created_at AS joined_at,
+              (SELECT count(*) FROM members mm
+                WHERE mm.household_id = m.household_id AND mm.left_at IS NULL) AS member_count,
+              (SELECT count(*) FROM devices d
+                WHERE d.household_id = m.household_id AND d.unbound_at IS NULL) AS device_count,
+              (SELECT COALESCE(array_agg(d.name ORDER BY d.name), '{}')
+                 FROM devices d
+                WHERE d.household_id = m.household_id AND d.unbound_at IS NULL) AS device_names
+         FROM members m JOIN households h ON h.id = m.household_id
+        WHERE m.user_id = $1 AND m.left_at IS NULL
+        ORDER BY (m.household_id = $2) DESC, m.created_at ASC, m.id ASC`,
+      [userId, user.active_household_id]
+    )
+
+    const households: MyHouseholdView[] = rows.map((r) => ({
+      household_id: r.household_id,
+      name: r.name,
+      role: r.role === 'owner' ? 'owner' : 'member',
+      joined_at: new Date(r.joined_at).toISOString(),
+      member_count: Number(r.member_count),
+      device_count: Number(r.device_count),
+      device_names: r.device_names || [],
+      is_current: r.household_id === user.active_household_id
+    }))
+    return {
+      households,
+      active_household_id: user.active_household_id,
+      needs_selection: households.length > 1 && !user.active_household_id
+    }
+  }
+
+  /** `PUT /v1/households/me/name`：仅 owner 改当前户名；名字只属于户，不影响任何资产 */
+  async renameHousehold(householdId: string, actor: MemberActor, name: string) {
+    if (actor.role !== 'owner') throw forbidden('NOT_OWNER', '只有户主可以修改家庭名')
+    const row = await this.db.one<{ name: string }>(
+      'UPDATE households SET name = $2 WHERE id = $1 RETURNING name',
+      [householdId, name]
+    )
+    if (!row) throw notFound('HOUSEHOLD_NOT_FOUND', '家庭不存在')
+    return { household_id: householdId, name: row.name }
   }
 
   /**

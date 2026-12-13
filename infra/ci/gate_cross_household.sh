@@ -47,7 +47,7 @@ claim-cross-household:test/claim-cross-household.mjs"
 # 修改规则：**新增一条用例必须在这里加一行**，否则门禁按"未登记条目"报 FAIL。
 CHECKLIST="$TMPBASE/checklist.txt"
 cat >"$CHECKLIST" <<'CHECKLIST'
-join_cross_household|POST|/v1/members/join|400|DENY(跨户)
+join_cross_household|POST|/v1/members/join|200|ALLOW(多身份)
 join_code_not_found|POST|/v1/members/join|400|DENY(码不存在)
 join_code_format|POST|/v1/members/join|400|DENY(格式)
 join_code_reused|POST|/v1/members/join|400|DENY(码复用)

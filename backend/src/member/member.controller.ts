@@ -12,9 +12,10 @@
  * 但入口不存在不等于接口安全：这一层仍然 403（service 的 `assertOwner`），
  * 因为客户端可以绕过界面直接发请求。
  */
-import { Body, Controller, Delete, Get, HttpCode, Param, Post, Req, UseGuards } from '@nestjs/common'
+import { Body, Controller, Delete, Get, HttpCode, Param, Post, Put, Req, UseGuards } from '@nestjs/common'
 import { CtxRequest, MemberGuard, SessionGuard, ctxOf, memberActorOf } from '../common/auth'
 import { asObject, badRequest, optString, reqString, requestIp } from '../common/http'
+import { AuthService } from '../auth/auth.service'
 import { MemberService } from './member.service'
 import { INVITE_CODE_LEN, INVITE_CODE_RE } from './member.types'
 
@@ -146,5 +147,50 @@ export class ClaimResolveController {
     const b = asObject(body)
     const code = reqString(b, 'code', INVITE_CODE_LEN)
     return { kind: await this.members.resolveCode(code) }
+  }
+}
+
+/**
+ * 多活跃户：列户 / 切户 / 改名。
+ *
+ * 前两条**只挂 SessionGuard**：当前 token 可能指向一个已被移除的户，
+ * 挂 MemberGuard 会让人连"看看我属于哪些家 / 切到有效的家"都进不去（死锁式体验）。
+ * 切户是唯一合法需要客户端指定户号的接口，字段名用 `target_household_id` ——
+ * 全局 NoHouseholdIdGuard 精确匹配 household_id/householdId，不会误拦，防线零削弱。
+ */
+@Controller('v1/households')
+export class MyHouseholdsController {
+  constructor(
+    private readonly members: MemberService,
+    private readonly auth: AuthService
+  ) {}
+
+  /** 列出我的所有活跃户（不按 token.hh 过滤——否则正好把"其它家"藏掉） */
+  @Get('mine')
+  @UseGuards(SessionGuard)
+  mine(@Req() req: CtxRequest) {
+    return this.members.myHouseholds(ctxOf(req).userId as string)
+  }
+
+  /** 切换当前户：只改用户级偏好 + 重签 token，旧 token 对旧户继续有效 */
+  @Post('switch')
+  @HttpCode(200)
+  @UseGuards(SessionGuard)
+  switch(@Req() req: CtxRequest, @Body() body: unknown) {
+    const b = asObject(body)
+    const target = reqString(b, 'target_household_id', 64)
+    if (!UUID_RE.test(target)) throw badRequest('INVALID_ARGUMENT', 'target_household_id 必须是 uuid')
+    return this.auth.switchHousehold(ctxOf(req).userId as string, target)
+  }
+
+  /** 改名：仅 owner；走 MemberGuard 取库里的真实角色，不信令牌 */
+  @Put('me/name')
+  @UseGuards(SessionGuard, MemberGuard)
+  rename(@Req() req: CtxRequest, @Body() body: unknown) {
+    const b = asObject(body)
+    const name = reqString(b, 'name', 64).trim()
+    if (!name) throw badRequest('INVALID_ARGUMENT', 'name 不能是空白')
+    const ctx = ctxOf(req)
+    return this.members.renameHousehold(ctx.householdId, memberActorOf(ctx), name)
   }
 }

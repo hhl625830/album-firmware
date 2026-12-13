@@ -104,11 +104,36 @@ export interface InviteIssueOut {
 /** `POST /v1/households/invites/:code/accept` —— 200 */
 export interface InviteAcceptOut {
   household_id: string
+  /** 目标户名（迁移后家庭名可区分） */
+  household_name: string
   /** 新加入恒为 'member'；幂等重放（含自己用自己码）返回库里的真实角色 */
   role: MemberRole
   /** false = 本来就在目标户（幂等重放/自己用自己码），不消耗邀请码 */
   joined: boolean
   tokens: { token: string; refresh_token: string; expires_in: number }
+  /** true = 旧户成员身份原样保留（多活跃户语义），不退出、不搬数据 */
+  previous_households_kept?: true
+}
+
+/** `GET /v1/households/mine` 的一项 */
+export interface MyHouseholdView {
+  household_id: string
+  name: string
+  role: MemberRole
+  joined_at: string
+  member_count: number
+  device_count: number
+  device_names: string[]
+  /** 是否等于 users.active_household_id */
+  is_current: boolean
+}
+
+/** `GET /v1/households/mine` 响应 */
+export interface MyHouseholdsOut {
+  households: MyHouseholdView[]
+  active_household_id: string | null
+  /** active 为空且活跃户 > 1 → 强制选一次 */
+  needs_selection: boolean
 }
 
 /** `POST /v1/claim/resolve` —— 200，前端 bind 页按 kind 分流，绝不猜码类型 */

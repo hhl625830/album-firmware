@@ -12,9 +12,14 @@
  * 这是"token 绑 user+household、不绑 membership 行"的必然后果；再入需要户主发新邀请码，
  * 因此不构成越权，但产品若要求"旧会话彻底作废"需要另一条机制（token 版本号）。
  *
+ * §4 是 V1.8 多活跃户语义的补充：一个人同时在两个户里，被 A 户移除后
+ * **只**让 A 户的 token 失效，B 户的 token 与成员关系必须原样 —— 且 B 的 token
+ * 仍然进不去 A 户（多身份不等于跨户通行证）。
+ *
  * 运行：node test/qa-revocation-sweep.mjs（需先 npm run build）
  */
 import { spawn } from 'node:child_process'
+import { createHash } from 'node:crypto'
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
@@ -57,6 +62,17 @@ async function api(p, opts = {}) {
   return { status: res.status, body }
 }
 const login = (code) => api('/v1/auth/wechat/login', { method: 'POST', body: { code } })
+const claims = (token) => JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString())
+const sha256 = (s) => createHash('sha256').update(s).digest('hex')
+const ticketBody = (seed) => ({
+  bytes: 1024,
+  content_sha256: sha256(seed),
+  layers: [
+    { layer: 'L0', width: 640, height: 480 },
+    { layer: 'L1', width: 800, height: 480 },
+    { layer: 'L2', width: 320, height: 192 }
+  ]
+})
 
 const server = spawn(process.execPath, ['dist/main.js'], {
   cwd: CWD,
@@ -186,6 +202,165 @@ async function run() {
     `     [登记行为] 再入同户后，移除前的旧 token → ${oldAfterRejoin.status} ${oldAfterRejoin.body?.code || 'OK'}` +
       '（token 绑 user+household 不绑 membership 行；再入需户主发码，故非越权）'
   )
+
+  /* ---------------------------------------------------------------------
+   * 4. 多身份吊销隔离：G 同时在 X、Y 两户，被 X 移除后 Y 必须完好无损，
+   *    且 Y 的 token 仍然进不去 X（多身份 ≠ 跨户通行证）。
+   * ------------------------------------------------------------------- */
+  console.log('\n4. 多身份吊销隔离（G 同时在 X/Y 户，被 X 移除只失效 X）')
+  const ownerX = await login('revoke-owner-x')
+  const ownerY = await login('revoke-owner-y')
+  const guestG = await login('revoke-guest-g')
+  ok(!!ownerX.body.token && !!ownerY.body.token && !!guestG.body.token, '4.0 三个账号登录成功')
+  const hhX = ownerX.body.household_id
+  const hhY = ownerY.body.household_id
+  const hhOwn = guestG.body.household_id
+  ok(new Set([hhX, hhY, hhOwn]).size === 3, '4.0b 三户互不相同', { hhX, hhY, hhOwn })
+
+  const invX = await api('/v1/members/invites', { method: 'POST', token: ownerX.body.token, body: {} })
+  const joinX = await api('/v1/members/join', {
+    method: 'POST',
+    token: guestG.body.token,
+    body: { code: invX.body.code, display_name: 'G' }
+  })
+  eq(joinX.status, 200, '4.1 G 加入 X 户 200')
+  const TOKEN_GX = joinX.body.token
+  const userG = joinX.body.user_id
+  eq(claims(TOKEN_GX).hh, hhX, '4.2 TOKEN_GX 的 hh claim = X 户')
+
+  const invY = await api('/v1/members/invites', { method: 'POST', token: ownerY.body.token, body: {} })
+  const joinY = await api('/v1/members/join', {
+    method: 'POST',
+    token: TOKEN_GX, // 用"属于 X 的 token"再加入 Y：join 只挂 SessionGuard，身份取 sub
+    body: { code: invY.body.code, display_name: 'G' }
+  })
+  eq(joinY.status, 200, '4.3 G 再用 X 户 token 加入 Y 户 200（多身份新增）')
+  const TOKEN_GY = joinY.body.token
+  eq(joinY.body.household_id, hhY, '4.4 join 响应 household_id = Y 户')
+  eq(claims(TOKEN_GY).hh, hhY, '4.5 TOKEN_GY 的 hh claim = Y 户')
+
+  const yMembersBefore = await api('/v1/members', { token: ownerY.body.token })
+  const yAssetsBefore = await api('/v1/assets?limit=50', { token: ownerY.body.token })
+  eq(yMembersBefore.body.member_count, 2, '4.6 夹具：Y 户移除前 2 人（ownerY + G）')
+  ok(
+    yMembersBefore.body.members.some((m) => m.user_id === userG && m.role === 'member'),
+    '4.7 夹具：G 在 Y 户是 member'
+  )
+  const gMineBefore = await api('/v1/households/mine', { token: TOKEN_GY })
+  eq(gMineBefore.body.households.length, 3, '4.8 夹具：G 此时有 3 个活跃户（自有 + X + Y）')
+
+  // X 户专属资产与设备：稍后证明 G 的 Y token 碰不到它们
+  const assetXRes = await api('/v1/uploads/tickets', {
+    method: 'POST',
+    token: ownerX.body.token,
+    body: ticketBody('revoke-x-asset-1')
+  })
+  eq(assetXRes.status, 201, '4.9 X 户建专属资产（上传票）201')
+  const assetX = assetXRes.body.asset_id
+  ok(!!assetX, '4.10 拿到 X 户资产 id', assetXRes.body)
+  const claimCodeX = await api('/v1/devices/claim-code', {
+    method: 'POST',
+    token: ownerX.body.token,
+    body: {}
+  })
+  const deviceXRes = await api('/v1/devices/claim', {
+    method: 'POST',
+    body: { code: claimCodeX.body.code, sn: 'QA-SWEEP-X-SN', name: 'X相框' }
+  })
+  eq(deviceXRes.status, 200, '4.11 X 户绑定专属设备 200')
+  const deviceX = deviceXRes.body.device_id
+  ok(!!deviceX, '4.12 拿到 X 户设备 id', deviceXRes.body)
+
+  // 移除 G from X
+  const removedG = await api(`/v1/members/${userG}`, { method: 'DELETE', token: ownerX.body.token })
+  eq(removedG.status, 200, '4.13 ownerX 移除 G 200')
+
+  // 4A. TOKEN_GX 对 X 户的全部会话路由 → 401 MEMBER_REVOKED
+  const X_ROUTES = [
+    ['GET', '/v1/households/me', undefined],
+    ['GET', '/v1/members', undefined],
+    ['GET', '/v1/assets?limit=5', undefined],
+    ['POST', '/v1/uploads/tickets', ticketBody('revoke-x-after-removal')]
+  ]
+  const notRevokedX = []
+  for (const [m, p, body] of X_ROUTES) {
+    const r = await api(p, { method: m, token: TOKEN_GX, body })
+    if (!(r.status === 401 && r.body?.code === 'MEMBER_REVOKED')) {
+      notRevokedX.push(`${m} ${p} → ${r.status} ${r.body?.code}`)
+    }
+  }
+  eq(notRevokedX, [], '4.14 TOKEN_GX 对 X 户四条会话路由全部 401 MEMBER_REVOKED')
+  if (notRevokedX.length) console.log('     漏网：\n       ' + notRevokedX.join('\n       '))
+
+  // 4B. TOKEN_GY 对 Y 户完好（未被殃及）
+  const gyMe = await api('/v1/households/me', { token: TOKEN_GY })
+  eq(gyMe.status, 200, '4.15 TOKEN_GY 对 Y 户 households/me → 200（未被殃及）')
+  // /v1/households/me 响应没有 household_id 字段，等价的户界证明 = hh claim + 成员列表内容
+  eq(claims(TOKEN_GY).hh, hhY, '4.16 TOKEN_GY 仍指向 Y 户（hh claim 未被改）')
+  const gyMembers = await api('/v1/members', { token: TOKEN_GY })
+  eq(gyMembers.status, 200, '4.17 TOKEN_GY 读 Y 户成员 200')
+  ok(
+    gyMembers.body.members.some((m) => m.user_id === userG),
+    '4.18 Y 户成员列表仍含 G'
+  )
+  ok(
+    gyMembers.body.members.some((m) => m.role === 'owner'),
+    '4.19 Y 户 owner 仍在'
+  )
+  eq(gyMembers.body.member_count, yMembersBefore.body.member_count, '4.20 Y 户 member_count 不变（旧户零改动）')
+  const yMembersAfter = await api('/v1/members', { token: ownerY.body.token })
+  eq(yMembersAfter.body.members, yMembersBefore.body.members, '4.21 Y 户成员列表逐字段不变')
+  const yAssetsAfter = await api('/v1/assets?limit=50', { token: ownerY.body.token })
+  eq(yAssetsAfter.body.items, yAssetsBefore.body.items, '4.22 Y 户资产列表逐字段不变')
+
+  // 4C. TOKEN_GY 仍然进不去 X 户（多身份 ≠ 跨户通行证）
+  const gyFavX = await api(`/v1/assets/${assetX}/favorite`, {
+    method: 'POST',
+    token: TOKEN_GY,
+    body: { favorite: true }
+  })
+  eq({ s: gyFavX.status, c: gyFavX.body?.code }, { s: 404, c: 'ASSET_NOT_FOUND' }, '4.23 GY 改 X 户资产收藏 → 404 ASSET_NOT_FOUND')
+  const gyDelX = await api(`/v1/assets/${assetX}`, { method: 'DELETE', token: TOKEN_GY })
+  eq({ s: gyDelX.status, c: gyDelX.body?.code }, { s: 404, c: 'ASSET_NOT_FOUND' }, '4.24 GY 删 X 户资产 → 404')
+  const gyDisplayX = await api(`/v1/devices/${deviceX}/display`, {
+    method: 'POST',
+    token: TOKEN_GY,
+    body: { asset_id: assetX }
+  })
+  eq({ s: gyDisplayX.status, c: gyDisplayX.body?.code }, { s: 404, c: 'DEVICE_NOT_FOUND' }, '4.25 GY 让 X 户相框显示 → 404 DEVICE_NOT_FOUND')
+  const gyRenameX = await api(`/v1/devices/${deviceX}`, {
+    method: 'PUT',
+    token: TOKEN_GY,
+    body: { name: '被 GY 改名' }
+  })
+  eq({ s: gyRenameX.status, c: gyRenameX.body?.code }, { s: 404, c: 'DEVICE_NOT_FOUND' }, '4.26 GY 改 X 户设备名 → 404')
+  const gyAssets = await api('/v1/assets?limit=50', { token: TOKEN_GY })
+  ok(
+    !(gyAssets.body.items || []).some((a) => a.id === assetX),
+    '4.27 GY 的资产列表里没有 X 户资产（0 串户）'
+  )
+
+  // 4D. 被移除户的 refresh 也换不出会话；剩余身份不受影响
+  const gyRefreshX = await api('/v1/auth/refresh', {
+    method: 'POST',
+    body: { refresh_token: joinX.body.refresh_token }
+  })
+  eq(
+    { s: gyRefreshX.status, c: gyRefreshX.body?.code },
+    { s: 401, c: 'MEMBER_REVOKED' },
+    '4.28 用 X 户 refresh 刷新 → 401 MEMBER_REVOKED（refresh 同样查 left_at）'
+  )
+  const gyRefreshY = await api('/v1/auth/refresh', {
+    method: 'POST',
+    body: { refresh_token: joinY.body.refresh_token }
+  })
+  eq(gyRefreshY.status < 300, true, '4.29 用 Y 户 refresh 刷新 → 2xx（另一身份的会话存活）', gyRefreshY)
+  eq(claims(gyRefreshY.body.token).hh, hhY, '4.30 刷新后 hh 仍是 Y 户（refresh 按 claims.hh 恢复）')
+  const gMineAfter = await api('/v1/households/mine', { token: TOKEN_GY })
+  const mineAfterIds = (gMineAfter.body.households || []).map((h) => h.household_id).sort()
+  eq(mineAfterIds, [hhOwn, hhY].sort(), '4.31 G 的活跃户从 3 变 2：X 消失、Y 与自有户保留')
+  const xMembersAfter = await api('/v1/members', { token: ownerX.body.token })
+  ok(!xMembersAfter.body.members.some((m) => m.user_id === userG), '4.32 X 户成员列表已无 G')
 }
 
 let exitCode = 1
