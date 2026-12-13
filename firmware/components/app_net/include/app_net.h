@@ -151,6 +151,59 @@ app_err_t net_set_wifi(const char *ssid, const char *psk);
  */
 app_err_t net_apply_wifi(const char *ssid, const char *psk);
 
+/* -------------------------------------------------------------------------
+ * V1.9 T35：设备端 Wi-Fi 扫描（异步受理）
+ *
+ * 与 net_apply_wifi() 同一风格：本函数只回答「扫描请求受理了没有」，
+ * 不返回扫描结果。结果由 `WIFI_EVENT_SCAN_DONE` 落到本模块的固定缓存，
+ * 调用方轮询 `net_wifi_scan_state()`，收敛后再 `net_wifi_scan_copy()` 取走。
+ *
+ * 隐私（Q8）：缓存结构**没有 BSSID 字段**，只保留 ssid / rssi / auth；
+ * `wifi_ap_record_t` 不出本文件；任何 APP_LOG* 不打印 SSID/BSSID/口令。
+ * 扫描结果不进入任何上行请求。
+ * ---------------------------------------------------------------------- */
+#define NET_WIFI_SCAN_MAX 12U
+
+/**
+ * 一条扫描结果。固定 40 字节（33 + 1 + 1 + 5 保留），
+ * 12 条 = 480B，整块常驻 PSRAM，不随每次扫描增长。
+ */
+typedef struct {
+    char    ssid[33];   /* 可见 SSID，已保证 NUL 结尾 */
+    int8_t  rssi;       /* dBm，越大越强 */
+    uint8_t auth;       /* wifi_auth_mode_t，仅用于 UI 是否需要密码 */
+    uint8_t reserved[5];/* 对齐/后续扩展位；**禁止**塞 BSSID/MAC */
+} net_wifi_ap_t;
+
+_Static_assert(sizeof(net_wifi_ap_t) == 40, "net_wifi_ap_t 必须固定 40B（12 条=480B）");
+
+typedef enum {
+    NET_WIFI_SCAN_IDLE = 0, /* 从未扫描 / 已被读取后的静止态 */
+    NET_WIFI_SCAN_RUNNING,  /* 已受理，等待 WIFI_EVENT_SCAN_DONE */
+    NET_WIFI_SCAN_DONE,     /* 完成，缓存可读（count 可能为 0） */
+    NET_WIFI_SCAN_FAILED    /* 驱动拒绝或取结果失败 */
+} net_wifi_scan_state_t;
+
+/**
+ * 发起一次异步扫描。
+ *
+ * 返回 APP_OK 表示**受理**；APP_ERR_BUSY 表示已有一轮在途；
+ * APP_ERR_INVALID_STATE 表示当前处于 SoftAP 配网（扫描会扰动 AP）；
+ * APP_ERR_WIFI 表示驱动拒绝（未 start / 未配网等）。
+ */
+app_err_t net_wifi_scan_start(void);
+
+net_wifi_scan_state_t net_wifi_scan_state(void);
+
+/** 当前缓存条数（0..NET_WIFI_SCAN_MAX；按 RSSI 降序） */
+uint8_t net_wifi_scan_count(void);
+
+/**
+ * 把缓存逐条拷进调用方数组（最多 cap 条），返回实际拷贝条数。
+ * 缓存只存 ssid/rssi/auth，不含 BSSID；调用方拿到的就是 UI 可用的全部信息。
+ */
+uint8_t net_wifi_scan_copy(net_wifi_ap_t *out, uint8_t cap);
+
 /**
  * 只清 Wi-Fi 凭据（SSID/密码），**保留**配对凭据与 base_url。
  * 用于让设备重启后进入 SoftAP 配网模式重新选网 —— 与 net_clear_credentials（解绑）

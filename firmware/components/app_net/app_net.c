@@ -121,6 +121,15 @@ static volatile bool     s_prov_mode;   /* 配网进行中：抑制 STA 自动�
 static esp_netif_t      *s_netif;
 static uint32_t          s_rotate_fail;
 
+/* V1.9 T35：扫描结果固定缓存（12×40B，静态内部 RAM 之外没有额外分配）。
+ * 只由 esp_event 回调写、由 UI 任务读，portMUX 保护整块快照。
+ * 结构里没有 BSSID —— 驱动记录只在本文件的 scan_cache_store() 里短暂存在。 */
+/* 12×40B=480B，首次扫描时从 PSRAM 取；内部 RAM 只留指针与计数（<16B）。 */
+static net_wifi_ap_t         *s_scan_ap;
+static uint8_t                s_scan_count;
+static net_wifi_scan_state_t  s_scan_state = NET_WIFI_SCAN_IDLE;
+static portMUX_TYPE           s_scan_mux = portMUX_INITIALIZER_UNLOCKED;
+
 /* ------------------------------------------------------------------ NVS */
 
 static void creds_load(void)
@@ -187,9 +196,112 @@ static void wifi_ps_refresh(void)
     }
 }
 
+/**
+ * WIFI_EVENT_SCAN_DONE：把驱动记录收敛成固定 12 条缓存。
+ *
+ * 隐私边界就在这里：`wifi_ap_record_t` 只在本函数栈/临时堆上存在，
+ * 只拷 ssid / rssi / authmode 三个字段；BSSID 一个字节都不进缓存、不进日志。
+ * 临时缓冲按**截断后的条数**分配（最多 12 条 ≈ 1.2KB 内部 RAM 瞬时），
+ * 取完立即 free，不做永久增长。
+ */
+static void scan_cache_store(void)
+{
+    uint16_t num = 0;
+    if (esp_wifi_scan_get_ap_num(&num) != ESP_OK || num == 0U) {
+        (void)esp_wifi_clear_ap_list();
+        taskENTER_CRITICAL(&s_scan_mux);
+        s_scan_count = 0U;
+        s_scan_state = NET_WIFI_SCAN_DONE;
+        taskEXIT_CRITICAL(&s_scan_mux);
+        APP_LOGI(TAG, "scan_done", "count=0");
+        return;
+    }
+
+    if (s_scan_ap == NULL) {
+        (void)esp_wifi_clear_ap_list();
+        taskENTER_CRITICAL(&s_scan_mux);
+        s_scan_count = 0U;
+        s_scan_state = NET_WIFI_SCAN_FAILED;
+        taskEXIT_CRITICAL(&s_scan_mux);
+        APP_LOGW(TAG, "scan_cache_missing", "stage=done");
+        return;
+    }
+
+    const uint16_t want = (num > NET_WIFI_SCAN_MAX) ? (uint16_t)NET_WIFI_SCAN_MAX : num;
+    wifi_ap_record_t *recs = heap_caps_calloc(want, sizeof(*recs),
+                                              MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+    if (recs == NULL) {
+        (void)esp_wifi_clear_ap_list();
+        taskENTER_CRITICAL(&s_scan_mux);
+        s_scan_count = 0U;
+        s_scan_state = NET_WIFI_SCAN_FAILED;
+        taskEXIT_CRITICAL(&s_scan_mux);
+        APP_LOGW(TAG, "scan_buf_fail", "want=%u", (unsigned)want);
+        return;
+    }
+
+    uint16_t got = want;
+    const esp_err_t err = esp_wifi_scan_get_ap_records(&got, recs);
+    if (err != ESP_OK) {
+        heap_caps_free(recs);
+        (void)esp_wifi_clear_ap_list();
+        taskENTER_CRITICAL(&s_scan_mux);
+        s_scan_count = 0U;
+        s_scan_state = NET_WIFI_SCAN_FAILED;
+        taskEXIT_CRITICAL(&s_scan_mux);
+        APP_LOGW(TAG, "scan_records_fail", "err=%d", (int)err);
+        return;
+    }
+
+    /* 先归零再填：读侧拿 count 与数组是同一把锁，不会看到半张表。 */
+    taskENTER_CRITICAL(&s_scan_mux);
+    s_scan_count = 0U;
+    taskEXIT_CRITICAL(&s_scan_mux);
+
+    uint8_t n = 0U;
+    for (uint16_t i = 0U; i < got && n < NET_WIFI_SCAN_MAX; i++) {
+        /* 隐藏网络（空 SSID）不支持手工输入（PRD 明确不做），直接跳过。 */
+        if (recs[i].ssid[0] == '\0') {
+            continue;
+        }
+        memcpy(s_scan_ap[n].ssid, recs[i].ssid, sizeof(s_scan_ap[n].ssid));
+        s_scan_ap[n].ssid[sizeof(s_scan_ap[n].ssid) - 1] = '\0';
+        s_scan_ap[n].rssi = recs[i].rssi;
+        s_scan_ap[n].auth = (uint8_t)recs[i].authmode;
+        memset(s_scan_ap[n].reserved, 0, sizeof(s_scan_ap[n].reserved));
+        n++;
+    }
+    heap_caps_free(recs);
+
+    /* 按信号强度降序：插入排序对 12 条足够，且不引入 qsort 的比较函数开销。 */
+    for (uint8_t i = 1U; i < n; i++) {
+        const net_wifi_ap_t key = s_scan_ap[i];
+        int16_t j = (int16_t)(i - 1U);
+        while (j >= 0 && s_scan_ap[j].rssi < key.rssi) {
+            s_scan_ap[j + 1] = s_scan_ap[j];
+            j--;
+        }
+        s_scan_ap[j + 1] = key;
+    }
+
+    taskENTER_CRITICAL(&s_scan_mux);
+    s_scan_count = n;
+    s_scan_state = NET_WIFI_SCAN_DONE;
+    taskEXIT_CRITICAL(&s_scan_mux);
+
+    /* 只打数量，不打 SSID/BSSID（A16 口径）。 */
+    APP_LOGI(TAG, "scan_done", "count=%u truncated=%d", (unsigned)n, (int)(num > want));
+}
+
 static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
     (void)arg;
+
+    if (base == WIFI_EVENT && id == WIFI_EVENT_SCAN_DONE) {
+        /* 只收敛结果，不动 net_up / ever_up / paired，也不发 EV_NET_*。 */
+        scan_cache_store();
+        return;
+    }
 
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
         (void)esp_wifi_connect();
@@ -571,6 +683,85 @@ app_err_t net_apply_wifi(const char *ssid, const char *psk)
     APP_LOGI(TAG, "wifi_apply_ble", "ssid_len=%u psk_len=%u",
              (unsigned)strlen(ssid), (unsigned)psk_len);
     return APP_OK;
+}
+
+/* ---------------------------------------------------------- V1.9 T35 扫描 */
+
+app_err_t net_wifi_scan_start(void)
+{
+    /* SoftAP 配网期间不扫：APSTA 下扫描会让热点短暂停 beacon，
+     * 正在用手机连热点的人会看到「忽然断开」。 */
+    if (s_prov_mode) {
+        APP_LOGW(TAG, "scan_reject", "reason=provisioning");
+        return APP_ERR_INVALID_STATE;
+    }
+
+    /* 固定缓存一次性进 PSRAM：12×40B=480B，不随扫描次数增长。
+     * 内部 RAM 只留指针/计数，避免挤占语音与 photo 的连续栈。 */
+    if (s_scan_ap == NULL) {
+        s_scan_ap = heap_caps_calloc(NET_WIFI_SCAN_MAX, sizeof(net_wifi_ap_t),
+                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (s_scan_ap == NULL) {
+            APP_LOGW(TAG, "scan_cache_alloc_fail", "bytes=%u",
+                     (unsigned)(NET_WIFI_SCAN_MAX * sizeof(net_wifi_ap_t)));
+            return APP_ERR_NO_MEM;
+        }
+    }
+
+    taskENTER_CRITICAL(&s_scan_mux);
+    if (s_scan_state == NET_WIFI_SCAN_RUNNING) {
+        taskEXIT_CRITICAL(&s_scan_mux);
+        return APP_ERR_BUSY;
+    }
+    s_scan_count = 0U;
+    s_scan_state = NET_WIFI_SCAN_RUNNING;
+    taskEXIT_CRITICAL(&s_scan_mux);
+
+    /* async=true：受理即返回，结果由 WIFI_EVENT_SCAN_DONE 落缓存。
+     * 与 net_apply_wifi() 的「只受理、不宣称成功」同一语义。 */
+    const esp_err_t err = esp_wifi_scan_start(NULL, false);
+    if (err != ESP_OK) {
+        taskENTER_CRITICAL(&s_scan_mux);
+        s_scan_state = NET_WIFI_SCAN_FAILED;
+        taskEXIT_CRITICAL(&s_scan_mux);
+        APP_LOGW(TAG, "scan_start_fail", "err=%d", (int)err);
+        return APP_ERR_WIFI;
+    }
+    APP_LOGI(TAG, "scan_start", "mode=async");
+    return APP_OK;
+}
+
+net_wifi_scan_state_t net_wifi_scan_state(void)
+{
+    taskENTER_CRITICAL(&s_scan_mux);
+    const net_wifi_scan_state_t st = s_scan_state;
+    taskEXIT_CRITICAL(&s_scan_mux);
+    return st;
+}
+
+uint8_t net_wifi_scan_count(void)
+{
+    taskENTER_CRITICAL(&s_scan_mux);
+    const uint8_t n = s_scan_count;
+    taskEXIT_CRITICAL(&s_scan_mux);
+    return n;
+}
+
+uint8_t net_wifi_scan_copy(net_wifi_ap_t *out, uint8_t cap)
+{
+    if (out == NULL || cap == 0U) {
+        return 0U;
+    }
+    taskENTER_CRITICAL(&s_scan_mux);
+    uint8_t n = (s_scan_ap != NULL) ? s_scan_count : 0U;
+    if (n > cap) {
+        n = cap;
+    }
+    if (n > 0U) {
+        memcpy(out, s_scan_ap, (size_t)n * sizeof(s_scan_ap[0]));
+    }
+    taskEXIT_CRITICAL(&s_scan_mux);
+    return n;
 }
 
 app_err_t net_provision_start(void)

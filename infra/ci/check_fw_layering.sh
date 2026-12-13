@@ -30,6 +30,7 @@ app_photo app_core app_storage app_net
 app_audio app_core
 app_voice app_core app_audio app_net
 app_net app_core
+app_wifisetup app_core app_net
 app_ble app_core app_net
 app_mqtt app_core app_net
 app_ota app_core app_net
