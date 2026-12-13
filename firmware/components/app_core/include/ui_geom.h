@@ -42,6 +42,8 @@ extern "C" {
 
 /** 角标边长（正方形）。64 = 800/12.5，在 480 高的屏上是「看得见但不喧宾夺主」的一档 */
 #define UI_MIC_BADGE_SIZE 64
+/** Wi-Fi 角标边长：与 V1.7 绘制的 44×44 完全一致（不得只放大命中区） */
+#define UI_WIFI_BADGE_SIZE 44
 /** 屏幕边缘留白 */
 #define UI_EDGE_MARGIN 12
 /** 顶部提示横条高度（32px 够放一行 20 号汉字 + 上下各 6px 内边距） */
@@ -56,6 +58,15 @@ extern "C" {
  * 负坐标在下游 memset/裁剪里会被静默当成无符号大数，比不可点更难查。
  */
 cand_rect_t ui_mic_badge_rect(int16_t screen_w, int16_t screen_h);
+
+/**
+ * Wi-Fi 角标矩形（麦克风角标正下方，44×44）。
+ *
+ * display 摆 `s_badge_net` 与 touch 判「点的是不是灰标」必须调**同一个函数**：
+ * 历史事故是 keypad 绘制 88×56、命中 248×79（`app_display_ui.c:75-80`），
+ * 看起来正常、点起来错位。这里不给任何调用方手写偏移的机会。
+ */
+cand_rect_t ui_wifi_badge_rect(int16_t screen_w, int16_t screen_h);
 
 /**
  * 顶部提示横条矩形（静音 / 麦克风故障）。

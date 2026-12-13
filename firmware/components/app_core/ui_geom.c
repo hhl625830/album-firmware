@@ -31,6 +31,27 @@ cand_rect_t ui_mic_badge_rect(int16_t screen_w, int16_t screen_h)
                    UI_MIC_BADGE_SIZE);
 }
 
+cand_rect_t ui_wifi_badge_rect(int16_t screen_w, int16_t screen_h)
+{
+    /* 位置由麦克风角标派生：水平居中于其下，垂直隔一个 UI_EDGE_MARGIN。
+     * 800×480 下 = (734, 88, 44, 44)，与旧版绘制算式逐字段一致。 */
+    const cand_rect_t mb = ui_mic_badge_rect(screen_w, screen_h);
+    if (mb.w <= 0 || mb.h <= 0) {
+        return rect_of(0, 0, 0, 0);
+    }
+
+    const int16_t x = (int16_t)(mb.x + (mb.w - UI_WIFI_BADGE_SIZE) / 2);
+    const int16_t y = (int16_t)(mb.y + mb.h + UI_EDGE_MARGIN);
+
+    /* 屏幕装不下整块时作废：宁可点不到，也不要画/判到屏幕外 */
+    if (x < 0 || y < 0 ||
+        x + UI_WIFI_BADGE_SIZE > screen_w ||
+        y + UI_WIFI_BADGE_SIZE > screen_h) {
+        return rect_of(0, 0, 0, 0);
+    }
+    return rect_of(x, y, UI_WIFI_BADGE_SIZE, UI_WIFI_BADGE_SIZE);
+}
+
 cand_rect_t ui_hint_bar_rect(int16_t screen_w, int16_t screen_h)
 {
     if (screen_h < (int16_t)(UI_HINT_BAR_H + 2 * UI_EDGE_MARGIN)) {

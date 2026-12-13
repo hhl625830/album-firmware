@@ -63,6 +63,8 @@ typedef enum {
  * 做成角标会常亮误报；SD 真实故障走 `EV_SD_FAULT` → SCENE_FAULT + 正文，那才是用户能处理的。
  */
 enum {
+    /* 灰色 Wi-Fi 角标：断网（S3，判据 net_ever_up && !net_up 原样保留）
+     * 或初始化完成但从未连上（S4）。两者图标相同，差异只在用户可读的语义。 */
     DISP_BADGE_NET  = 1u << 0,
     DISP_BADGE_MUTE = 1u << 1,
     /* 检索降级但仍返回了候选（engine != hybrid）。PRD §5 L4 的裁定：
@@ -77,7 +79,11 @@ enum {
      * 绝不会改 main / 覆盖 title / text / 抢候选条。
      * 写者唯一：disp_policy（来自 disp_env_t.new_photo_hint）。
      */
-    DISP_BADGE_NEW_PHOTO = 1u << 3
+    DISP_BADGE_NEW_PHOTO = 1u << 3,
+    /* V1.9 T33：白色 Wi-Fi 角标（S2，net_up==true 常驻）。
+     * 与 DISP_BADGE_NET 分开而不是复用「有角标 + 再读 net_up」：
+     * 渲染层只拿到帧，不能回读 app_state；两个位让「画哪张图」成为帧的函数。 */
+    DISP_BADGE_NET_ON = 1u << 4
 };
 
 /**

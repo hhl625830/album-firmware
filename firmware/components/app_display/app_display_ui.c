@@ -28,9 +28,10 @@ LV_FONT_DECLARE(ui_font_20);
 LV_FONT_DECLARE(ui_font_28);
 LV_FONT_DECLARE(ui_font_48);
 
-/* Wi-Fi 状态图标（32×32 ARGB8888）。只用「离线」那一版：联网时整个角标是隐藏的，
- * 屏幕上不需要一个「一切正常」的常驻提示。图标资源见 icons/wifi_icon.c，
- * 且必须在 CMakeLists 的 SRCS 里登记 —— 只 declare 不 compile 是链接期找不到符号。 */
+/* Wi-Fi 状态图标（32×32 ARGB8888）：白=已连（V1.9 S2 常驻），灰=断网/未连上。
+ * 两版资源都在 icons/wifi_icon.c，且必须在该组件的 CMakeLists SRCS 里登记 ——
+ * 只 declare 不 compile 是链接期找不到符号。 */
+LV_IMAGE_DECLARE(wifi_icon_on);
 LV_IMAGE_DECLARE(wifi_icon_off);
 
 #define SCR_W          800
@@ -158,8 +159,8 @@ static lv_obj_t *s_badge_new;
 /* 角标尺寸。麦克风角标用 ui_geom.h 的 UI_MIC_BADGE_SIZE，另两个是本文件自己的
  * 排版量（它们不是触摸目标，所以不需要与 touch 共享）。
  * Wi-Fi 角标按图标 32×32 留 6px 内边距 → 44×44。 */
-#define BADGE_NET_W  44
-#define BADGE_NET_H  44
+/* Wi-Fi 角标的尺寸/位置唯一来源是 app_core/ui_geom.h 的 ui_wifi_badge_rect()：
+ * 这里不再保留本地 44 常量，避免画与判各有一套。 */
 #define BADGE_NET_ICON 32
 #define BADGE_DEG_W 140
 #define BADGE_DEG_H  32
@@ -583,14 +584,14 @@ static void place_badges(void)
     lv_obj_set_pos(s_badge_mute, mb.x, mb.y);
     lv_obj_set_size(s_badge_mute, mb.w, mb.h);
 
-    lv_obj_set_pos(s_badge_net,
-                   (int32_t)mb.x + ((int32_t)mb.w - BADGE_NET_W) / 2,
-                   (int32_t)mb.y + mb.h + UI_EDGE_MARGIN);
-    lv_obj_set_size(s_badge_net, BADGE_NET_W, BADGE_NET_H);
+    /* 与 app_touch 判命中同一个函数：不许在这里重写 44 或偏移算式。 */
+    const cand_rect_t wb = ui_wifi_badge_rect(SCR_W, SCR_H);
+    lv_obj_set_pos(s_badge_net, wb.x, wb.y);
+    lv_obj_set_size(s_badge_net, wb.w, wb.h);
 
     lv_obj_set_pos(s_badge_degraded,
                    SCR_W - UI_EDGE_MARGIN - BADGE_DEG_W,
-                   (int32_t)mb.y + mb.h + UI_EDGE_MARGIN + BADGE_NET_H + 8);
+                   (int32_t)mb.y + mb.h + UI_EDGE_MARGIN + UI_WIFI_BADGE_SIZE + 8);
     lv_obj_set_size(s_badge_degraded, BADGE_DEG_W, BADGE_DEG_H);
 
     const cand_rect_t bar = ui_hint_bar_rect(SCR_W, SCR_H);
@@ -608,7 +609,7 @@ static void place_badges(void)
 static void build_badges(lv_obj_t *scr)
 {
     s_badge_net = lv_obj_create(scr);
-    lv_obj_set_size(s_badge_net, BADGE_NET_W, BADGE_NET_H);
+    lv_obj_set_size(s_badge_net, UI_WIFI_BADGE_SIZE, UI_WIFI_BADGE_SIZE);
     lv_obj_set_style_bg_color(s_badge_net, lv_color_hex(COL_CARD), 0);
     lv_obj_set_style_bg_opa(s_badge_net, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(s_badge_net, 0, 0);
@@ -620,7 +621,7 @@ static void build_badges(lv_obj_t *scr)
     s_badge_net_img = lv_image_create(s_badge_net);
     lv_image_set_src(s_badge_net_img, &wifi_icon_off);
     lv_obj_align(s_badge_net_img, LV_ALIGN_CENTER, 0, 0);
-    /* 默认不显示：联网是常态，屏幕上不该常驻一个状态灯（见 s_badge_net_img 的注释） */
+    /* 首帧之前先隐藏；真正的显隐与白/灰由 apply 按 disp_frame 的 badge 位决定 */
     show(s_badge_net, false);
 
     /* ---- 麦克风角标（触摸目标 64×64，几何由 place_badges 从 ui_geom 取）---- */
@@ -663,7 +664,7 @@ static void build_badges(lv_obj_t *scr)
     s_badge_new = lv_obj_create(scr);
     lv_obj_set_size(s_badge_new, 32, 32);
     lv_obj_set_pos(s_badge_new, SCR_W - UI_EDGE_MARGIN - 32,
-                   (int32_t)mb_new.y + mb_new.h + UI_EDGE_MARGIN + BADGE_NET_H + 8 + BADGE_DEG_H + 8);
+                   (int32_t)mb_new.y + mb_new.h + UI_EDGE_MARGIN + UI_WIFI_BADGE_SIZE + 8 + BADGE_DEG_H + 8);
     lv_obj_set_style_bg_color(s_badge_new, lv_color_hex(COL_CARD), 0);
     lv_obj_set_style_bg_opa(s_badge_new, LV_OPA_90, 0);
     lv_obj_set_style_border_width(s_badge_new, 0, 0);
@@ -975,15 +976,18 @@ void display_ui_apply(const disp_frame_t *f, const char *title, const char *text
     default:                 apply_center(f, title, text);  break;
     }
 
-    /* Wi-Fi 状态：**只有断网才画**。联网时整块收起 —— 照片是主角，
-     * 一个「我一切正常」的图标不值得长期占屏（用户原话：连上以后应该自动隐藏）。
-     * 断网用灰色图标（wifi_icon_off），不用红色：这里的语义是"暂时没有网"，
-     * 不是"设备坏了"。 */
-    const bool net_down = (f->badges & DISP_BADGE_NET) != 0;
-    if (net_down) {
+    /* V1.9 T33：Wi-Fi 角标常驻双态。白=已连（S2），灰=断网（S3）或未连上（S4）。
+     * 两个 badge 位互斥由 disp_policy 保证：net_up 为真只给 NET_ON，
+     * 为假只给 NET。白标不可点不在这里做 —— 触摸层命中后二次读 net_up 拦下，
+     * 渲染层只负责画。 */
+    const bool net_on  = (f->badges & DISP_BADGE_NET_ON) != 0;
+    const bool net_off = (f->badges & DISP_BADGE_NET) != 0;
+    if (net_on) {
+        lv_image_set_src(s_badge_net_img, &wifi_icon_on);
+    } else if (net_off) {
         lv_image_set_src(s_badge_net_img, &wifi_icon_off);
     }
-    show(s_badge_net, net_down);
+    show(s_badge_net, net_on || net_off);
 
     show(s_badge_mute, (f->badges & DISP_BADGE_MUTE) != 0);
     show(s_badge_degraded, (f->badges & DISP_BADGE_DEGRADED) != 0);

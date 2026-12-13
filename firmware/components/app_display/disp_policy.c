@@ -210,13 +210,36 @@ disp_frame_t disp_policy_resolve(const ui_model_snapshot_t *snap,
      * BOOT 期不画角标：此时 app_state 里 net_up 还是初值 false，
      * 照实画就是开机一瞬间闪一个"断网"图标 —— 误报比不报更伤信任。
      */
+    /*
+     * V1.9 T33 角标隐藏例外：配网引导页与配对页自带标题，角标不再叠在正文上。
+     * WIFI_* 覆盖页在 T35 追加后沿用同一判据（届时在这里补场景名）。
+     * 只影响 Wi-Fi 角标的显隐；静音角标是触摸目标，仍按原逻辑显示。
+     */
+    const bool wifi_badge_page = (scene != SCENE_NET_CONFIG) && (scene != SCENE_PAIR);
+
     if (f.main != DISP_MAIN_BOOT) {
-        /* 断网角标只在「先连上过、后来又掉线」时点亮。
-         * 开机到拿到 IP 有 1~4 秒，那段时间 net_up 也是 false —— 但它不是断网，
-         * 是还没连上。照实画就是每次开机先闪一个灰色 wifi，用户读到「这机器有毛病」。
-         * 误报比不报更伤信任。 */
-        if (state->net_ever_up && !state->net_up) {
-            f.badges |= DISP_BADGE_NET;
+        if (wifi_badge_page) {
+            /* S3：断网角标只在「先连上过、后来又掉线」时点亮。
+             * 开机到拿到 IP 有 1~4 秒，那段时间 net_up 也是 false —— 但它不是断网，
+             * 是还没连上。照实画就是每次开机先闪一个灰色 wifi，用户读到「这机器有毛病」。
+             * 误报比不报更伤信任。
+             *
+             * ⚠️ 这一行是 V1.7 A3 的误报防线，**不得合并/简化**（V1.9 风险登记）。 */
+            if (state->net_ever_up && !state->net_up) {
+                f.badges |= DISP_BADGE_NET;
+            }
+
+            /* S2：已连网 → 白色常驻。白标不可点由 touch 层二次读 net_up 拦下。 */
+            if (state->net_up) {
+                f.badges |= DISP_BADGE_NET_ON;
+            }
+
+            /* S4：初始化完成（非 BOOT）但从未连上 → 灰色常驻。
+             * 单独一条分支，**不合并进 S3 判据**：S4 是「还没连上」，
+             * S3 是「连过又掉了」，把两者写成一条会让 A3 的冷启动防线失效。 */
+            if (!state->net_ever_up && !state->net_up) {
+                f.badges |= DISP_BADGE_NET;
+            }
         }
         if (state->muted) {
             f.badges |= DISP_BADGE_MUTE;

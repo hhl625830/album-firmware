@@ -157,23 +157,27 @@ int main(void)
 
         st.net_up = true;
         f = disp_policy_resolve(&ph, &st, &env);
-        t_true((f.badges & DISP_BADGE_NET) == 0, "联网 → 无 NET 角标（联网时隐藏）");
+        t_true((f.badges & DISP_BADGE_NET) == 0, "联网 → 不再显示灰标（S3 判据不触发）");
+        t_true((f.badges & DISP_BADGE_NET_ON) != 0, "联网 → 白色 Wi-Fi 角标常驻（S2）");
 
         st.muted = true;
         f = disp_policy_resolve(&ph, &st, &env);
         t_true((f.badges & DISP_BADGE_MUTE) != 0, "静音 → MUTE 角标");
-        t_true((f.badges & DISP_BADGE_NET) == 0, "联网时不误报 NET");
+        t_true((f.badges & DISP_BADGE_NET) == 0, "联网时不误报灰标 NET");
 
         st.net_up = false;
         f = disp_policy_resolve(&ph, &st, &env);
         t_eq_int(f.badges, DISP_BADGE_NET | DISP_BADGE_MUTE, "断网 + 静音 → 两个角标");
 
-        /* 开机还没连上（net_ever_up 仍为 false）：不许报断网，也不许任何角标 */
+        /* S4：初始化完成（scene 已离开 BOOT）但从未连上 → 灰标常驻。
+         * 注意这不是 S3「连过又掉线」，两条分支刻意分开；A3 的冷启动防线
+         * 仍由 S1（BOOT 期不画）保证，见下面的 BOOT 断言。 */
         app_state_t st_cold = mk_state(NULL);
         st_cold.net_up = false;
         st_cold.net_ever_up = false;
         f = disp_policy_resolve(&ph, &st_cold, &env);
-        t_true((f.badges & DISP_BADGE_NET) == 0, "开机未连上不误报断网（关键：避免每次开机闪灰 wifi）");
+        t_true((f.badges & DISP_BADGE_NET) != 0, "非 BOOT 且从未连上 → 灰标（S4）");
+        t_true((f.badges & DISP_BADGE_NET_ON) == 0, "S4 不能误点亮白标");
 
         /* BOOT 期不画：app_state 里 net_up 初值就是 false，照实画会闪一个"断网" */
         const ui_model_snapshot_t boot = mk_snap(SCENE_BOOT);
@@ -182,14 +186,74 @@ int main(void)
         f = disp_policy_resolve(&boot, &st, &env);
         t_eq_int(f.badges, 0, "BOOT 期不画角标（避免开机误报断网）");
 
-        /* 配对界面：正文被配对指令占满，断网只能靠角标说 */
+        /* 配对界面：页面自带标题，V1.9 起 Wi-Fi 角标隐藏（设计 §2.1 隐藏例外） */
         const ui_model_snapshot_t pair = mk_snap(SCENE_PAIR);
         app_state_t st_pair = mk_state(NULL);
         st_pair.net_ever_up = true;
         st_pair.net_up = false;
         f = disp_policy_resolve(&pair, &st_pair, &env);
         t_eq_int(f.main, DISP_MAIN_PAIR, "断网不顶掉配对布局");
-        t_true((f.badges & DISP_BADGE_NET) != 0, "配对界面用角标提示断网");
+        t_true((f.badges & (DISP_BADGE_NET | DISP_BADGE_NET_ON)) == 0,
+               "配对页隐藏 Wi-Fi 角标（页面自带标题）");
+    }
+
+    /* ================= 4b. V1.9 T33 角标四态真值表（S1–S4） =================
+     *
+     * 判据只用既有 app_state 字段，不新增状态。每组断言「Wi-Fi 两位精确等于」，
+     * 避免某个分支同时点亮白/灰（那会让渲染层按 if/else 顺序静默选一张）。
+     * 隐藏例外（NET_CONFIG / PAIR）也在这里钉死：页面上没有角标，就不该有命中区。
+     */
+    {
+        const unsigned wifi_bits = DISP_BADGE_NET | DISP_BADGE_NET_ON;
+
+        ui_model_snapshot_t s_boot = mk_snap(SCENE_BOOT);
+        app_state_t a = mk_state(NULL);
+        a.net_up = true;
+        a.net_ever_up = true;
+        t_eq_int(disp_policy_resolve(&s_boot, &a, &env).badges & wifi_bits, 0,
+                 "S1 BOOT（已连过/已连）→ 不画角标");
+
+        a = mk_state(NULL);
+        a.net_up = false;
+        a.net_ever_up = false;
+        t_eq_int(disp_policy_resolve(&s_boot, &a, &env).badges & wifi_bits, 0,
+                 "S1 BOOT（从未连上）→ 不画角标，冷启动不闪灰");
+
+        const ui_model_snapshot_t s_photo = mk_snap(SCENE_PHOTO);
+        a = mk_state(NULL);
+        a.net_up = true;
+        a.net_ever_up = false; /* 刚拿到 IP，ever_up 可能还没同步 */
+        t_eq_int(disp_policy_resolve(&s_photo, &a, &env).badges & wifi_bits,
+                 DISP_BADGE_NET_ON, "S2 已连网（ever_up=false）→ 只白不灰");
+
+        a.net_ever_up = true;
+        t_eq_int(disp_policy_resolve(&s_photo, &a, &env).badges & wifi_bits,
+                 DISP_BADGE_NET_ON, "S2 已连网（ever_up=true）→ 只白不灰");
+
+        a.net_up = false;
+        t_eq_int(disp_policy_resolve(&s_photo, &a, &env).badges & wifi_bits,
+                 DISP_BADGE_NET, "S3 连过又掉线 → 只灰不白（原误报防线）");
+
+        a.net_ever_up = false;
+        t_eq_int(disp_policy_resolve(&s_photo, &a, &env).badges & wifi_bits,
+                 DISP_BADGE_NET, "S4 非 BOOT 且从未连上 → 灰标");
+
+        const ui_model_snapshot_t s_idle = mk_snap(SCENE_IDLE);
+        t_eq_int(disp_policy_resolve(&s_idle, &a, &env).badges & wifi_bits,
+                 DISP_BADGE_NET, "S4 IDLE 同样显示灰标");
+
+        const ui_model_snapshot_t s_netcfg = mk_snap(SCENE_NET_CONFIG);
+        a = mk_state(NULL);
+        a.net_up = true;
+        a.net_ever_up = true;
+        t_eq_int(disp_policy_resolve(&s_netcfg, &a, &env).badges & wifi_bits, 0,
+                 "NET_CONFIG 页隐藏角标（页面自带标题）");
+
+        const ui_model_snapshot_t s_pair2 = mk_snap(SCENE_PAIR);
+        a.net_up = false;
+        a.net_ever_up = true;
+        t_eq_int(disp_policy_resolve(&s_pair2, &a, &env).badges & wifi_bits, 0,
+                 "PAIR 页隐藏角标（页面自带标题）");
     }
 
     /* ================= 5. 文字透传 ================= */
