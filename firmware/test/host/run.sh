@@ -132,6 +132,9 @@ run t_provision "$HERE/t_provision.c" "$CORE/provision.c"
 # 升级：清单是不可信输入里权限最大的一种；Range 被忽略、摘要晚校验、确认时机，
 # 这三样错了的后果都是"变砖"或"永远升不上去"，只能在 host 上穷举
 run t_ota "$HERE/t_ota.c" "$OTA/ota_manifest.c" "$OTA/ota_sm.c" "$CORE/app_json.c"
+# SCENE_FAULT 永久卡死回归：OTA 真失败进故障页后必须能自动/被事件拉回照片页
+UI_MODEL="$ROOT/firmware/components/app_ui_model"
+run t_fault_recovery "$HERE/t_fault_recovery.c" "$UI_MODEL/fault_recovery.c"
 # 语音状态机：PRD 的四条时间线（5s 起音 / 1.2s 判停 / 10s 上限 / 400ms 下限）。
 # 埋在任务体里就只能上板拿秒表测，而且「改阈值忘了改判断」这类错永远测不出来。
 run t_voice_sm  "$HERE/t_voice_sm.c"  "$VOICE/voice_sm.c"

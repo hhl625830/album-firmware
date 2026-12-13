@@ -8,9 +8,11 @@
 #include "app_core.h"
 #include "app_pair_text.h"
 #include "app_search.h"
+#include "fault_recovery.h"
 
 #include <string.h>
 
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 
@@ -25,6 +27,70 @@ static portMUX_TYPE        s_lock = portMUX_INITIALIZER_UNLOCKED;
  * 也不是快照字段（快照要能被整体拷走做遥测，这个不行）。
  */
 static app_scene_id_t      s_prev_scene = SCENE_IDLE;
+
+/**
+ * 故障提示的最短可见窗口 + 一次性定时器。
+ * 定时器回调**只发事件**，不碰 scene / LVGL：场景的唯一写者始终是 ui_model。
+ */
+static fault_recovery_t    s_fault;
+static esp_timer_handle_t  s_fault_timer = NULL;
+
+/* 恢复路径在本文件后段定义；这里先声明，避免把事件/定时器辅助函数拆到别的文件。 */
+static void set_scene(app_scene_id_t scene);
+static void set_text(const char *title, const char *text);
+static void refresh_asset_from_state(void);
+
+static uint32_t fault_now_ms(void)
+{
+    return (uint32_t)(esp_timer_get_time() / 1000);
+}
+
+static void fault_timer_cb(void *arg)
+{
+    (void)arg;
+    uint32_t token = 0U;
+    taskENTER_CRITICAL(&s_lock);
+    token = fault_recovery_token(&s_fault);
+    taskEXIT_CRITICAL(&s_lock);
+
+    app_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.id = EV_UI_FAULT_RECOVER;
+    ev.len = (uint16_t)sizeof(ev.p.u32);
+    ev.p.u32 = token;
+    (void)app_event_post(&ev); /* 队列满是降级项：恢复失败还有事件通道重试路径 */
+}
+
+/** 进入故障窗口：代际 +1，重新计时，并重启一次性定时器。 */
+static void fault_mark_enter(void)
+{
+    uint32_t token = 0U;
+    taskENTER_CRITICAL(&s_lock);
+    token = fault_recovery_enter(&s_fault, fault_now_ms());
+    taskEXIT_CRITICAL(&s_lock);
+
+    if (s_fault_timer != NULL) {
+        (void)esp_timer_stop(s_fault_timer);
+        (void)esp_timer_start_once(s_fault_timer, (uint64_t)APP_FAULT_VISIBLE_MS * 1000U);
+    }
+    APP_LOGI(TAG, "fault_visible", "token=%u ms=%u", (unsigned)token,
+             (unsigned)APP_FAULT_VISIBLE_MS);
+}
+
+/** 离开故障窗口：先取消代际，再走既有 scene 通道回照片，并清掉故障文案。 */
+static void fault_restore_photo(const char *reason)
+{
+    taskENTER_CRITICAL(&s_lock);
+    fault_recovery_cancel(&s_fault);
+    taskEXIT_CRITICAL(&s_lock);
+    if (s_fault_timer != NULL) {
+        (void)esp_timer_stop(s_fault_timer);
+    }
+    refresh_asset_from_state();
+    set_scene(SCENE_PHOTO);
+    set_text("", "");
+    APP_LOGI(TAG, "fault_recovered", "reason=%s", reason);
+}
 
 static const app_event_id_t s_subscribed[] = {
     EV_NET_UP,          EV_NET_DOWN,        EV_NET_PROV_NEEDED,
@@ -45,6 +111,8 @@ static const app_event_id_t s_subscribed[] = {
     EV_UI_DEBUG_SCENE,
     /* v1.3 T04：SET 短按出绑定二维码。只切场景 + 文案，不联网、不产生命令 */
     EV_UI_SHOW_QR,
+    /* 故障提示最短可见时长到期（由本模块的一次性定时器投递） */
+    EV_UI_FAULT_RECOVER,
 };
 
 /**
@@ -130,6 +198,20 @@ app_err_t ui_model_init(void)
 {
     memset(&s_snapshot, 0, sizeof(s_snapshot));
     s_snapshot.scene = SCENE_BOOT;
+    fault_recovery_init(&s_fault);
+
+    /* 只建一次，后续每次进入 FAULT 复用同一个一次性定时器（stop + start_once）。
+     * 创建失败不阻断 UI：仍可由 EV_PHOTO_READY / 触摸 / 新命令提前退出故障页，
+     * 只是失去「无人操作时超时自愈」这一层保障，日志里必须看得见降级。 */
+    const esp_timer_create_args_t fault_args = {
+        .callback = fault_timer_cb,
+        .arg = NULL,
+        .name = "ui_fault_recover",
+    };
+    if (esp_timer_create(&fault_args, &s_fault_timer) != ESP_OK) {
+        s_fault_timer = NULL;
+        APP_LOGW(TAG, "fault_timer_create_fail", "degrade=no_auto_recover");
+    }
 
     for (size_t i = 0; i < sizeof(s_subscribed) / sizeof(s_subscribed[0]); i++) {
         const app_err_t err = app_event_subscribe(s_subscribed[i], ui_model_on_event, NULL);
@@ -147,6 +229,33 @@ void ui_model_on_event(const app_event_t *ev, void *ctx)
     (void)ctx;
     if (ev == NULL) {
         return;
+    }
+
+    /*
+     * SCENE_FAULT 的出口，统一放在事件分发最前面：
+     *   ① 一次性定时器投递的代际匹配事件 → 到期回照片；
+     *   ② 故障页期间来的照片/触摸/新命令 → 立即回照片，随后事件自身语义照常执行。
+     * 这里只做判定，真正的切场景在 fault_restore_photo()，仍走 set_scene →
+     * app_state_set_scene 的既有通道，不直接调 display。
+     */
+    bool recover_now = false;
+    const uint32_t now_ms = fault_now_ms();
+    taskENTER_CRITICAL(&s_lock);
+    if (ev->id == EV_UI_FAULT_RECOVER) {
+        recover_now = fault_recovery_matches(&s_fault, ev->p.u32) &&
+                      fault_recovery_due(&s_fault, now_ms);
+    } else if (s_snapshot.scene == SCENE_FAULT &&
+               fault_recovery_event_recovers(ev->id)) {
+        recover_now = fault_recovery_active(&s_fault);
+    }
+    taskEXIT_CRITICAL(&s_lock);
+    if (recover_now) {
+        fault_restore_photo((ev->id == EV_UI_FAULT_RECOVER) ? "timeout" : "event");
+    }
+
+    /* 故障入口也集中登记：每次（重新）进入都刷新代际与可见窗口。 */
+    if (fault_recovery_event_enters(ev->id)) {
+        fault_mark_enter();
     }
 
     switch (ev->id) {
@@ -490,6 +599,10 @@ void ui_model_on_event(const app_event_t *ev, void *ctx)
         set_text("", "");
         break;
     }
+
+    case EV_UI_FAULT_RECOVER:
+        /* 恢复已在函数入口按代际完成；这里不重复切场景，避免旧代事件二次刷新。 */
+        break;
 
     default:
         break;

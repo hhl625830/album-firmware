@@ -164,6 +164,11 @@ typedef enum {
     /* 展示结果回执：p.raw[0..3]=app_state.cur_asset_revision，p.raw[4]=1 成功 / 0 失败。
      * 只在渲染层解码并应用到 LVGL 后发送；app_photo 用 revision 关联在途命令。 */
     EV_PHOTO_RENDER_RESULT,
+    /* SCENE_FAULT 的最短可见时长到期。发者：app_ui_model 的一次性定时器回调；
+     * 收者：只有 app_ui_model。p.u32 = 故障代际 token，旧代的迟到事件必须丢弃 ——
+     * 否则一次新失败刚上屏就会被上一代定时器「恢复」掉。
+     * 走事件总线而不是在定时器回调里切场景：场景的唯一写者仍是 ui_model。 */
+    EV_UI_FAULT_RECOVER,
     EV_ID_MAX
 } app_event_id_t;
 
