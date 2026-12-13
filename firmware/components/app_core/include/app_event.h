@@ -169,6 +169,15 @@ typedef enum {
      * 否则一次新失败刚上屏就会被上一代定时器「恢复」掉。
      * 走事件总线而不是在定时器回调里切场景：场景的唯一写者仍是 ui_model。 */
     EV_UI_FAULT_RECOVER,
+    /* ================= V1.9 T34：灰 Wi-Fi 角标的两个入口（只追加） =================
+     * EV_UI_WIFI_OPEN：已绑定设备点灰标；无载荷。
+     *   发者 app_touch；收者 app_wifisetup（T35，入口再校验 paired）。
+     *   丢了：点一下没反应，再点一次。
+     * EV_UI_PROV_HINT：未绑定设备点灰标；无载荷。
+     *   发者 app_touch；收者 app_ui_model —— 回原配网引导（二维码或热点提示），
+     *   **绝不触发扫描**。丢了：用户点了没反应，必须靠再点恢复。 */
+    EV_UI_WIFI_OPEN,
+    EV_UI_PROV_HINT,
     EV_ID_MAX
 } app_event_id_t;
 

@@ -165,6 +165,40 @@ app_err_t touch_handle_gesture(int16_t x0, int16_t y0, int16_t x1, int16_t y1)
         return APP_OK;
     }
 
+    /* V1.9 T34：Wi-Fi 角标（灰标入口）。
+     *
+     * 隐藏页不判：BOOT 期不画（S1）、NET_CONFIG/PAIR 页面自带标题（T33 隐藏例外）。
+     * 页面看不到角标却还能点中，是比"点了没反应"更糟的隐形入口。
+     *
+     * 判据全在 touch_policy_wifi_badge：白标（net_up）返回 NONE，未绑定只回
+     * PROV_HINT。本层只转发事件 —— 扫描入口要等 T35 的 app_wifisetup 接住
+     * EV_UI_WIFI_OPEN，此时发出但无人订阅是预期状态，不代表点击失败。 */
+    if (st.scene != (uint8_t)SCENE_BOOT &&
+        st.scene != (uint8_t)SCENE_NET_CONFIG &&
+        st.scene != (uint8_t)SCENE_PAIR) {
+        const touch_wifi_action_t wa = touch_policy_wifi_badge(
+            CAND_PANEL_W, CAND_PANEL_H, x0, y0, st.net_up, st.paired);
+        if (wa != TOUCH_WIFI_NONE) {
+            if (wa == TOUCH_WIFI_SWALLOW) {
+                /* 白标：吞掉整次手势。**不能**落到下方照片区的「召回」分支，
+                 * 否则点白标会弹出候选条（A5 要求照片页不变）。 */
+                APP_LOGI(TAG, "wifi_badge_swallow", "x=%d y=%d net_up=1", (int)x0, (int)y0);
+                return APP_OK;
+            }
+            app_event_t ev = {0};
+            ev.id  = (wa == TOUCH_WIFI_OPEN) ? EV_UI_WIFI_OPEN : EV_UI_PROV_HINT;
+            ev.len = 0;
+            const app_err_t err = app_event_post(&ev);
+            APP_LOGI(TAG, "wifi_badge", "x=%d y=%d act=%d err=%d",
+                     (int)x0, (int)y0, (int)wa, (int)err);
+            if (err != APP_OK) {
+                /* 总线满：这次点击丢了。不重试 —— 用户再点一次即可。 */
+                APP_LOGW(TAG, "wifi_badge_dropped", "act=%d", (int)wa);
+            }
+            return APP_OK;
+        }
+    }
+
     /* 配对场景：屏上是数字键盘，点和候选条无关。场景判断放在这里而不是让上层
      * 分两个入口 —— 触摸回调不该知道"现在哪一页"，只该知道"这个坐标意味着什么"。 */
     if (st.scene == (uint8_t)SCENE_PAIR) {

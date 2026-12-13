@@ -113,6 +113,8 @@ static const app_event_id_t s_subscribed[] = {
     EV_UI_SHOW_QR,
     /* 故障提示最短可见时长到期（由本模块的一次性定时器投递） */
     EV_UI_FAULT_RECOVER,
+    /* V1.9 T34：未绑定设备点灰标 → 回原配网引导（不进扫描） */
+    EV_UI_PROV_HINT,
 };
 
 /**
@@ -242,7 +244,10 @@ void ui_model_on_event(const app_event_t *ev, void *ctx)
     const uint32_t now_ms = fault_now_ms();
     taskENTER_CRITICAL(&s_lock);
     if (ev->id == EV_UI_FAULT_RECOVER) {
-        recover_now = fault_recovery_matches(&s_fault, ev->p.u32) &&
+        /* 必须仍在故障页才恢复：故障窗口期间用户可能点了灰标回配网引导
+         * （EV_UI_PROV_HINT），此时旧定时器不能再把引导页顶成照片页。 */
+        recover_now = (s_snapshot.scene == SCENE_FAULT) &&
+                      fault_recovery_matches(&s_fault, ev->p.u32) &&
                       fault_recovery_due(&s_fault, now_ms);
     } else if (s_snapshot.scene == SCENE_FAULT &&
                fault_recovery_event_recovers(ev->id)) {
@@ -517,6 +522,22 @@ void ui_model_on_event(const app_event_t *ev, void *ctx)
         /* 已绑定：整条 SET 出码路径作废，当前照片/断网角标一个字都不动。 */
         if (st.paired) {
             APP_LOGW(TAG, "qr_denied", "reason=paired(不打断照片)");
+            break;
+        }
+        const app_scene_id_t want =
+            app_state_home_scene(false, st.qr_payload[0] != '\0');
+        set_scene(want);
+        set_text_ex("用手机连上相框", "在手机小程序里选相框", true);
+        break;
+    }
+
+    case EV_UI_PROV_HINT: {
+        /* V1.9 T34：未绑定设备点灰标。原配网引导优先：有二维码载荷就回 BIND_QR，
+         * 否则回 NET_CONFIG。这里**不触发扫描**，扫描只由 EV_UI_WIFI_OPEN（T35）开。
+         * app_touch 已在 paired=false 时只发本事件，本层不再二次判断 ——
+         * 事件语义就是「回引导」，即使状态在途中变了也不该顺手开扫描。 */
+        app_state_t st;
+        if (app_state_get(&st) != APP_OK) {
             break;
         }
         const app_scene_id_t want =

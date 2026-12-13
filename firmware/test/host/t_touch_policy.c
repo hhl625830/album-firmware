@@ -192,6 +192,48 @@ int main(void)
         t_true(!touch_policy_mic_badge(0, 0, 756, 44), "0×0 屏不命中");
     }
 
+    /* ================= 7b. V1.9 T34：Wi-Fi 灰标入口与 paired 闸门 =================
+     *
+     * 三条产品规则各自钉死，任何一条反转都会在真机上表现为「点白标进了配网」
+     * 或「未绑定设备进了扫描列表」：
+     *   ① 白标（net_up=true）不可点；
+     *   ② 灰标 + 已绑定 → OPEN；
+     *   ③ 灰标 + 未绑定 → PROV_HINT（绝不 OPEN）。
+     * 几何是 ui_wifi_badge_rect() 的 800×480 值 (734,88,44,44)，中心 (756,110)。
+     */
+    {
+        t_eq_int(touch_policy_wifi_badge(CAND_PANEL_W, CAND_PANEL_H, 756, 110, false, true),
+                 TOUCH_WIFI_OPEN, "灰标 + 已绑定 → 打开扫描入口");
+        t_eq_int(touch_policy_wifi_badge(CAND_PANEL_W, CAND_PANEL_H, 756, 110, true, true),
+                 TOUCH_WIFI_SWALLOW, "白标 + 已绑定 → 吞掉点击（A5：不弹候选条）");
+        t_eq_int(touch_policy_wifi_badge(CAND_PANEL_W, CAND_PANEL_H, 756, 110, false, false),
+                 TOUCH_WIFI_PROV_HINT, "灰标 + 未绑定 → 只回原引导（A15）");
+        t_eq_int(touch_policy_wifi_badge(CAND_PANEL_W, CAND_PANEL_H, 756, 110, true, false),
+                 TOUCH_WIFI_SWALLOW, "白标 + 未绑定 → 仍吞掉点击");
+
+        /* 边界：与 ui_rect_hit 同一套半开区间 */
+        t_eq_int(touch_policy_wifi_badge(CAND_PANEL_W, CAND_PANEL_H, 734, 88, false, true),
+                 TOUCH_WIFI_OPEN, "左上角（闭）命中");
+        t_eq_int(touch_policy_wifi_badge(CAND_PANEL_W, CAND_PANEL_H, 778, 110, false, true),
+                 TOUCH_WIFI_NONE, "右边界（开）不命中");
+        t_eq_int(touch_policy_wifi_badge(CAND_PANEL_W, CAND_PANEL_H, 756, 132, false, true),
+                 TOUCH_WIFI_NONE, "下边界（开）不命中");
+        t_eq_int(touch_policy_wifi_badge(CAND_PANEL_W, CAND_PANEL_H, 700, 110, false, true),
+                 TOUCH_WIFI_NONE, "左侧空白不命中");
+        t_eq_int(touch_policy_wifi_badge(CAND_PANEL_W, CAND_PANEL_H, -1, -1, false, true),
+                 TOUCH_WIFI_NONE, "(-1,-1) 不命中");
+
+        /* 小屏装不下 → 不可点，不能因为几何返回零尺寸就默认成 OPEN */
+        t_eq_int(touch_policy_wifi_badge(40, 40, 0, 0, false, true),
+                 TOUCH_WIFI_NONE, "小屏 Wi-Fi 角标不可点");
+        t_eq_int(touch_policy_wifi_badge(800, 120, 756, 110, false, true),
+                 TOUCH_WIFI_NONE, "屏高不足 Wi-Fi 角标不可点");
+
+        /* 与麦克风角标中心不抢同一次触摸：麦克风中心 (756,44) 在 Wi-Fi 上方 */
+        t_eq_int(touch_policy_wifi_badge(CAND_PANEL_W, CAND_PANEL_H, 756, 44, false, true),
+                 TOUCH_WIFI_NONE, "麦克风中心不落入 Wi-Fi 命中区");
+    }
+
     /* ================= 长按（设备端解绑的唯一入口） ================= */
     {
         const int16_t x = 400;

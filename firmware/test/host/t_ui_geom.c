@@ -126,6 +126,72 @@ int main(void)
         t_true(!ui_rect_hit(&zero, 0, 0), "零尺寸永不命中");
     }
 
+    /* ================= 5b. V1.9 T34：Wi-Fi 角标共享几何 =================
+     *
+     * 绘制（app_display_ui.c place_badges）与命中（touch_policy_wifi_badge）
+     * 都调 ui_wifi_badge_rect()，所以这里钉死它的每个字段：
+     * 800×480 = (734,88,44,44)，与旧绘制算式逐字段一致。
+     * 再穷举与麦克风/横条/降级/新照/候选条五者的不相交，以及小屏作废。
+     */
+    {
+        const cand_rect_t wifi = ui_wifi_badge_rect(W, H);
+        t_eq_int(wifi.x, 734, "Wi-Fi 角标 x = 麦克风中心对齐");
+        t_eq_int(wifi.y, 88, "Wi-Fi 角标 y = 麦克风下方 + 留白");
+        t_eq_int(wifi.w, UI_WIFI_BADGE_SIZE, "Wi-Fi 角标宽 = 44（与绘制一致）");
+        t_eq_int(wifi.h, UI_WIFI_BADGE_SIZE, "Wi-Fi 角标高 = 44（与绘制一致）");
+        t_eq_int(wifi.x, badge.x + (badge.w - UI_WIFI_BADGE_SIZE) / 2,
+                 "x 由麦克风角标派生，不另写常量");
+        t_eq_int(wifi.y, badge.y + badge.h + UI_EDGE_MARGIN,
+                 "y 由麦克风角标派生，不另写常量");
+
+        t_true(!overlap(wifi, badge), "Wi-Fi 与麦克风角标不重叠");
+        t_true(!overlap(wifi, bar), "Wi-Fi 与顶部横条不重叠");
+
+        /* 降级角标 (648,140,140,32)、新照角标 (756,180,32,32)：
+         * 与 display 当前布局一致；WIFI y=88..132，降级 y=140 起，留 8px 缝。 */
+        const cand_rect_t degraded = { 648, 140, 140, 32 };
+        const cand_rect_t new_photo = { 756, 180, 32, 32 };
+        t_true(!overlap(wifi, degraded), "Wi-Fi 与降级角标不重叠");
+        t_true(!overlap(wifi, new_photo), "Wi-Fi 与新照角标不重叠");
+        t_eq_int(degraded.y - (wifi.y + wifi.h), 8, "Wi-Fi 与降级角标留 8px 缝");
+
+        /* Wi-Fi 角标 vs 候选条全组合：和麦克风一样，不能抢同一次触摸 */
+        int checked = 0;
+        for (uint8_t count = 2; count <= 9; count++) {
+            for (uint8_t page = 0; page <= 1; page++) {
+                const cand_strip_t s = cand_strip_layout(count, page, W, H);
+                if (!s.visible) {
+                    continue;
+                }
+                checked++;
+                for (int i = 0; i < s.per_page; i++) {
+                    if (s.cell[i].w <= 0 || s.cell[i].h <= 0) {
+                        continue;
+                    }
+                    t_true(!overlap(wifi, s.cell[i]), "Wi-Fi 角标不与任何候选格相交");
+                }
+            }
+        }
+        t_true(checked >= 14, "Wi-Fi 角标覆盖 ≥14 个 (count,page) 组合");
+
+        /* 命中边界与 ui_rect_hit 同一套半开区间 */
+        t_true(ui_rect_hit(&wifi, 756, 110), "Wi-Fi 角标中心可点");
+        t_true(ui_rect_hit(&wifi, wifi.x, wifi.y), "左上角（闭）可点");
+        t_true(!ui_rect_hit(&wifi, wifi.x + wifi.w, wifi.y), "右边界（开）不可点");
+        t_true(!ui_rect_hit(&wifi, wifi.x, wifi.y + wifi.h), "下边界（开）不可点");
+
+        /* 小屏：麦克风装不下 → Wi-Fi 也作废；装得下麦克风但装不下 Wi-Fi → 也作废 */
+        const cand_rect_t w40 = ui_wifi_badge_rect(40, 40);
+        t_eq_int(w40.w, 0, "40×40 屏 Wi-Fi 宽 = 0");
+        t_eq_int(w40.x, 0, "小屏不返回负坐标");
+        t_true(!ui_rect_hit(&w40, 0, 0), "零尺寸 Wi-Fi 不命中");
+
+        const cand_rect_t wshort = ui_wifi_badge_rect(800, 120);
+        t_eq_int(wshort.w, 0, "屏高 120 装不下 Wi-Fi（88+44>120）→ 作废");
+        const cand_rect_t wfit = ui_wifi_badge_rect(800, 132);
+        t_eq_int(wfit.w, UI_WIFI_BADGE_SIZE, "屏高 132 刚好装下 Wi-Fi");
+    }
+
     /* ================= 6. 极端小屏：宁可不可点，也不要负坐标 ================= */
     {
         const cand_rect_t b1 = ui_mic_badge_rect(40, 40);

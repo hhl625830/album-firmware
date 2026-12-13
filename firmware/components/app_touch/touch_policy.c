@@ -84,6 +84,26 @@ bool touch_policy_mic_badge(int16_t screen_w, int16_t screen_h, int16_t x, int16
     return ui_rect_hit(&r, x, y);
 }
 
+touch_wifi_action_t touch_policy_wifi_badge(int16_t screen_w, int16_t screen_h,
+                                            int16_t x, int16_t y,
+                                            bool net_up, bool paired)
+{
+    const cand_rect_t r = ui_wifi_badge_rect(screen_w, screen_h);
+    if (!ui_rect_hit(&r, x, y)) {
+        return TOUCH_WIFI_NONE;
+    }
+    /* 白标不可点：这里必须是**状态判据**，不能由调用方按颜色/文案反推。
+     * 若省掉这一行，已连网设备点白标也会进配网，A5 直接红。 */
+    if (net_up) {
+        return TOUCH_WIFI_SWALLOW;
+    }
+    /* 未绑定：只回原配网引导；扫描入口只对已绑定设备开放。 */
+    if (!paired) {
+        return TOUCH_WIFI_PROV_HINT;
+    }
+    return TOUCH_WIFI_OPEN;
+}
+
 touch_hold_t touch_policy_hold(uint32_t hold_ms,
                                int16_t x0, int16_t y0,
                                int16_t x1, int16_t y1)
