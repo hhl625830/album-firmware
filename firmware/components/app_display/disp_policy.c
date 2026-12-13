@@ -106,7 +106,8 @@ static disp_main_t main_of(app_scene_id_t scene)
  * app_ui_model 在分层表里只能依赖 app_core，它读得到 app_state，但横条属于
  * 渲染计划（disp_frame_t），归本层。
  */
-static disp_strip_t strip_of(const app_state_t *state, disp_main_t main, bool unbind_hold)
+static disp_strip_t strip_of(const app_state_t *state, app_scene_id_t scene,
+                             disp_main_t main, bool unbind_hold)
 {
     /* BOOT 期不推导：此时 muted / mic_fault 还是初值，照实画就会在开机瞬间
      * 闪一条「麦克风已关闭」。误报比不报更伤信任 —— 与 NET 角标同一条理由 */
@@ -123,6 +124,13 @@ static disp_strip_t strip_of(const app_state_t *state, disp_main_t main, bool un
     }
     if (state->muted) {
         return DISP_STRIP_MUTE;
+    }
+    /* A4 最低优先级：只在 S4（非 BOOT/隐藏页、从未连上）出现。
+     * S3（net_ever_up && !net_up）刻意不显示 —— 那是「连过又掉线」，
+     * 说「还没连上」是假话，说「已断开」又撞 A4 的禁写。 */
+    if (!state->net_ever_up && !state->net_up &&
+        app_scene_shows_wifi_badge(scene)) {
+        return DISP_STRIP_WIFI_NOT_CONNECTED;
     }
     return DISP_STRIP_NONE;
 }
@@ -211,11 +219,11 @@ disp_frame_t disp_policy_resolve(const ui_model_snapshot_t *snap,
      * 照实画就是开机一瞬间闪一个"断网"图标 —— 误报比不报更伤信任。
      */
     /*
-     * V1.9 T33 角标隐藏例外：配网引导页与配对页自带标题，角标不再叠在正文上。
-     * WIFI_* 覆盖页在 T35 追加后沿用同一判据（届时在这里补场景名）。
-     * 只影响 Wi-Fi 角标的显隐；静音角标是触摸目标，仍按原逻辑显示。
+     * V1.9 T34b：角标可见性只问 app_scene_shows_wifi_badge()（§2.5 单一真源）。
+     * 配网引导 / 配对 / 二维码 / WIFI_* 覆盖页都自带标题，角标不再叠在正文上；
+     * 本文件不得再枚举隐藏场景。静音角标是触摸目标，仍按原逻辑显示。
      */
-    const bool wifi_badge_page = (scene != SCENE_NET_CONFIG) && (scene != SCENE_PAIR);
+    const bool wifi_badge_page = app_scene_shows_wifi_badge(scene);
 
     if (f.main != DISP_MAIN_BOOT) {
         if (wifi_badge_page) {
@@ -320,7 +328,7 @@ disp_frame_t disp_policy_resolve(const ui_model_snapshot_t *snap,
 
     /* ---------------- 顶部常驻横条 ---------------- */
     /* 放在最后算：它要读 f.main（BOOT 不画），而 f.main 可能被上面的分支改过 */
-    f.strip_hint = strip_of(state, f.main, snap->unbind_hold);
+    f.strip_hint = strip_of(state, scene, f.main, snap->unbind_hold);
 
     /* ---------------- 灯与背光 ---------------- */
     f.led = led_of(scene, f.main);

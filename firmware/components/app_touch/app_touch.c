@@ -167,15 +167,14 @@ app_err_t touch_handle_gesture(int16_t x0, int16_t y0, int16_t x1, int16_t y1)
 
     /* V1.9 T34：Wi-Fi 角标（灰标入口）。
      *
-     * 隐藏页不判：BOOT 期不画（S1）、NET_CONFIG/PAIR 页面自带标题（T33 隐藏例外）。
+     * 隐藏页不判：可见性只问 app_scene_shows_wifi_badge()（§2.5 单一真源），
+     * 本文件不得再枚举场景 —— 否则 display 与 touch 的隐藏清单会各长一份。
      * 页面看不到角标却还能点中，是比"点了没反应"更糟的隐形入口。
      *
      * 判据全在 touch_policy_wifi_badge：白标（net_up）返回 NONE，未绑定只回
      * PROV_HINT。本层只转发事件 —— 扫描入口要等 T35 的 app_wifisetup 接住
      * EV_UI_WIFI_OPEN，此时发出但无人订阅是预期状态，不代表点击失败。 */
-    if (st.scene != (uint8_t)SCENE_BOOT &&
-        st.scene != (uint8_t)SCENE_NET_CONFIG &&
-        st.scene != (uint8_t)SCENE_PAIR) {
+    if (app_scene_shows_wifi_badge((app_scene_id_t)st.scene)) {
         const touch_wifi_action_t wa = touch_policy_wifi_badge(
             CAND_PANEL_W, CAND_PANEL_H, x0, y0, st.net_up, st.paired);
         if (wa != TOUCH_WIFI_NONE) {

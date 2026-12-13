@@ -81,6 +81,35 @@ static inline bool app_scene_owns_text(app_scene_id_t scene)
     return scene == SCENE_PAIR || scene == SCENE_OTA || scene == SCENE_CONFIRM_UNBIND;
 }
 
+/**
+ * 当前场景是否显示 Wi-Fi 角标（以及 S4「还没连上 Wi-Fi」横条）。
+ *
+ * **单一真源**：display（画不画）与 touch（判不判命中）都只调这一个函数，
+ * 不得各自枚举场景。两处各写一份的后果是「页面看不见角标，点那个位置却进扫描」——
+ * 隐形入口比点了没反应更难查，也不会报错。
+ *
+ * false：
+ *   - SCENE_BOOT：初始化未完成，net_up 还是初值，画了就是误报（S1）；
+ *   - SCENE_NET_CONFIG / SCENE_PAIR / SCENE_BIND_QR：页面自带标题；
+ *   - SCENE_WIFI_*（后续 T35 追加）：配网覆盖页同样自带标题。
+ * true：其余场景（照片 / 待机 / 故障提示等）。
+ *
+ * header-only：不新增 .c、不改 CMake、不改分层允许表；scene→可见性是场景语义，
+ * 不是矩形几何，所以不放进 ui_geom。
+ */
+static inline bool app_scene_shows_wifi_badge(app_scene_id_t scene)
+{
+    switch (scene) {
+    case SCENE_BOOT:
+    case SCENE_NET_CONFIG:
+    case SCENE_PAIR:
+    case SCENE_BIND_QR:
+        return false;
+    default:
+        return true;
+    }
+}
+
 #define APP_FW_VERSION_MAX 32   /* esp_app_desc_t::version 上限 32 字节 */
 #define APP_RESET_REASON_MAX 16
 #define APP_ASSET_ID_MAX    40  /* asset_id 为 uuid 36 + NUL */

@@ -112,6 +112,15 @@ for dir in "$COMP_DIR"/*/; do
     done < <(extract_reqs "$cmake")
 done
 
+# V1.9 §2.5：角标可见性唯一真源 app_scene_shows_wifi_badge()。
+# app_touch 不得自己枚举 WIFI_* 场景，否则会出现「页面隐藏角标、点那个位置却进扫描」
+# 的隐形入口。这里用 0 字面量做静态护栏（T34b 起生效，T35 加场景后仍必须为 0）。
+wifi_hits=$(grep -R "SCENE_WIFI_" "$ROOT/firmware/components/app_touch" 2>/dev/null | wc -l | tr -d ' ')
+if [[ "$wifi_hits" != "0" ]]; then
+    echo "FAIL: app_touch 出现 ${wifi_hits} 处 SCENE_WIFI_ 字面量（可见性必须走 app_scene_shows_wifi_badge）"
+    fail=1
+fi
+
 if [[ $fail -ne 0 ]]; then
     echo "分层门禁：FAILED"
     exit 1

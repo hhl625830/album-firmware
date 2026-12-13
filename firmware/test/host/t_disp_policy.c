@@ -734,6 +734,43 @@ int main(void)
                "静音时角标同时点亮");
     }
 
+    /* ================= 15b. V1.9 T34b（A4）：S4 横条 =================
+     *
+     * 判据（§2.4 签字口径）：非 BOOT、从未连上、无更高优先级横条时出现；
+     * S3（连过又掉线）不得出现这句；BOOT/配网/配对/二维码等隐藏页不出现。
+     */
+    {
+        ui_model_snapshot_t ph = mk_snap(SCENE_PHOTO);
+        app_state_t s4 = mk_state(NULL);
+        s4.net_up = false;
+        s4.net_ever_up = false;
+
+        t_eq_int((long)disp_policy_resolve(&ph, &s4, &env).strip_hint,
+                 (long)DISP_STRIP_WIFI_NOT_CONNECTED,
+                 "S4：非 BOOT 且从未连上 → 『还没连上 Wi-Fi』横条");
+
+        app_state_t s3 = s4;
+        s3.net_ever_up = true;
+        t_eq_int((long)disp_policy_resolve(&ph, &s3, &env).strip_hint,
+                 (long)DISP_STRIP_NONE, "S3：连过又掉线 → 不出『还没连上』（那是假话）");
+
+        app_state_t s4_muted = s4;
+        s4_muted.muted = true;
+        t_eq_int((long)disp_policy_resolve(&ph, &s4_muted, &env).strip_hint,
+                 (long)DISP_STRIP_MUTE, "S4 + 静音 → 让位 MUTE（最低优先级）");
+
+        ui_model_snapshot_t boot = mk_snap(SCENE_BOOT);
+        t_eq_int((long)disp_policy_resolve(&boot, &s4, &env).strip_hint,
+                 (long)DISP_STRIP_NONE, "BOOT 不显示 S4 横条");
+
+        const app_scene_id_t hidden[] = { SCENE_NET_CONFIG, SCENE_PAIR, SCENE_BIND_QR };
+        for (size_t i = 0; i < sizeof(hidden) / sizeof(hidden[0]); i++) {
+            ui_model_snapshot_t hs = mk_snap(hidden[i]);
+            t_eq_int((long)disp_policy_resolve(&hs, &s4, &env).strip_hint,
+                     (long)DISP_STRIP_NONE, "隐藏页不显示 S4 横条");
+        }
+    }
+
     /* ================= 16. strip_hint 必须进帧比较 =================
      *
      * 不进帧的表现：用户点角标切静音后，scene / cand_count 都没变，

@@ -1001,6 +1001,8 @@ void display_ui_apply(const disp_frame_t *f, const char *title, const char *text
     case DISP_STRIP_MUTE:      hint = DISP_STR_MUTE;      break;
     case DISP_STRIP_MIC_FAULT: hint = DISP_STR_MIC_FAULT; break;
     case DISP_STRIP_UNBIND:    hint = DISP_STR_UNBIND;    break;
+    /* V1.9 T34b（A4）：复用同一条 s_strip_hint 横条，不新增控件、不改几何。 */
+    case DISP_STRIP_WIFI_NOT_CONNECTED: hint = DISP_STR_WIFI_NOT_CONNECTED; break;
     case DISP_STRIP_NONE:
     default:                   hint = NULL;               break;
     }
