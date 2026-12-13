@@ -28,7 +28,8 @@ evidence/S5-03-20261213T112200Z.txt
 它还会把证据时间戳与 `backend/src`、`firmware/components` 最近一次修改比较：
 证据早于代码改动 → 判 **STALE（过期）**，必须重新取样，不能沿用旧录屏。
 
-**当前状态：0/18。本仓库没有任何真机证据，脚本必然 FAIL。不许造证据。**
+**当前状态：0/18。本仓库没有任何真机证据，脚本必然 FAIL（这是 G-3 唯一卡点，也是总门禁 exit 1 的唯一原因）。不许造证据。**
+采集步骤见同目录 `真机验收操作手册.md`；采集后跑 `bash infra/ci/gate_real_device_evidence.sh`，18/18 且 0 STALE 才算 G-3 PASS。
 
 ## 二、报告与快照
 
@@ -43,11 +44,13 @@ evidence/S5-03-20261213T112200Z.txt
 | # | 脚本 | 当前能否通过 |
 |---|---|---|
 | G-1 | `infra/ci/gate_cross_household.sh` | PASS（Batch A 已交） |
-| G-2 | `infra/ci/gate_all.sh` 编排 `npm test` + `check_fw_*.sh` + 可选小程序测试 | 后端/固件部分 PASS；小程序需 `MINIPROGRAM_ALBUM_DIR` |
-| G-3 | `infra/ci/gate_real_device_evidence.sh` | **FAIL**（0/18，无证据） |
+| G-2 | `infra/ci/gate_all.sh` 编排 `npm test` + `check_fw_*.sh` + 小程序测试 | **PASS**：后端 31 组/1096 断言 + 固件 host/layering/rt + 小程序测试全接入（`MINIPROGRAM_ALBUM_DIR`） |
+| G-3 | `infra/ci/gate_real_device_evidence.sh` | **FAIL**（0/18，无证据）｜唯一 FAIL |
 | G-4 | `infra/ci/gate_calibration.sh` | PASS（未标定能力仍用户不可见） |
-| G-5 | `backend/test/place-privacy-e2e.mjs` | PASS（服务端真源） |
+| G-5 | `backend/test/place-privacy-e2e.mjs` | PASS（服务端真源 + 客户端文案扫描） |
 | G-6 | `infra/ci/gate_metrics_snapshot.sh` | PASS（五项均为「未测」） |
-| G-7 | `infra/ci/gate_copy_consistency.sh` | **SKIP**（需 `COPY_SRC`；SKIP ≠ PASS） |
+| G-7 | `infra/ci/gate_copy_consistency.sh` | **PASS**：47 文件扫描 0 命中（`COPY_SRC` 已指向小程序相册目录） |
 
-一键汇总：`bash infra/ci/gate_all.sh`（输出 7 行判定表；任一 FAIL / 未执行 / SKIP → exit 1）。
+一键汇总（实测 6 PASS / 1 FAIL、exit 1）：
+`MINIPROGRAM_ALBUM_DIR=/Users/huhonglin/Documents/PapillonLumi/wechat_miniprogram/miniprogram/album COPY_SRC=/Users/huhonglin/Documents/PapillonLumi/wechat_miniprogram/miniprogram/album bash infra/ci/gate_all.sh`
+（7 行判定表；任一 FAIL / 未执行 / SKIP → exit 1；当前唯一 FAIL 为 G-3 真机证据 0/18）。
