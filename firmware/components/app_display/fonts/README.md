@@ -7,8 +7,10 @@
 
 ## 生成
 
+在 `firmware/` 目录下执行（glob 与输出路径都相对该目录）：
+
 ```bash
-# 1) 从代码里抽出全部中文字（含本目录外所有 .c/.h 的字面量），再并入新增固定文案
+# 1) 从代码里抽出全部非 ASCII 可见字符（含本目录外所有 .c/.h 的字面量），再并入新增固定文案
 python3 - <<'PY'
 import re, glob
 chars = set()
@@ -16,10 +18,18 @@ for pat in ('components/**/*.c', 'components/**/*.h', 'main/*.c'):
     for f in glob.glob(pat, recursive=True):
         if '/app_display/fonts/' in f:
             continue
-        for m in re.finditer(r'"([^"\\\n]*)"', open(f, encoding='utf-8').read()):
+        # 用 (?:[^"\\]|\\.)* 而不是 [^"\\]*：后者遇到转义引号 \" 会提前截断，
+        # 漏掉整条字符串里的字（例如 prov_http.c 的配对码表单含「扫」）。
+        for m in re.finditer(r'"((?:[^"\\\n]|\\.)*)"', open(f, encoding='utf-8').read()):
             for ch in m.group(1):
-                if '\u4e00' <= ch <= '\u9fff':
+                # ASCII 0x20-0x7E 由 --range 覆盖。这里收全部非 ASCII 字符：
+                # 只收 \u4e00-\u9fff 会漏掉文案里的全角标点（，？。（）：；、· 等），
+                # 它们和汉字一样会在屏上画成方块。
+                if ord(ch) > 0x7E and ch.isprintable():
                     chars.add(ch)
+# 已规划但尚未写进字符串字面量的文案用字（V1.9 T36：「正在搜索 / 再扫一次」等）。
+# 源码落地后可从这里移除；保留是幂等的，多一个字不会画错，少一个字就是方块。
+chars.update('搜')
 open('/tmp/cjk_charset.txt', 'w').write(''.join(sorted(chars)))
 PY
 
@@ -29,7 +39,7 @@ for size in 20 28 48; do
   npx --yes lv_font_conv \
     --font "/System/Library/Fonts/Supplemental/Arial Unicode.ttf" \
     --size $size --bpp 4 --format lvgl --range 0x20-0x7E --symbols "$CJK" \
-    --lv-include lvgl.h -o ui_font_${size}.c
+    --lv-include lvgl.h -o components/app_display/fonts/ui_font_${size}.c
 done
 ```
 
