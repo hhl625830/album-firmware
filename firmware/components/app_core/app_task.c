@@ -226,6 +226,38 @@ uint8_t app_task_created_count(void)
     return s_created;
 }
 
+/* 连续 READY 计数：只在 app_task_starve_scan 的单线程上下文写，无需加锁。
+ * eReady = 任务想吃 CPU 却没轮到 = 饥饿；eBlocked = 在队列/通知上合法等待。
+ * 单拍 READY 只是采样瞬间的假象（另一个任务恰好正在这个核上跑），连续两拍
+ * 才是信号 —— 与 task_state_name 上方的判读纪律一致。 */
+static uint8_t s_ready_streak[APP_TASK_MAX];
+
+uint8_t app_task_starve_scan(void)
+{
+    uint8_t flagged = 0U;
+    for (uint8_t i = 0; i < (uint8_t)APP_TASK_MAX; i++) {
+        if (s_handles[i] == NULL) {
+            s_ready_streak[i] = 0U;
+            continue;
+        }
+        if (eTaskGetState(s_handles[i]) == eReady) {
+            if (s_ready_streak[i] < UINT8_MAX) {
+                s_ready_streak[i]++;
+            }
+            /* 只在恰好第 2 拍报一次：第 3 拍及以后不再重复刷屏；
+             * 恢复为 BLOCK/RUN 后计数清零，下一轮饥饿会重新报。 */
+            if (s_ready_streak[i] == 2U) {
+                APP_LOGW(TAG, "task_starve", "name=%s streak=2 hint=ready_not_blocked",
+                         s_tasks[i].name);
+                flagged++;
+            }
+        } else {
+            s_ready_streak[i] = 0U;
+        }
+    }
+    return flagged;
+}
+
 void app_task_mark_deleted(app_task_id_t id)
 {
     if ((int)id < 0 || id >= APP_TASK_MAX) {

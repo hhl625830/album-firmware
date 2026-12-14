@@ -36,6 +36,10 @@ app_err_t app_core_start(void);
 
 uint32_t app_core_uptime_ms(void);
 
+/** 复位原因字符串（poweron/panic/task_wdt/...），与 core_ready 日志同源。
+ *  装配层 boot 行用它把「固件身份 + 本次为何启动」放在同一帧。 */
+const char *app_core_reset_reason(void);
+
 /**
  * 本地小时（0-23）。系统时间由 SNTP 同步，未同步（年份 < 2024）返回 false。
  * 时区在 app_core_init 里设为 UTC+8；这里只读 libc，不依赖 app_net。

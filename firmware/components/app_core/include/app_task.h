@@ -87,6 +87,13 @@ app_err_t app_task_check_table(void);
 /** 栈水位报告：返回剩余字节最少的那个任务的剩余量，并打印全部任务 */
 size_t app_task_stack_report(void);
 
+/**
+ * 饥饿扫描：连续两拍 eReady 的任务报一条 W 日志（单拍不报，避免采样假象误判）。
+ * 由 event 任务的 1s 喂狗节拍调用，不新建任务、不改调度；返回本拍新报出的任务数。
+ * 判读口径见 app_task.c 的 task_state_name 注释。
+ */
+uint8_t app_task_starve_scan(void);
+
 /** 今日已创建的任务数（装配完整性检查用） */
 uint8_t app_task_created_count(void);
 

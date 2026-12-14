@@ -24,6 +24,11 @@ static const char *TAG = "app_core";
 #define APP_EVENT_DROP_LOG_EVERY 64
 /* 分发任务等队列集的上限：既是喂狗节拍，也是「空闲时多久醒一次」的开销上限 */
 #define APP_EVENT_WDT_POLL_MS    1000
+/* 单个订阅者回调超过 1ms 即记为慢：app_event 是 prio15 实时域、期限 5ms，
+ * 一个 handler 卡住会串行拖住后面所有订阅者。打点只观测不干预（不改调度、
+ * 不跳过订阅者），把「谁是慢订阅者」从猜变成日志里的数字。 */
+#define APP_EVENT_SLOW_HANDLER_US 1000U
+#define APP_EVENT_SLOW_LOG_EVERY  16U
 
 typedef struct {
     app_event_id_t      id;
@@ -40,6 +45,59 @@ static bool           s_started;
 static uint32_t       s_dropped;
 static uint32_t       s_ref_dropped;
 static uint16_t       s_seq;
+/* 慢订阅者观测：总数 + 历史最慢单次(us) + 那次的事件 id。单写者=分发任务，无需原子。 */
+static uint32_t       s_slow_calls;
+static uint32_t       s_slow_max_us;
+static uint16_t       s_slow_max_id;
+
+/* 丢弃按类计数：控制面满即丢是设计，但「丢的是配对成功还是闲聊状态」后果天差地别。
+ * 分类精确列举核心事件，新事件默认 OTHER —— 追加事件 ID 时不会错分、无需改这里。 */
+typedef enum {
+    EVT_DROP_VOICE = 0,
+    EVT_DROP_PHOTO,
+    EVT_DROP_NET,
+    EVT_DROP_PAIR,
+    EVT_DROP_WIFI,
+    EVT_DROP_UI,
+    EVT_DROP_OTHER,
+    EVT_DROP_CAT_MAX
+} evt_drop_cat_t;
+
+static uint32_t s_dropped_by_cat[EVT_DROP_CAT_MAX];
+
+static evt_drop_cat_t drop_cat(app_event_id_t id)
+{
+    switch (id) {
+    case EV_VOICE_WAKE: case EV_VOICE_LISTENING: case EV_VOICE_ASR_TEXT:
+    case EV_VOICE_MUTED: case EV_VOICE_MUTE_TOGGLE: case EV_VOICE_RECORDING:
+    case EV_VOICE_IDLE: case EV_VOICE_ERR_ASR: case EV_VOICE_ERR_NET:
+    case EV_VOICE_OFFLINE:
+        return EVT_DROP_VOICE;
+    case EV_SEARCH_START: case EV_SEARCH_RESULT: case EV_SEARCH_NOT_FOUND:
+    case EV_SEARCH_DEGRADED: case EV_PHOTO_READY: case EV_PHOTO_FAIL:
+    case EV_PHOTO_LOADING: case EV_PHOTO_BROWSE: case EV_PHOTO_RENDER_RESULT:
+    case EV_CACHE_EVICT: case EV_CACHE_LOW_SPACE: case EV_NEW_PHOTO_HINT:
+        return EVT_DROP_PHOTO;
+    case EV_NET_UP: case EV_NET_DOWN: case EV_NET_PROV_NEEDED:
+    case EV_CMD_NUDGE: case EV_OTA_AVAILABLE: case EV_OTA_PROGRESS:
+    case EV_OTA_FAILED: case EV_OTA_ROLLED_BACK:
+        return EVT_DROP_NET;
+    case EV_PAIR_PROGRESS: case EV_PAIR_BOUND: case EV_PAIR_KEY:
+    case EV_PAIR_CODE: case EV_NET_CLAIM_CODE:
+    case EV_UI_UNBIND_HOLD: case EV_UI_UNBIND_ASK: case EV_UI_UNBIND_CHOICE:
+        return EVT_DROP_PAIR;
+    case EV_WIFI_SCAN_FAILED: case EV_WIFI_SELECT: case EV_WIFI_KEY:
+    case EV_WIFI_CONNECT_RESULT: case EV_WIFI_CLOSE:
+    case EV_WIFI_SCAN_RESULT: /* 数据面满走 ref_dropped，这里只兜住误投控制面 */
+        return EVT_DROP_WIFI;
+    case EV_UI_SELECT: case EV_UI_SHOW_QR: case EV_UI_DEBUG_SCENE:
+    case EV_DISPLAY_CONFIG: case EV_KEY_ACTION: case EV_UI_FAULT_RECOVER:
+    case EV_UI_WIFI_OPEN: case EV_UI_PROV_HINT:
+        return EVT_DROP_UI;
+    default:
+        return EVT_DROP_OTHER; /* EV_AUDIO_OVERFLOW / EV_SD_FAULT 等，各自已有状态计数器 */
+    }
+}
 
 /* 只有这两类事件的丢失会直接让人看见后果，才配独占队列 */
 static bool event_carries_ref(app_event_id_t id)
@@ -60,7 +118,24 @@ static void dispatch(const app_event_t *ev)
     const size_t n = s_handler_count;
     for (size_t i = 0; i < n; i++) {
         if (s_handlers[i].fn != NULL && s_handlers[i].id == ev->id) {
+            /* 回调耗时打点：只为定位慢订阅者，不改变分发语义。esp_timer 读在
+             * CPU0 的计时任务外是安全的纯读，开销远小于 1ms 阈值。
+             * 慢日志按每 16 次打一条，避免慢订阅者持续超时把串口淹掉。 */
+            const int64_t t0 = esp_timer_get_time();
             s_handlers[i].fn(ev, s_handlers[i].ctx);
+            const uint32_t us = (uint32_t)(esp_timer_get_time() - t0);
+            if (us > APP_EVENT_SLOW_HANDLER_US) {
+                s_slow_calls++;
+                if (us > s_slow_max_us) {
+                    s_slow_max_us = us;
+                    s_slow_max_id = (uint16_t)ev->id;
+                }
+                if ((s_slow_calls % APP_EVENT_SLOW_LOG_EVERY) == 1U) {
+                    APP_LOGW(TAG, "handler_slow", "id=%d us=%u total=%u max=%u max_id=%d",
+                             (int)ev->id, (unsigned)us, (unsigned)s_slow_calls,
+                             (unsigned)s_slow_max_us, (int)s_slow_max_id);
+                }
+            }
         }
     }
 }
@@ -84,7 +159,10 @@ static void event_task(void *arg)
             (void)esp_task_wdt_reset();
         }
 
+        /* 1s 节拍上做饥饿扫描：频率正好对齐「连续两拍 = 2 秒」的判读口径，
+         * 且复用本任务已有的周期唤醒，不新建任务。有事件时不扫（保持 5ms 期限）。 */
         if (member == NULL) {
+            (void)app_task_starve_scan();
             continue;
         }
         if (xQueueReceive(member, &ev, 0) != pdTRUE) {
@@ -125,6 +203,12 @@ app_err_t app_event_platform_init(void)
     s_dropped = 0;
     s_ref_dropped = 0;
     s_seq = 0;
+    s_slow_calls = 0;
+    s_slow_max_us = 0;
+    s_slow_max_id = 0;
+    for (size_t i = 0; i < (size_t)EVT_DROP_CAT_MAX; i++) {
+        s_dropped_by_cat[i] = 0U;
+    }
     return APP_OK;
 }
 
@@ -161,6 +245,8 @@ app_err_t app_event_post(const app_event_t *ev)
     /* 绝不阻塞生产者：满则丢最旧语义由调用方决定重试，这里只丢当前事件并计数 */
     if (xQueueSend(s_queue, &local, 0) != pdTRUE) {
         const uint32_t total = ++s_dropped;
+        (void)__atomic_add_fetch(&s_dropped_by_cat[(uint8_t)drop_cat(ev->id)], 1U,
+                                 __ATOMIC_RELAXED);
         if (total % APP_EVENT_DROP_LOG_EVERY == 1U) {
             APP_LOGW(TAG, "event_dropped", "id=%d total=%" PRIu32, (int)ev->id, total);
         }
@@ -255,4 +341,25 @@ uint32_t app_event_dropped_count(void)
 uint32_t app_event_queue_depth(void)
 {
     return (s_queue == NULL) ? 0U : (uint32_t)uxQueueMessagesWaiting(s_queue);
+}
+
+void app_event_slow_stats(uint32_t *calls, uint32_t *max_us, uint32_t *max_id)
+{
+    /* 单写者（分发任务）→ 这里只读三个单词，读到的可能不是同一拍的一致快照；
+     * 遥测是慢变量、只做趋势判断，不需要严格原子。 */
+    if (calls  != NULL) { *calls  = s_slow_calls; }
+    if (max_us != NULL) { *max_us = s_slow_max_us; }
+    if (max_id != NULL) { *max_id = (uint32_t)s_slow_max_id; }
+}
+
+/* 顺序对齐 evt_drop_cat_t：voice/photo/net/pair/wifi/ui/other */
+void app_event_dropped_by_cat(uint32_t out[7])
+{
+    static const uint8_t idx[EVT_DROP_CAT_MAX] = {
+        EVT_DROP_VOICE, EVT_DROP_PHOTO, EVT_DROP_NET, EVT_DROP_PAIR,
+        EVT_DROP_WIFI, EVT_DROP_UI, EVT_DROP_OTHER
+    };
+    for (uint8_t i = 0; i < (uint8_t)EVT_DROP_CAT_MAX; i++) {
+        out[i] = __atomic_load_n(&s_dropped_by_cat[idx[i]], __ATOMIC_RELAXED);
+    }
 }

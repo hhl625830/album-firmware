@@ -283,6 +283,14 @@ app_err_t app_event_wait(app_event_t *out, uint32_t timeout_ms);
 uint32_t app_event_dropped_count(void);
 uint32_t app_event_queue_depth(void);
 
+/** 慢订阅者观测（回调 >1ms）：calls=累计次数 max_us=历史最慢单次 max_id=那次事件 id。
+ *  只读统计，不影响分发语义；供 60s 遥测定位「谁在拖住 prio15 事件总线」。 */
+void app_event_slow_stats(uint32_t *calls, uint32_t *max_us, uint32_t *max_id);
+
+/** 控制面丢弃按类计数，out[7] 顺序：voice/photo/net/pair/wifi/ui/other。
+ *  总数仍由 app_event_dropped_count() 给出；此接口只回答「丢的是哪一类」。 */
+void app_event_dropped_by_cat(uint32_t out[7]);
+
 /* ---------------------------------------------------------------------------
  * v1.3 键位语义（T01 只追加契约，不含实现；实现归 T04 的 app_key.c）
  *

@@ -56,10 +56,14 @@ static void boot_banner(void)
 
     /* 固件身份只认 ELF SHA。Compile time 不作数：ccache 会把它冻结，同一串能
      * 横跨不同源码轮次。真机证据按 elf= 分组，跨组数字不做减法（S31 手记口径）。 */
-    APP_LOGI(TAG, "boot", "idf=%s target=%s cores=%d flash=%u psram=%u elf=%s",
+    /* 复位原因跟着固件身份同帧打印：coredump 已落 flash，但如果 boot 行不说
+     * 「这次是 PANIC/看门狗/普通上电」，掉电重启与真崩溃在日志里长得一样。
+     * app_core 的 core_ready 也会打 reset，两处口径同源（都来自 esp_reset_reason），
+     * 这里补一条是为了让最早那一行就能定性，不必等 core 初始化完。 */
+    APP_LOGI(TAG, "boot", "idf=%s target=%s cores=%d flash=%u psram=%u elf=%s rst=%s",
              IDF_VER, CONFIG_IDF_TARGET, chip.cores,
              (unsigned)flash_size, (unsigned)esp_psram_get_size(),
-             esp_app_get_elf_sha256_str());
+             esp_app_get_elf_sha256_str(), app_core_reset_reason());
 }
 
 /* 非致命阶段：失败只降级，不阻断启动（屏幕是唯一强制载体） */

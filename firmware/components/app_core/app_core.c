@@ -78,6 +78,13 @@ static const char *reset_reason_str(esp_reset_reason_t reason)
     }
 }
 
+const char *app_core_reset_reason(void)
+{
+    /* 唯一字符串映射留在 app_core：装配层（boot 行）与 core_ready 共用同一口径，
+     * 不把 esp_reset_reason_t 泄进 app_core.h 的纯契约。 */
+    return reset_reason_str(esp_reset_reason());
+}
+
 app_err_t app_core_init(void)
 {
     memset(&s_state, 0, sizeof(s_state));

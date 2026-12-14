@@ -42,6 +42,13 @@ static void telemetry_task(void *arg)
         bool     degraded = false;
         audio_deadline_stats(&violations, &late, &early, &degraded);
 
+        /* 事件总线的两类新增观测：慢订阅者（谁在拖 prio15）与丢弃分类（丢的是哪一类）。
+         * 都是只读快照，遥测是慢变量，读到的不是同一拍一致快照也不影响趋势判断。 */
+        uint32_t slow_calls = 0U, slow_max_us = 0U, slow_max_id = 0U;
+        app_event_slow_stats(&slow_calls, &slow_max_us, &slow_max_id);
+        uint32_t drop_cat[7] = { 0U };
+        app_event_dropped_by_cat(drop_cat);
+
         /* 内部 RAM 拆成三个数分开看，别只报总量：S31 手记第十篇的 OOM 是
          * 「总量看着还有、连续块不够」——WiFi 十个静态 RX buffer 各要 1.7KB
          * 连续内部 RAM，总量 24~28KB 时照样分不出来。我们语音卡在「差 32KB」
@@ -51,7 +58,10 @@ static void telemetry_task(void *arg)
          *   largest → 这一次分配成不成 */
         APP_LOGI(TAG, "snapshot",
                  "min_stack=%u heap_int=%u heap_int_min=%u heap_int_largest=%u heap_psram=%u "
-                 "evt_depth=%u evt_drop=%u ring=%u dl_viol=%u dl_late=%u dl_early=%u dl_degraded=%d",
+                 "evt_depth=%u evt_drop=%u drop_voice=%u drop_photo=%u drop_net=%u "
+                 "drop_pair=%u drop_wifi=%u drop_ui=%u drop_other=%u "
+                 "slow_calls=%u slow_max_us=%u slow_max_id=%u "
+                 "ring=%u dl_viol=%u dl_late=%u dl_early=%u dl_degraded=%d",
                  (unsigned)min_stack_free,
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_INTERNAL),
                  (unsigned)heap_caps_get_minimum_free_size(MALLOC_CAP_INTERNAL),
@@ -59,6 +69,10 @@ static void telemetry_task(void *arg)
                  (unsigned)heap_caps_get_free_size(MALLOC_CAP_SPIRAM),
                  (unsigned)app_event_queue_depth(),
                  (unsigned)app_event_dropped_count(),
+                 (unsigned)drop_cat[0], (unsigned)drop_cat[1], (unsigned)drop_cat[2],
+                 (unsigned)drop_cat[3], (unsigned)drop_cat[4], (unsigned)drop_cat[5],
+                 (unsigned)drop_cat[6],
+                 (unsigned)slow_calls, (unsigned)slow_max_us, (unsigned)slow_max_id,
                  (unsigned)audio_ring_depth(),
                  (unsigned)violations, (unsigned)late, (unsigned)early, (int)degraded);
     }

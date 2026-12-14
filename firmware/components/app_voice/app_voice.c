@@ -29,6 +29,7 @@
 #include "freertos/task.h"
 
 #include "esp_task_wdt.h"
+#include "esp_heap_caps.h"
 #include "nvs.h"
 
 #include "app_audio.h"
@@ -502,6 +503,20 @@ static void handle_flags(void)
 /* 任务体                                                                     */
 /* ------------------------------------------------------------------------- */
 
+/** 已上报的音频降级态，仅用于抓取翻转打日志（不参与任何判定/滞回） */
+static bool s_audio_degraded_reported;
+
+/**
+ * wakenet 开关的唯一出口。OTA 暂停与音频帧节拍降级都会停唤醒推理，两者必须
+ * 合成一个判定：否则「OTA 结束恢复」会把仍在降级中的 wakenet 误打开。
+ * afe_port_wakenet 自身幂等，这里负责决定「谁有权打开」。
+ */
+static void apply_wakenet_gate(bool ota_hold, bool audio_degraded)
+{
+    const bool want = !ota_hold && !audio_degraded && vsm_should_feed_wakenet(&s_sm);
+    afe_port_wakenet(want);
+}
+
 static void voice_task(void *arg)
 {
     (void)arg;
@@ -518,23 +533,45 @@ static void voice_task(void *arg)
 
         uint32_t now = app_core_uptime_ms();
 
+        /* ---- 音频帧节拍降级：停唤醒推理，把 CPU 让给采集/显示 ----
+         * 读快照而不是订阅边沿事件：控制面事件满即丢，若「恢复」那条丢了，
+         * voice 会永远停在降级态、再也叫不醒。快照每帧重读，丢一次采样下一帧自愈。
+         * 滞回在 audio_deadline 内部（5 帧降 / 50 帧恢复），这里绝不叠第二层，
+         * 否则两个滞回相乘会把恢复拖到几十秒。
+         * 降级只停 wakenet、不碰静音真相（s_muted 的唯一写者仍是 voice_set_muted）。 */
+        bool audio_degraded = false;
+        audio_deadline_stats(NULL, NULL, NULL, &audio_degraded);
+        if (audio_degraded != s_audio_degraded_reported) {
+            s_audio_degraded_reported = audio_degraded;
+            if (audio_degraded) {
+                APP_LOGW(TAG, "afe_paused", "reason=audio_deadline");
+            } else {
+                APP_LOGI(TAG, "afe_resumed", "reason=audio_deadline");
+            }
+        }
+
         /* ---- OTA 期间不喂 AFE ----
          * 擦一个扇区会关 cache 并停另一核最长约 50ms，此时跑唤醒推理必然超期；
          * 而超期的表现是「唤醒偶尔没反应」，与模型问题混在一起分不开。
          * 采集照读（环里不能积压旧帧），处理全停。 */
+        bool ota_hold = false;
         if (s_flag_ota) {
             if (s_ota_percent >= 100U) {
                 s_flag_ota = false;
-                afe_port_wakenet(vsm_should_feed_wakenet(&s_sm));
                 APP_LOGI(TAG, "ota_done", "resume=wakenet");
             } else {
-                afe_port_wakenet(false);
-                /* 采集照读（环里不能积压旧帧），处理全停 */
-                (void)audio_read_frame_mono(s_mono, APP_AUDIO_MONO_SAMPLES, NULL,
-                                            APP_AUDIO_FRAME_MS);
-                (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(APP_AUDIO_FRAME_MS));
-                continue;
+                ota_hold = true;
             }
+        }
+
+        /* 两个门控合成单一出口：OTA 结束那一帧若仍在音频降级态，不得恢复 wakenet。
+         * 任一门控成立则采集照读、推理全停。 */
+        apply_wakenet_gate(ota_hold, audio_degraded);
+        if (ota_hold || audio_degraded) {
+            (void)audio_read_frame_mono(s_mono, APP_AUDIO_MONO_SAMPLES, NULL,
+                                        APP_AUDIO_FRAME_MS);
+            (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(APP_AUDIO_FRAME_MS));
+            continue;
         }
 
         /* ---- 麦克风预期状态与实际状态对齐 ----
@@ -578,10 +615,26 @@ static void voice_task(void *arg)
 /* 对外 API                                                                   */
 /* ------------------------------------------------------------------------- */
 
+/** 语音启动的最小连续内部块：8KB 任务栈 + 一档余量（内存腾挪方案 §七判据 3）。
+ *  用 largest 而非 free：语音卡住的两次真机故障都是「总量够、连续块不够」。 */
+#define VOICE_MIN_INTERNAL_LARGEST 16384U
+
 app_err_t voice_start(void)
 {
     if (s_started) {
         return APP_OK;
+    }
+
+    /* 运行期内存闸门：静态分档（need_voice=!need_ble）只能保证「理论上有位置」，
+     * 不能保证此刻连续块还在。提前判一次，把 OOM 从「afe_init 中途失败 / 任务
+     * 创建失败」变成一次可预期的降级，与 buf_missing 走同一条 mic_fault 出口。
+     * 不分配、不阻塞，只是读一个计数。 */
+    const size_t inner_largest = heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL);
+    if (inner_largest < VOICE_MIN_INTERNAL_LARGEST) {
+        APP_LOGW(TAG, "mem_gate_skip", "largest=%u need=%u",
+                 (unsigned)inner_largest, (unsigned)VOICE_MIN_INTERNAL_LARGEST);
+        (void)app_state_set_mic_fault(true);
+        return APP_ERR_NO_MEM;
     }
 
     s_rec_buf = app_buf_voice_rec(&s_rec_cap);
