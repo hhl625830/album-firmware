@@ -63,6 +63,19 @@ int main(void)
 {
     t_begin("disp_policy");
 
+    app_state_t wifi_state = mk_state(NULL);
+    wifi_state.net_connected_at_us = 1000000;
+    t_true(app_wifi_connected_badge_visible(&wifi_state, 1000000),
+           "联网后立即显示白色 Wi-Fi 提示");
+    t_true(app_wifi_connected_badge_visible(
+               &wifi_state, wifi_state.net_connected_at_us +
+                                APP_WIFI_CONNECTED_BADGE_VISIBLE_US - 1),
+           "联网 5 秒前仍显示白色 Wi-Fi 提示");
+    t_true(!app_wifi_connected_badge_visible(
+               &wifi_state, wifi_state.net_connected_at_us +
+                                APP_WIFI_CONNECTED_BADGE_VISIBLE_US),
+           "联网满 5 秒后隐藏白色 Wi-Fi 提示");
+
     const disp_env_t env = mk_env();
     const app_state_t st_photo = mk_state("7f3a1c2e-0000-4000-8000-000000000001");
     const app_state_t st_empty = mk_state(NULL);
@@ -254,6 +267,30 @@ int main(void)
         a.net_ever_up = true;
         t_eq_int(disp_policy_resolve(&s_pair2, &a, &env).badges & wifi_bits, 0,
                  "PAIR 页隐藏角标（页面自带标题）");
+    }
+
+    /* ================= 4c. V1.9 T35：WIFI_* 覆盖页 =================
+     * 四个场景都必须落到 DISP_MAIN_WIFI（漏一个就掉进 default 的 BOOT 页）；
+     * 覆盖页隐藏角标与 S4 横条（用同一可见性真源），且 photo=NONE。
+     */
+    {
+        const app_scene_id_t wifi[] = { SCENE_WIFI_SCAN, SCENE_WIFI_LIST,
+                                        SCENE_WIFI_PASS, SCENE_WIFI_CONNECT };
+        app_state_t cold = mk_state(NULL);
+        cold.net_up = false;
+        cold.net_ever_up = false;
+
+        for (size_t i = 0; i < sizeof(wifi) / sizeof(wifi[0]); i++) {
+            ui_model_snapshot_t s = mk_snap(wifi[i]);
+            const disp_frame_t f = disp_policy_resolve(&s, &cold, &env);
+            t_eq_int((long)f.main, (long)DISP_MAIN_WIFI, "WIFI_* → DISP_MAIN_WIFI");
+            t_eq_int((long)f.photo, (long)DISP_PHOTO_NONE, "WIFI_* 不画照片");
+            t_eq_int((long)(f.badges & (DISP_BADGE_NET | DISP_BADGE_NET_ON)), 0,
+                     "WIFI_* 隐藏 Wi-Fi 角标");
+            t_eq_int((long)f.strip_hint, (long)DISP_STRIP_NONE,
+                     "WIFI_* 不显示 S4 横条（页面自带标题）");
+            t_true(!app_scene_shows_wifi_badge(wifi[i]), "可见性真源：WIFI_* 隐藏");
+        }
     }
 
     /* ================= 5. 文字透传 ================= */

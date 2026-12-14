@@ -6,6 +6,7 @@
  */
 #include "t.h"
 
+#include "app_state.h" /* V1.9 T35：WIFI_* 的 watching 判据 */
 #include "slideshow.h"
 
 int main(void)
@@ -72,6 +73,28 @@ int main(void)
     (void)slideshow_update(&s, 100U, false, false, false);
     t_eq_int(slideshow_ms_to_next(&s, 600U), 500U, "剩余 500ms");
     t_eq_int(slideshow_ms_to_next(&s, 1100U), 0U, "到点剩余 0");
+
+    /* --- V1.9 T35 / Q5：配网覆盖页仍算 watching，不得进 HOLD_BUSY ---------
+     *
+     * 场景→watching 的表在 app_state.h（单一真源）；这里同时验证：
+     *  ① 四个 WIFI_* 都被判为「在看照片」；
+     *  ② 由此 busy=false，slideshow_update 不会返回 HOLD_BUSY（节拍不被冻结）。
+     */
+    {
+        const app_scene_id_t wifi[] = { SCENE_WIFI_SCAN, SCENE_WIFI_LIST,
+                                        SCENE_WIFI_PASS, SCENE_WIFI_CONNECT };
+        for (size_t i = 0; i < sizeof(wifi) / sizeof(wifi[0]); i++) {
+            t_true(app_scene_watches_photo(wifi[i]), "WIFI_* 仍算 watching（Q5）");
+            slideshow_init(&s, 1000U);
+            (void)slideshow_update(&s, 0U, false, false, false);
+            t_true(slideshow_update(&s, 1000U, false, false, false) != SLIDESHOW_HOLD_BUSY,
+                   "WIFI_* 下 busy=false，不进 HOLD_BUSY");
+        }
+        t_true(app_scene_watches_photo(SCENE_PHOTO), "PHOTO watching");
+        t_true(!app_scene_watches_photo(SCENE_PAIR), "PAIR 不是 watching");
+        t_true(app_scene_is_wifi_overlay(SCENE_WIFI_LIST), "WIFI_LIST 是覆盖页");
+        t_true(!app_scene_is_wifi_overlay(SCENE_PHOTO), "PHOTO 不是覆盖页");
+    }
 
     return t_summary();
 }

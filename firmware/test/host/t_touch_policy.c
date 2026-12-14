@@ -157,13 +157,13 @@ int main(void)
      */
     {
         /* 800×480 时角标 = (724,12,64,64)，中心 (756,44) */
-        t_true(touch_policy_mic_badge(CAND_PANEL_W, CAND_PANEL_H, 756, 44), "角标中心命中");
-        t_true(touch_policy_mic_badge(CAND_PANEL_W, CAND_PANEL_H, 724, 12), "角标左上角命中（闭）");
-        t_true(touch_policy_mic_badge(CAND_PANEL_W, CAND_PANEL_H, 787, 75), "角标右下内侧命中");
+        t_true(touch_policy_mic_badge(CAND_PANEL_W, CAND_PANEL_H, 756, 100), "角标中心命中");
+        t_true(touch_policy_mic_badge(CAND_PANEL_W, CAND_PANEL_H, 724, 68), "角标左上角命中（闭）");
+        t_true(touch_policy_mic_badge(CAND_PANEL_W, CAND_PANEL_H, 787, 131), "角标右下内侧命中");
 
-        t_true(!touch_policy_mic_badge(CAND_PANEL_W, CAND_PANEL_H, 788, 44), "右边界外（开）不命中");
-        t_true(!touch_policy_mic_badge(CAND_PANEL_W, CAND_PANEL_H, 756, 76), "下边界外不命中");
-        t_true(!touch_policy_mic_badge(CAND_PANEL_W, CAND_PANEL_H, 700, 44), "角标左侧不命中");
+        t_true(!touch_policy_mic_badge(CAND_PANEL_W, CAND_PANEL_H, 788, 100), "右边界外（开）不命中");
+        t_true(!touch_policy_mic_badge(CAND_PANEL_W, CAND_PANEL_H, 756, 132), "下边界外不命中");
+        t_true(!touch_policy_mic_badge(CAND_PANEL_W, CAND_PANEL_H, 700, 100), "角标左侧不命中");
         t_true(!touch_policy_mic_badge(CAND_PANEL_W, CAND_PANEL_H, -1, -1), "(-1,-1) 不命中");
 
         /* 与候选条不抢同一次触摸：候选条在底部 96px，角标在顶部 */
@@ -185,53 +185,67 @@ int main(void)
         /* 配对页上角标同样可点（未绑定设备默认静音，那里是唯一的开麦入口）。
          * 判据本身与场景无关 —— "能不能点"由 app_touch 的顺序保证，
          * 这里断言的是"坐标算得对"，不重复测场景分支 */
-        t_true(touch_policy_mic_badge(CAND_PANEL_W, CAND_PANEL_H, 756, 44), "配对页同一坐标也命中");
+        t_true(touch_policy_mic_badge(CAND_PANEL_W, CAND_PANEL_H, 756, 100), "配对页同一坐标也命中");
 
         /* 极端小屏：装不下就不可点，且不返回负坐标导致的假命中 */
         t_true(!touch_policy_mic_badge(40, 40, 0, 0), "小屏角标不可点");
         t_true(!touch_policy_mic_badge(0, 0, 756, 44), "0×0 屏不命中");
     }
 
-    /* ================= 7b. V1.9 T34：Wi-Fi 灰标入口与 paired 闸门 =================
+    /* ================= 7b. Wi-Fi 角标入口与 paired 闸门 =================
      *
-     * 三条产品规则各自钉死，任何一条反转都会在真机上表现为「点白标进了配网」
-     * 或「未绑定设备进了扫描列表」：
-     *   ① 白标（net_up=true）不可点；
-     *   ② 灰标 + 已绑定 → OPEN；
-     *   ③ 灰标 + 未绑定 → PROV_HINT（绝不 OPEN）。
-     * 几何是 ui_wifi_badge_rect() 的 800×480 值 (734,88,44,44)，中心 (756,110)。
+     * 已绑定时点击可打开 Wi-Fi 设置；未绑定时只回原配网引导。
+     * 几何是 ui_wifi_badge_rect() 的 800×480 值 (734,12,44,44)，中心 (756,34)。
      */
     {
-        t_eq_int(touch_policy_wifi_badge(CAND_PANEL_W, CAND_PANEL_H, 756, 110, false, true),
-                 TOUCH_WIFI_OPEN, "灰标 + 已绑定 → 打开扫描入口");
-        t_eq_int(touch_policy_wifi_badge(CAND_PANEL_W, CAND_PANEL_H, 756, 110, true, true),
-                 TOUCH_WIFI_SWALLOW, "白标 + 已绑定 → 吞掉点击（A5：不弹候选条）");
-        t_eq_int(touch_policy_wifi_badge(CAND_PANEL_W, CAND_PANEL_H, 756, 110, false, false),
+        t_eq_int(touch_policy_wifi_badge(CAND_PANEL_W, CAND_PANEL_H, 756, 34, true),
+                 TOUCH_WIFI_OPEN, "已绑定 + Wi-Fi 图标 → 打开设置");
+        t_eq_int(touch_policy_wifi_badge(CAND_PANEL_W, CAND_PANEL_H, 756, 34, false),
                  TOUCH_WIFI_PROV_HINT, "灰标 + 未绑定 → 只回原引导（A15）");
-        t_eq_int(touch_policy_wifi_badge(CAND_PANEL_W, CAND_PANEL_H, 756, 110, true, false),
-                 TOUCH_WIFI_SWALLOW, "白标 + 未绑定 → 仍吞掉点击");
 
         /* 边界：与 ui_rect_hit 同一套半开区间 */
-        t_eq_int(touch_policy_wifi_badge(CAND_PANEL_W, CAND_PANEL_H, 734, 88, false, true),
+        t_eq_int(touch_policy_wifi_badge(CAND_PANEL_W, CAND_PANEL_H, 734, 12, true),
                  TOUCH_WIFI_OPEN, "左上角（闭）命中");
-        t_eq_int(touch_policy_wifi_badge(CAND_PANEL_W, CAND_PANEL_H, 778, 110, false, true),
+        t_eq_int(touch_policy_wifi_badge(CAND_PANEL_W, CAND_PANEL_H, 778, 34, true),
                  TOUCH_WIFI_NONE, "右边界（开）不命中");
-        t_eq_int(touch_policy_wifi_badge(CAND_PANEL_W, CAND_PANEL_H, 756, 132, false, true),
+        t_eq_int(touch_policy_wifi_badge(CAND_PANEL_W, CAND_PANEL_H, 756, 56, true),
                  TOUCH_WIFI_NONE, "下边界（开）不命中");
-        t_eq_int(touch_policy_wifi_badge(CAND_PANEL_W, CAND_PANEL_H, 700, 110, false, true),
+        t_eq_int(touch_policy_wifi_badge(CAND_PANEL_W, CAND_PANEL_H, 700, 34, true),
                  TOUCH_WIFI_NONE, "左侧空白不命中");
-        t_eq_int(touch_policy_wifi_badge(CAND_PANEL_W, CAND_PANEL_H, -1, -1, false, true),
+        t_eq_int(touch_policy_wifi_badge(CAND_PANEL_W, CAND_PANEL_H, -1, -1, true),
                  TOUCH_WIFI_NONE, "(-1,-1) 不命中");
 
         /* 小屏装不下 → 不可点，不能因为几何返回零尺寸就默认成 OPEN */
-        t_eq_int(touch_policy_wifi_badge(40, 40, 0, 0, false, true),
+        t_eq_int(touch_policy_wifi_badge(40, 40, 0, 0, true),
                  TOUCH_WIFI_NONE, "小屏 Wi-Fi 角标不可点");
-        t_eq_int(touch_policy_wifi_badge(800, 120, 756, 110, false, true),
+        t_eq_int(touch_policy_wifi_badge(800, 55, 756, 34, true),
                  TOUCH_WIFI_NONE, "屏高不足 Wi-Fi 角标不可点");
 
-        /* 与麦克风角标中心不抢同一次触摸：麦克风中心 (756,44) 在 Wi-Fi 上方 */
-        t_eq_int(touch_policy_wifi_badge(CAND_PANEL_W, CAND_PANEL_H, 756, 44, false, true),
+        /* 与麦克风角标中心不抢同一次触摸：麦克风中心在 Wi-Fi 下方 */
+        t_eq_int(touch_policy_wifi_badge(CAND_PANEL_W, CAND_PANEL_H, 756, 100, true),
                  TOUCH_WIFI_NONE, "麦克风中心不落入 Wi-Fi 命中区");
+    }
+
+    /* ================= 7c. A10：覆盖页右上角返回键（与角标同址） =================
+     * 只有 app_touch 先过 app_scene_is_wifi_overlay() 才允许把这块区域解释成返回；
+     * 这里只钉坐标判据：照片页同位置仍归 Wi-Fi 角标，不在此函数里判场景。 */
+    {
+        t_true(touch_policy_wifi_back(CAND_PANEL_W, CAND_PANEL_H, 756, 34),
+               "Wi-Fi 角标中心命中返回键");
+        t_true(touch_policy_wifi_back(CAND_PANEL_W, CAND_PANEL_H, 734, 12),
+               "返回键左上角（闭）命中");
+        t_true(!touch_policy_wifi_back(CAND_PANEL_W, CAND_PANEL_H, 778, 34),
+               "返回键右边界（开）不命中");
+        t_true(!touch_policy_wifi_back(CAND_PANEL_W, CAND_PANEL_H, 756, 56),
+               "返回键下边界（开）不命中");
+        t_true(!touch_policy_wifi_back(CAND_PANEL_W, CAND_PANEL_H, 756, 100),
+               "麦克风中心不落入返回键");
+        t_true(!touch_policy_wifi_back(CAND_PANEL_W, CAND_PANEL_H, 400, 240),
+               "屏幕中央不命中返回键");
+        t_true(!touch_policy_wifi_back(CAND_PANEL_W, CAND_PANEL_H, -1, -1),
+               "(-1,-1) 不命中返回键");
+        t_true(!touch_policy_wifi_back(40, 40, 0, 0), "小屏返回键不可点");
+        t_true(!touch_policy_wifi_back(800, 55, 756, 34), "屏高不足返回键不可点");
     }
 
     /* ================= 长按（设备端解绑的唯一入口） ================= */

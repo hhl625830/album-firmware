@@ -125,6 +125,8 @@ run t_touch_policy "$HERE/t_touch_policy.c" "$TOUCH/touch_policy.c" "$CORE/cand_
 run t_browse     "$HERE/t_browse.c"
 # 角标/横条几何：与 touch 命中同源。交集错了的表现是「点第 5 张照片，麦克风被静音了」
 run t_ui_geom  "$HERE/t_ui_geom.c"  "$CORE/ui_geom.c" "$CORE/cand_layout.c"
+run t_wifi_kbd "$HERE/t_wifi_kbd.c" "$CORE/wifi_kbd.c"
+run t_wifi_flow "$HERE/t_wifi_flow.c" "$CORE/wifi_kbd.c"
 # 配对键盘：少一个数字键 = 含它的码永远输不进去，而这件事发生在拆箱第一天
 run t_keypad "$HERE/t_keypad.c" "$CORE/keypad.c"
 # SoftAP 配网表单：不可信 POST 字节的 URL 解码/长度校验，错了只能等真机配网失败才发现
