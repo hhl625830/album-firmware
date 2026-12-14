@@ -70,11 +70,11 @@ int main(void)
     t_true(app_wifi_connected_badge_visible(
                &wifi_state, wifi_state.net_connected_at_us +
                                 APP_WIFI_CONNECTED_BADGE_VISIBLE_US - 1),
-           "联网 5 秒前仍显示白色 Wi-Fi 提示");
+           "联网 10 秒前仍显示白色 Wi-Fi 提示");
     t_true(!app_wifi_connected_badge_visible(
                &wifi_state, wifi_state.net_connected_at_us +
                                 APP_WIFI_CONNECTED_BADGE_VISIBLE_US),
-           "联网满 5 秒后隐藏白色 Wi-Fi 提示");
+           "联网满 10 秒后隐藏白色 Wi-Fi 提示");
 
     const disp_env_t env = mk_env();
     const app_state_t st_photo = mk_state("7f3a1c2e-0000-4000-8000-000000000001");

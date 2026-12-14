@@ -223,7 +223,8 @@ typedef struct {
     char     bind_nonce[17];
 } app_state_t;
 
-#define APP_WIFI_CONNECTED_BADGE_VISIBLE_US 5000000LL
+/* 联网后白色 Wi-Fi 角标持续时长：10 秒（用户 2026-12-14 定稿，原 5 秒）。 */
+#define APP_WIFI_CONNECTED_BADGE_VISIBLE_US 10000000LL
 
 static inline bool app_wifi_connected_badge_visible(const app_state_t *state, int64_t now_us)
 {

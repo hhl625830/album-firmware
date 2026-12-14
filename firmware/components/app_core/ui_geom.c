@@ -34,14 +34,15 @@ cand_rect_t ui_mic_badge_rect(int16_t screen_w, int16_t screen_h)
 
 cand_rect_t ui_wifi_badge_rect(int16_t screen_w, int16_t screen_h)
 {
-    /* 屏幕右侧纵向堆叠：Wi-Fi 在上，麦克风在下；水平中心对齐。 */
+    /* 屏幕右侧纵向堆叠：Wi-Fi 在上，麦克风在下；两者右边缘齐平，都贴右边距。
+     * 不再按中心对齐 —— 44 的方块夹在 64 的麦克风中心里会内缩 10px，
+     * 看起来像"没贴右上角"（用户 2026-12-14 反馈）。 */
     if (screen_w < (int16_t)(UI_MIC_BADGE_SIZE + 2 * UI_EDGE_MARGIN) ||
         screen_h < (int16_t)(UI_WIFI_BADGE_SIZE + UI_EDGE_MARGIN)) {
         return rect_of(0, 0, 0, 0);
     }
 
-    const int16_t mic_x = (int16_t)(screen_w - UI_EDGE_MARGIN - UI_MIC_BADGE_SIZE);
-    const int16_t x = (int16_t)(mic_x + (UI_MIC_BADGE_SIZE - UI_WIFI_BADGE_SIZE) / 2);
+    const int16_t x = (int16_t)(screen_w - UI_EDGE_MARGIN - UI_WIFI_BADGE_SIZE);
     return rect_of(x, UI_EDGE_MARGIN, UI_WIFI_BADGE_SIZE, UI_WIFI_BADGE_SIZE);
 }
 

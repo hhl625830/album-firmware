@@ -83,7 +83,7 @@ enum {
      * 写者唯一：disp_policy（来自 disp_env_t.new_photo_hint）。
      */
     DISP_BADGE_NEW_PHOTO = 1u << 3,
-    /* V1.9：白色 Wi-Fi 标记（S2，net_up==true；app_display 限制显示 5 秒）。
+    /* V1.9：白色 Wi-Fi 标记（S2，net_up==true；app_display 限制显示 10 秒）。
      * 与 DISP_BADGE_NET 分开而不是复用「有角标 + 再读 net_up」：
      * 渲染层只拿到帧，不能回读 app_state；两个位让「画哪张图」成为帧的函数。 */
     DISP_BADGE_NET_ON = 1u << 4

@@ -243,7 +243,7 @@ disp_frame_t disp_policy_resolve(const ui_model_snapshot_t *snap,
                 f.badges |= DISP_BADGE_NET;
             }
 
-            /* S2：已连网 → 白色联网标记；可见时长由 app_display 限制为 5 秒。 */
+            /* S2：已连网 → 白色联网标记；可见时长由 app_display 限制为 10 秒。 */
             if (state->net_up) {
                 f.badges |= DISP_BADGE_NET_ON;
             }

@@ -60,7 +60,7 @@ extern "C" {
 cand_rect_t ui_mic_badge_rect(int16_t screen_w, int16_t screen_h);
 
 /**
- * Wi-Fi 触摸区域（右上角，44×44），与麦克风按钮水平居中对齐。
+ * Wi-Fi 触摸区域（贴右上角，44×44），与麦克风按钮右边缘齐平贴右边距。
  *
  * display 摆 `s_badge_net` 与 touch 判「点的是不是灰标」必须调**同一个函数**：
  * 历史事故是 keypad 绘制 88×56、命中 248×79（`app_display_ui.c:75-80`），

@@ -131,17 +131,17 @@ int main(void)
      *
      * 绘制（app_display_ui.c place_badges）与命中（touch_policy_wifi_badge）
      * 都调 ui_wifi_badge_rect()，所以这里钉死它的每个字段：
-     * 800×480 = (734,12,44,44)，位于右上角并与麦克风按钮居中对齐。
+     * 800×480 = (744,12,44,44)，贴右上角并与麦克风按钮右边缘齐平。
      * 再穷举与麦克风/横条/降级/新照/候选条五者的不相交，以及小屏作废。
      */
     {
         const cand_rect_t wifi = ui_wifi_badge_rect(W, H);
-        t_eq_int(wifi.x, 734, "Wi-Fi 角标 x = 麦克风中心对齐");
+        t_eq_int(wifi.x, 744, "Wi-Fi 角标 x 贴右边距（右缘与麦克风齐平）");
         t_eq_int(wifi.y, UI_EDGE_MARGIN, "Wi-Fi 角标 y 贴上边距");
         t_eq_int(wifi.w, UI_WIFI_BADGE_SIZE, "Wi-Fi 角标宽 = 44（与绘制一致）");
         t_eq_int(wifi.h, UI_WIFI_BADGE_SIZE, "Wi-Fi 角标高 = 44（与绘制一致）");
-        t_eq_int(wifi.x, badge.x + (badge.w - UI_WIFI_BADGE_SIZE) / 2,
-                 "x 由麦克风角标派生，不另写常量");
+        t_eq_int(wifi.x + wifi.w, badge.x + badge.w,
+                 "Wi-Fi 与麦克风右边缘齐平，不另写常量");
         t_eq_int(badge.y, wifi.y + wifi.h + UI_EDGE_MARGIN,
                  "麦克风按钮位于 Wi-Fi 角标下方");
 
@@ -176,7 +176,7 @@ int main(void)
         t_true(checked >= 14, "Wi-Fi 角标覆盖 ≥14 个 (count,page) 组合");
 
         /* 命中边界与 ui_rect_hit 同一套半开区间 */
-        t_true(ui_rect_hit(&wifi, 756, 34), "Wi-Fi 角标中心可点");
+        t_true(ui_rect_hit(&wifi, 766, 34), "Wi-Fi 角标中心可点");
         t_true(ui_rect_hit(&wifi, wifi.x, wifi.y), "左上角（闭）可点");
         t_true(!ui_rect_hit(&wifi, wifi.x + wifi.w, wifi.y), "右边界（开）不可点");
         t_true(!ui_rect_hit(&wifi, wifi.x, wifi.y + wifi.h), "下边界（开）不可点");

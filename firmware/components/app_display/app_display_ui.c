@@ -144,14 +144,18 @@ static char      s_cur_wifi_status[96];
 
 static lv_obj_t *s_badge_net;
 /**
- * Wi-Fi 状态角标。
+ * Wi-Fi 状态角标（iPhone 风格：三条同心弧 + 底部圆点，透明底）。
  *
- * 联网后短暂显示白色，离线显示灰色。图形使用 LVGL 的 Wi-Fi 符号，避免大块位图
- * 抢照片的注意力。
+ * 图形开机画一次到 ARGB8888 canvas 缓冲（走 PSRAM），白/灰两版各一份；
+ * 运行时只切显隐，不重绘、不 create/delete → 不碰 LVGL 堆抖动红线。
+ * 联网白色限时 10 秒（app_state.h），离线灰色常显。
  *
- * 显示区域同时是触摸目标，几何由 ui_geom.h 提供。
+ * 容器显示区域同时是触摸目标，几何由 ui_geom.h 提供（44×44）。
  */
-static lv_obj_t *s_badge_net_icon;
+static lv_obj_t *s_badge_net_icon_on;   /* 白：刚连上 */
+static lv_obj_t *s_badge_net_icon_off;  /* 灰：断网 / 未连上 */
+#define WIFI_ICON_PX       UI_WIFI_BADGE_SIZE          /* 44 */
+#define WIFI_ICON_BUF_BYTES (WIFI_ICON_PX * WIFI_ICON_PX * 4) /* ARGB8888 = 7744B/版 */
 /** 麦克风角标：**同时是触摸目标**，位置来自 ui_geom.h（与 app_touch 同一份几何）。
  *  文字用单字母 "M" 而不是"麦克风"：64px 见方的格子里放不下四个字，
  *  而"这句话到底什么意思"由旁边的横条（DISP_STR_MUTE）负责说清。 */
@@ -608,6 +612,61 @@ static void place_badges(void)
     }
 }
 
+/**
+ * 画 iPhone 风格 Wi-Fi 图标到 ARGB8888 缓冲：三条同心弧 + 底部实心圆点，透明底。
+ * 纯整数运算（无 math.h），开机只画一次；buffer 布局为小端 [B,G,R,A]。
+ *
+ * 几何：44×44 画布，弧圆心 (22,30)、半径 9/15/21、弧宽约 2px、上半开口朝下；
+ *      底部圆点中心 (22,35)、半径约 2.5px。与触摸几何无关（触摸走 ui_geom）。
+ */
+static void draw_wifi_icon(uint8_t *buf, uint8_t r, uint8_t g, uint8_t b)
+{
+    memset(buf, 0, WIFI_ICON_BUF_BYTES); /* alpha=0 → 全透明背景 */
+
+    const int cx = WIFI_ICON_PX / 2;
+    const int cy = 30;
+    static const int radii[3] = { 9, 15, 21 };
+
+    for (int y = 0; y < WIFI_ICON_PX; y++) {
+        for (int x = 0; x < WIFI_ICON_PX; x++) {
+            const int dx = x - cx;
+            const int dy = cy - y; /* 向上为正 */
+            bool lit = false;
+
+            /* iPhone Wi-Fi 弧：以底部圆点为圆心的三段同心弧，张角限制在
+             * ±60° 内（dx/dx²+dy² 的横向投影 < √3/2），否则半圆会横贯到
+             * 屏幕两侧、不像 iOS 图标。dy>=0 只取上半。 */
+            if (dy >= 0) {
+                const int d2 = dx * dx + dy * dy;
+                /* 张角判定用整数：|dx| < √3·dy ≈ 1.732·dy → 3·dx² < 9·dy²（留余量） */
+                if (3 * dx * dx < 9 * dy * dy) {
+                    for (int i = 0; i < 3; i++) {
+                        const int rr = radii[i];
+                        if (d2 >= (rr - 1) * (rr - 1) && d2 <= (rr + 1) * (rr + 1)) {
+                            lit = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            /* 底部圆点 */
+            const int pdx = dx;
+            const int pdy = y - 35;
+            if (pdx * pdx + pdy * pdy <= 6) {
+                lit = true;
+            }
+
+            if (lit) {
+                uint8_t *px = buf + (y * WIFI_ICON_PX + x) * 4;
+                px[0] = b;
+                px[1] = g;
+                px[2] = r;
+                px[3] = 0xFF;
+            }
+        }
+    }
+}
+
 static void build_badges(lv_obj_t *scr)
 {
     s_badge_net = lv_obj_create(scr);
@@ -617,12 +676,38 @@ static void build_badges(lv_obj_t *scr)
     lv_obj_set_style_pad_all(s_badge_net, 0, 0);
     lv_obj_set_scrollable(s_badge_net, false);
     lv_obj_set_clickable(s_badge_net, false);
-    s_badge_net_icon = lv_label_create(s_badge_net);
-    lv_obj_set_style_text_font(s_badge_net_icon, LV_FONT_DEFAULT, 0);
-    lv_obj_set_style_text_color(s_badge_net_icon, lv_color_hex(COL_TEXT_DIM), 0);
-    lv_label_set_text(s_badge_net_icon, LV_SYMBOL_WIFI);
-    lv_obj_align(s_badge_net_icon, LV_ALIGN_CENTER, 0, 0);
+    /* iPhone 风格 Wi-Fi 图标：开机画白/灰两版到 canvas 缓冲，运行时只切显隐
+     * （不重绘、不 create/delete）。两版叠在同一容器居中。
+     *
+     * 缓冲必须走 lv_malloc（custom allocator → PSRAM），不能用 static 数组：
+     * static 会落内部 RAM .bss，两版 15.5KB 直接吃掉语音腾出的连续堆。
+     * 分配失败就不建图标（角标容器仍在、触摸仍可用），绝不拿 NULL 给 canvas。 */
+    uint8_t *buf_on  = (uint8_t *)lv_malloc(WIFI_ICON_BUF_BYTES);
+    uint8_t *buf_off = (uint8_t *)lv_malloc(WIFI_ICON_BUF_BYTES);
+    if (buf_on != NULL && buf_off != NULL) {
+        draw_wifi_icon(buf_on, 0xFF, 0xFF, 0xFF);          /* 白 */
+        draw_wifi_icon(buf_off, 0x8E, 0x8E, 0x93);         /* 灰 COL_TEXT_DIM */
+
+        s_badge_net_icon_on = lv_canvas_create(s_badge_net);
+        lv_canvas_set_buffer(s_badge_net_icon_on, buf_on,
+                             WIFI_ICON_PX, WIFI_ICON_PX, LV_COLOR_FORMAT_ARGB8888);
+        lv_obj_set_size(s_badge_net_icon_on, WIFI_ICON_PX, WIFI_ICON_PX);
+        lv_obj_align(s_badge_net_icon_on, LV_ALIGN_CENTER, 0, 0);
+
+        s_badge_net_icon_off = lv_canvas_create(s_badge_net);
+        lv_canvas_set_buffer(s_badge_net_icon_off, buf_off,
+                             WIFI_ICON_PX, WIFI_ICON_PX, LV_COLOR_FORMAT_ARGB8888);
+        lv_obj_set_size(s_badge_net_icon_off, WIFI_ICON_PX, WIFI_ICON_PX);
+        lv_obj_align(s_badge_net_icon_off, LV_ALIGN_CENTER, 0, 0);
+    } else {
+        APP_LOGW("app_display", "wifi_icon", "canvas buf OOM; badge icon hidden");
+        if (buf_on != NULL)  { lv_free(buf_on); }
+        if (buf_off != NULL) { lv_free(buf_off); }
+    }
+
     /* 首帧之前先隐藏；真正的显隐与白/灰由 apply 按 disp_frame 的 badge 位决定 */
+    show(s_badge_net_icon_on, false);
+    show(s_badge_net_icon_off, false);
     show(s_badge_net, false);
 
     /* ---- 麦克风角标（触摸目标 64×64，几何由 place_badges 从 ui_geom 取）---- */
@@ -1134,16 +1219,13 @@ void display_ui_apply(const disp_frame_t *f, const char *title, const char *text
     default:                 apply_center(f, title, text);  break;
     }
 
-    /* Wi-Fi 状态图标：白=刚连上（5 秒内），灰=断网（S3）或未连上（S4）。
+    /* Wi-Fi 状态图标：白=刚连上（10 秒内），灰=断网（S3）或未连上（S4）。
      * 两个 badge 位互斥由 disp_policy 保证：net_up 为真只给 NET_ON，
-     * 为假只给 NET。渲染层只负责显示状态，点击由 touch_policy 路由。 */
+     * 为假只给 NET。渲染层只切两版 canvas 的显隐（不重绘），点击由 touch_policy 路由。 */
     const bool net_on  = (f->badges & DISP_BADGE_NET_ON) != 0;
     const bool net_off = (f->badges & DISP_BADGE_NET) != 0;
-    if (net_on) {
-        lv_obj_set_style_text_color(s_badge_net_icon, lv_color_hex(COL_TEXT), 0);
-    } else if (net_off) {
-        lv_obj_set_style_text_color(s_badge_net_icon, lv_color_hex(COL_TEXT_DIM), 0);
-    }
+    show(s_badge_net_icon_on, net_on);
+    show(s_badge_net_icon_off, net_off);
     show(s_badge_net, net_on || net_off);
 
     show(s_badge_mute, (f->badges & DISP_BADGE_MUTE) != 0);
