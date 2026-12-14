@@ -38,7 +38,10 @@ typedef enum {
     DISP_MAIN_CONFIRM,  /* 确认弹窗（解除绑定）：面板 + 取消/解除两个按钮 */
     /* V1.3 T04 追加：SET 短按的绑定二维码页（大字 + lv_qrcode）。
      * 只有 app_state.qr_payload 非空才进本场景，SN 取不到绝不编造。 */
-    DISP_MAIN_BIND_QR
+    DISP_MAIN_BIND_QR,
+    /* V1.9 T35：Wi-Fi 配网覆盖页（扫描中 / 列表 / 空或失败三态共用一层，
+     * 具体态由 title/text 与 ui_model 的列表条数决定）。 */
+    DISP_MAIN_WIFI
 } disp_main_t;
 
 /**
@@ -80,7 +83,7 @@ enum {
      * 写者唯一：disp_policy（来自 disp_env_t.new_photo_hint）。
      */
     DISP_BADGE_NEW_PHOTO = 1u << 3,
-    /* V1.9 T33：白色 Wi-Fi 角标（S2，net_up==true 常驻）。
+    /* V1.9：白色 Wi-Fi 标记（S2，net_up==true；app_display 限制显示 5 秒）。
      * 与 DISP_BADGE_NET 分开而不是复用「有角标 + 再读 net_up」：
      * 渲染层只拿到帧，不能回读 app_state；两个位让「画哪张图」成为帧的函数。 */
     DISP_BADGE_NET_ON = 1u << 4
@@ -98,7 +101,7 @@ enum {
  */
 typedef enum {
     DISP_STRIP_NONE = 0,   /* 无横条 */
-    DISP_STRIP_MUTE,       /* 麦克风已关闭 · 点右上角开启 */
+    DISP_STRIP_MUTE,       /* 麦克风已关闭 · 点 M 开启 */
     DISP_STRIP_MIC_FAULT,  /* 麦克风不可用 · 请重启相框 */
     /* 长按进度（v1.2）：用户按住屏幕满 1.2s 就出现，松手即消失。
      * 优先级最高 —— 它是**对用户正在做的动作**的即时回应，被「麦克风已关闭」
@@ -118,7 +121,7 @@ typedef enum {
  * 用「·」并成一句（PRD 里是大字/副行两行，但屏上横条只有一行位置）。
  * 约束（PRD §6）：不出现实现词、后半句给「下一步动作」。
  */
-#define DISP_STR_MUTE      "麦克风已关闭 · 点右上角开启"
+#define DISP_STR_MUTE      "麦克风已关闭 · 点 M 开启"
 #define DISP_STR_MIC_FAULT "麦克风不可用 · 请重启相框"
 /* 长按提示。用户不可能"猜到"相框支持长按，所以这一句只起「你已经按对了一半」的作用：
  * 说清**还要继续按**，而不是解释长按能干什么（那由弹窗说）。 */

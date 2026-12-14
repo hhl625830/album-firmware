@@ -11,6 +11,7 @@
  * 新增界面文案必须同步重生成字库，这是唯一容易漏的一步。
  */
 #include "app_display_ui.h"
+#include "wifi_kbd.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -27,12 +28,6 @@
 LV_FONT_DECLARE(ui_font_20);
 LV_FONT_DECLARE(ui_font_28);
 LV_FONT_DECLARE(ui_font_48);
-
-/* Wi-Fi 状态图标（32×32 ARGB8888）：白=已连（V1.9 S2 常驻），灰=断网/未连上。
- * 两版资源都在 icons/wifi_icon.c，且必须在该组件的 CMakeLists SRCS 里登记 ——
- * 只 declare 不 compile 是链接期找不到符号。 */
-LV_IMAGE_DECLARE(wifi_icon_on);
-LV_IMAGE_DECLARE(wifi_icon_off);
 
 #define SCR_W          800
 #define SCR_H          480
@@ -132,18 +127,31 @@ static lv_obj_t *s_qr_title;
 static lv_obj_t *s_qr_text;
 static char      s_qr_payload[96]; /* 只在变化时 update，避免每帧重编码 */
 
+/* V1.9 T35：Wi-Fi 覆盖页（扫描中 / 列表 / 空失败三态共用一层）。
+ * 控件开机预建，运行期只显隐/改字；列表最多 12 行，与扫描上限一致。 */
+static lv_obj_t *s_wifi;
+static lv_obj_t *s_wifi_title;
+static lv_obj_t *s_wifi_status;
+/** A10 退出出口：右上角「返回」。几何与 touch 命中共用 ui_wifi_back_rect() */
+static lv_obj_t *s_wifi_back;
+static lv_obj_t *s_wifi_row[UI_WIFI_LIST_MAX];
+static lv_obj_t *s_wifi_row_label[UI_WIFI_LIST_MAX];
+static char      s_wifi_row_text[UI_WIFI_LIST_MAX][64];
+static lv_obj_t *s_wifi_key[WIFI_KBD_COUNT];
+static lv_obj_t *s_wifi_key_label[WIFI_KBD_COUNT];
+static char      s_cur_wifi_title[64];
+static char      s_cur_wifi_status[96];
+
 static lv_obj_t *s_badge_net;
 /**
  * Wi-Fi 状态角标。
  *
- * 语义（用户口径）：**联网时不显示，断网才出现灰色 Wi-Fi 图标**。
- * 联网也挂一个白图标等于在照片上钉一个永远不需要看的东西 —— 照片是主角，
- * 状态图标只在「出问题了」的时候才值得占像素。
+ * 联网后短暂显示白色，离线显示灰色。图形使用 LVGL 的 Wi-Fi 符号，避免大块位图
+ * 抢照片的注意力。
  *
- * 资源见 icons/wifi_icon.c（32×32 ARGB8888）。这里必须用真图标而不是汉字：
- * 早先用 28 号「网」字顶上，用户在照片上看到的是一个白字方块，读起来像故障提示。
+ * 显示区域同时是触摸目标，几何由 ui_geom.h 提供。
  */
-static lv_obj_t *s_badge_net_img;
+static lv_obj_t *s_badge_net_icon;
 /** 麦克风角标：**同时是触摸目标**，位置来自 ui_geom.h（与 app_touch 同一份几何）。
  *  文字用单字母 "M" 而不是"麦克风"：64px 见方的格子里放不下四个字，
  *  而"这句话到底什么意思"由旁边的横条（DISP_STR_MUTE）负责说清。 */
@@ -156,12 +164,7 @@ static lv_obj_t *s_strip_hint_label;
 /** A04 新照提示角标：ASCII "+"（字库无需重生成），只做补充，绝不覆盖正文 */
 static lv_obj_t *s_badge_new;
 
-/* 角标尺寸。麦克风角标用 ui_geom.h 的 UI_MIC_BADGE_SIZE，另两个是本文件自己的
- * 排版量（它们不是触摸目标，所以不需要与 touch 共享）。
- * Wi-Fi 角标按图标 32×32 留 6px 内边距 → 44×44。 */
-/* Wi-Fi 角标的尺寸/位置唯一来源是 app_core/ui_geom.h 的 ui_wifi_badge_rect()：
- * 这里不再保留本地 44 常量，避免画与判各有一套。 */
-#define BADGE_NET_ICON 32
+/* 降级角标尺寸：它不是触摸目标，不需要与 touch 共享几何。 */
 #define BADGE_DEG_W 140
 #define BADGE_DEG_H  32
 
@@ -568,14 +571,13 @@ static void build_confirm(lv_obj_t *scr)
  * 摆法（800×480）：
  *
  *   ┌───────────────────────────────────────────────┬────┐
- *   │ 麦克风已关闭 · 点右上角开启   (ui_hint_bar)     │ 麦 │ 12..76
+ *   │ 麦克风已关闭 · 点 M 开启       (ui_hint_bar)     │ Wi │ 12..56
  *   ├───────────────────────────────────────────────┴────┤
- *   │                                          [网] 84..132│
- *   │                                 [结果可能不准] 140..172│
+ *   │                                                  │ 麦 │ 68..132
+ *   │                                 [结果可能不准] 196..228│
  *   │                     照片 / 大字                      │
  *
- * 三个小角标**竖排**在右上角下面，而不是横着排在顶行：顶行整条 700px 是横条的，
- * 横条右边界（屏宽-64-36）与麦克风角标之间只剩 12px 的缝 —— 那里放不下任何东西。
+ * Wi-Fi 状态位于右上角，麦克风按钮紧随其下；横条不与触摸区域重叠。
  */
 static void place_badges(void)
 {
@@ -591,7 +593,7 @@ static void place_badges(void)
 
     lv_obj_set_pos(s_badge_degraded,
                    SCR_W - UI_EDGE_MARGIN - BADGE_DEG_W,
-                   (int32_t)mb.y + mb.h + UI_EDGE_MARGIN + UI_WIFI_BADGE_SIZE + 8);
+                   (int32_t)mb.y + mb.h + 8);
     lv_obj_set_size(s_badge_degraded, BADGE_DEG_W, BADGE_DEG_H);
 
     const cand_rect_t bar = ui_hint_bar_rect(SCR_W, SCR_H);
@@ -610,17 +612,16 @@ static void build_badges(lv_obj_t *scr)
 {
     s_badge_net = lv_obj_create(scr);
     lv_obj_set_size(s_badge_net, UI_WIFI_BADGE_SIZE, UI_WIFI_BADGE_SIZE);
-    lv_obj_set_style_bg_color(s_badge_net, lv_color_hex(COL_CARD), 0);
-    lv_obj_set_style_bg_opa(s_badge_net, LV_OPA_COVER, 0);
+    lv_obj_set_style_bg_opa(s_badge_net, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(s_badge_net, 0, 0);
-    lv_obj_set_style_radius(s_badge_net, 8, 0);
     lv_obj_set_style_pad_all(s_badge_net, 0, 0);
     lv_obj_set_scrollable(s_badge_net, false);
-    /* 角标要容下 32×32 的 Wi-Fi 图标。用真图标而不是文字 label：
-     * 文字版必须靠 ui_font_28，而照片上任何方块字都会被读成「故障提示」。 */
-    s_badge_net_img = lv_image_create(s_badge_net);
-    lv_image_set_src(s_badge_net_img, &wifi_icon_off);
-    lv_obj_align(s_badge_net_img, LV_ALIGN_CENTER, 0, 0);
+    lv_obj_set_clickable(s_badge_net, false);
+    s_badge_net_icon = lv_label_create(s_badge_net);
+    lv_obj_set_style_text_font(s_badge_net_icon, LV_FONT_DEFAULT, 0);
+    lv_obj_set_style_text_color(s_badge_net_icon, lv_color_hex(COL_TEXT_DIM), 0);
+    lv_label_set_text(s_badge_net_icon, LV_SYMBOL_WIFI);
+    lv_obj_align(s_badge_net_icon, LV_ALIGN_CENTER, 0, 0);
     /* 首帧之前先隐藏；真正的显隐与白/灰由 apply 按 disp_frame 的 badge 位决定 */
     show(s_badge_net, false);
 
@@ -664,7 +665,7 @@ static void build_badges(lv_obj_t *scr)
     s_badge_new = lv_obj_create(scr);
     lv_obj_set_size(s_badge_new, 32, 32);
     lv_obj_set_pos(s_badge_new, SCR_W - UI_EDGE_MARGIN - 32,
-                   (int32_t)mb_new.y + mb_new.h + UI_EDGE_MARGIN + UI_WIFI_BADGE_SIZE + 8 + BADGE_DEG_H + 8);
+                   (int32_t)mb_new.y + mb_new.h + 8 + BADGE_DEG_H + 8);
     lv_obj_set_style_bg_color(s_badge_new, lv_color_hex(COL_CARD), 0);
     lv_obj_set_style_bg_opa(s_badge_new, LV_OPA_90, 0);
     lv_obj_set_style_border_width(s_badge_new, 0, 0);
@@ -697,6 +698,109 @@ static void build_badges(lv_obj_t *scr)
     place_badges();
 }
 
+/**
+ * V1.9 T35：Wi-Fi 覆盖页控件树（预建，不 create/delete）。
+ *
+ * 三态共用一层：
+ *   - 扫描中：title=「正在查找」、status=「请稍后重试」、无行；
+ *   - 列表：12 行预建，运行时只显隐/改字（SSID + dBm，ASCII 字库已有）；
+ *   - 空/失败：title + status 两句，无行。
+ * 文案本身由 ui_model 决定，本函数只做布局，不自己写状态文案。
+ */
+static void build_wifi(lv_obj_t *scr)
+{
+    s_wifi = lv_obj_create(scr);
+    lv_obj_set_size(s_wifi, SCR_W, SCR_H);
+    plain(s_wifi, lv_color_hex(COL_BG), LV_OPA_COVER);
+    lv_obj_set_style_border_width(s_wifi, 0, 0);
+    lv_obj_set_style_pad_all(s_wifi, 0, 0);
+    lv_obj_set_scrollable(s_wifi, false);
+    lv_obj_set_clickable(s_wifi, false);
+
+    s_wifi_title = make_label(s_wifi, &ui_font_28, lv_color_hex(COL_TEXT));
+    lv_obj_set_width(s_wifi_title, SCR_W - 2 * UI_EDGE_MARGIN);
+    lv_obj_align(s_wifi_title, LV_ALIGN_TOP_MID, 0, 24);
+
+    s_wifi_status = make_label(s_wifi, &ui_font_20, lv_color_hex(COL_TEXT_DIM));
+    lv_obj_set_width(s_wifi_status, SCR_W - 2 * UI_EDGE_MARGIN);
+    lv_obj_align(s_wifi_status, LV_ALIGN_TOP_MID, 0, 78);
+
+    /* A10「返回」：覆盖页期间 Wi-Fi 角标隐藏，右上角这块空区复用成出口。
+     * 位置/尺寸只从 ui_wifi_back_rect() 取，touch 用同一个函数判命中；
+     * 显式不可点击，手势仍全部归 touch_policy（LVGL 不接收点击）。 */
+    const cand_rect_t back = ui_wifi_back_rect(SCR_W, SCR_H);
+    s_wifi_back = lv_obj_create(s_wifi);
+    lv_obj_set_pos(s_wifi_back, back.x, back.y);
+    lv_obj_set_size(s_wifi_back, back.w, back.h);
+    lv_obj_set_style_bg_color(s_wifi_back, lv_color_hex(COL_BTN), 0);
+    lv_obj_set_style_bg_opa(s_wifi_back, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_wifi_back, 0, 0);
+    lv_obj_set_style_radius(s_wifi_back, 8, 0);
+    lv_obj_set_style_pad_all(s_wifi_back, 0, 0);
+    lv_obj_set_scrollable(s_wifi_back, false);
+    lv_obj_set_clickable(s_wifi_back, false);
+    lv_obj_t *back_label = lv_label_create(s_wifi_back);
+    lv_obj_set_style_text_font(back_label, &ui_font_20, 0);
+    lv_obj_set_style_text_color(back_label, lv_color_hex(COL_TEXT), 0);
+    lv_label_set_text(back_label, "返回");
+    lv_obj_center(back_label);
+    show(s_wifi_back, false);
+
+    /* 12 行 × 28px：y=124..460，底部留 20px；行高 28 > 20 号字，
+     * 保证老人看得清、点得到（T36 加命中时按同一行高算）。 */
+    for (int i = 0; i < (int)UI_WIFI_LIST_MAX; i++) {
+        s_wifi_row[i] = lv_obj_create(s_wifi);
+        lv_obj_set_size(s_wifi_row[i], SCR_W - 2 * UI_EDGE_MARGIN, 28);
+        lv_obj_set_pos(s_wifi_row[i], UI_EDGE_MARGIN, (int16_t)(124 + i * 28));
+        lv_obj_set_style_bg_color(s_wifi_row[i], lv_color_hex(COL_CARD), 0);
+        lv_obj_set_style_bg_opa(s_wifi_row[i], LV_OPA_80, 0);
+        lv_obj_set_style_border_width(s_wifi_row[i], 0, 0);
+        lv_obj_set_style_radius(s_wifi_row[i], 6, 0);
+        lv_obj_set_style_pad_all(s_wifi_row[i], 0, 0);
+        lv_obj_set_scrollable(s_wifi_row[i], false);
+        lv_obj_set_clickable(s_wifi_row[i], false); /* 命中判定走 touch_policy（T36） */
+
+        s_wifi_row_label[i] = make_label(s_wifi_row[i], &ui_font_20, lv_color_hex(COL_TEXT));
+        lv_obj_set_width(s_wifi_row_label[i], SCR_W - 2 * UI_EDGE_MARGIN - 24);
+        lv_obj_align(s_wifi_row_label[i], LV_ALIGN_LEFT_MID, 12, 0);
+        lv_label_set_text(s_wifi_row_label[i], "");
+        s_wifi_row_text[i][0] = '\0';
+        show(s_wifi_row[i], false);
+    }
+
+    const wifi_kbd_t kbd = wifi_kbd_layout(SCR_W, SCR_H);
+    for (uint8_t i = 0; i < WIFI_KBD_COUNT; i++) {
+        s_wifi_key[i] = lv_obj_create(s_wifi);
+        lv_obj_set_pos(s_wifi_key[i], kbd.key[i].x, kbd.key[i].y);
+        lv_obj_set_size(s_wifi_key[i], kbd.key[i].w, kbd.key[i].h);
+        lv_obj_set_style_bg_color(s_wifi_key[i], lv_color_hex(COL_CARD), 0);
+        lv_obj_set_style_bg_opa(s_wifi_key[i], LV_OPA_COVER, 0);
+        lv_obj_set_style_border_width(s_wifi_key[i], 0, 0);
+        lv_obj_set_style_radius(s_wifi_key[i], 5, 0);
+        lv_obj_set_clickable(s_wifi_key[i], false);
+        s_wifi_key_label[i] = make_label(s_wifi_key[i], &ui_font_20, lv_color_hex(COL_TEXT));
+        lv_obj_center(s_wifi_key_label[i]);
+        const uint8_t key = kbd.key[i].key;
+        if (key == WIFI_KEY_BKSP) {
+            lv_label_set_text(s_wifi_key_label[i], "退格");
+        } else if (key == WIFI_KEY_ENTER) {
+            lv_label_set_text(s_wifi_key_label[i], "确定");
+        } else if (key == WIFI_KEY_ESC) {
+            lv_label_set_text(s_wifi_key_label[i], "返回");
+        } else if (key == WIFI_KEY_SHIFT) {
+            lv_label_set_text(s_wifi_key_label[i], "A/a");
+        } else {
+            char text[2] = {(char)key, '\0'};
+            lv_label_set_text(s_wifi_key_label[i], text);
+        }
+        show(s_wifi_key[i], false);
+    }
+
+    s_cur_wifi_title[0] = '\0';
+    s_cur_wifi_status[0] = '\0';
+    show(s_wifi, false);
+}
+
 void display_ui_create(void)
 {
     lv_obj_t *scr = lv_screen_active();
@@ -708,6 +812,7 @@ void display_ui_create(void)
     build_pair(scr);
     build_confirm(scr);
     build_bind_qr(scr);
+    build_wifi(scr);
     build_badges(scr);
 
     s_cur_title[0] = '\0';
@@ -951,8 +1056,58 @@ static void apply_bind_qr(void)
     show(s_bind_qr, true);
 }
 
+/**
+ * V1.9 T35：Wi-Fi 覆盖页三态。
+ *
+ * 判断只看「有几条列表」：n>0 = 列表；n==0 = 扫描中或空/失败（title/text 由
+ * ui_model 决定）。这样不新增状态字段，也不会出现「列表页显示搜索中」。
+ */
+static void apply_wifi(const disp_frame_t *f, const char *title, const char *text,
+                       const ui_wifi_list_t *wifi)
+{
+    (void)f;
+    const bool password =
+        (title != NULL && strstr(title, "密码") != NULL);
+    const uint8_t n = (wifi != NULL)
+                          ? ((wifi->count > UI_WIFI_LIST_MAX) ? UI_WIFI_LIST_MAX : wifi->count)
+                          : 0U;
+
+    const char *head = (title != NULL && title[0] != '\0') ? title : "Wi-Fi";
+    set_text_if_changed(s_wifi_title, head, s_cur_wifi_title, sizeof(s_cur_wifi_title));
+
+    const char *status = (n > 0U) ? "" : ((text != NULL) ? text : "");
+    set_text_if_changed(s_wifi_status, status, s_cur_wifi_status, sizeof(s_cur_wifi_status));
+    show(s_wifi_status, status[0] != '\0');
+
+    for (int i = 0; i < (int)UI_WIFI_LIST_MAX; i++) {
+        if (password) {
+            show(s_wifi_row[i], false);
+            continue;
+        }
+        if (i >= (int)n) {
+            show(s_wifi_row[i], false);
+            continue;
+        }
+        char line[64];
+        snprintf(line, sizeof(line), "%.32s   %d dBm",
+                 wifi->ap[i].ssid, (int)wifi->ap[i].rssi);
+        if (strncmp(s_wifi_row_text[i], line, sizeof(s_wifi_row_text[i]) - 1) != 0) {
+            snprintf(s_wifi_row_text[i], sizeof(s_wifi_row_text[i]), "%s", line);
+            lv_label_set_text(s_wifi_row_label[i], s_wifi_row_text[i]);
+        }
+        show(s_wifi_row[i], true);
+    }
+    for (uint8_t i = 0; i < WIFI_KBD_COUNT; i++) {
+        show(s_wifi_key[i], password);
+    }
+    show(s_wifi, true);
+    /* 能进到这里就说明 f->main == DISP_MAIN_WIFI（disp_policy 对四个 WIFI_*
+     * 场景的唯一映射）：SCAN / LIST / PASS / CONNECT 都画返回键，无需本层枚举场景。 */
+    show(s_wifi_back, true);
+}
+
 void display_ui_apply(const disp_frame_t *f, const char *title, const char *text,
-                      const photo_set_t *px)
+                      const photo_set_t *px, const ui_wifi_list_t *wifi)
 {
     if (f == NULL) {
         return;
@@ -966,6 +1121,8 @@ void display_ui_apply(const disp_frame_t *f, const char *title, const char *text
     show(s_pair, false);
     show(s_confirm, false);
     show(s_bind_qr, false);
+    show(s_wifi, false);
+    show(s_wifi_back, false); /* 非覆盖页不残留「返回」（尤其照片页同位置是 Wi-Fi 角标） */
 
     switch (f->main) {
     case DISP_MAIN_PHOTO:    apply_photo(f, text, px);      break;
@@ -973,19 +1130,19 @@ void display_ui_apply(const disp_frame_t *f, const char *title, const char *text
     case DISP_MAIN_PAIR:     apply_pair(f, title, text);    break;
     case DISP_MAIN_CONFIRM:  apply_confirm(f, title, text); break;
     case DISP_MAIN_BIND_QR:  apply_bind_qr();               break;
+    case DISP_MAIN_WIFI:     apply_wifi(f, title, text, wifi); break;
     default:                 apply_center(f, title, text);  break;
     }
 
-    /* V1.9 T33：Wi-Fi 角标常驻双态。白=已连（S2），灰=断网（S3）或未连上（S4）。
+    /* Wi-Fi 状态图标：白=刚连上（5 秒内），灰=断网（S3）或未连上（S4）。
      * 两个 badge 位互斥由 disp_policy 保证：net_up 为真只给 NET_ON，
-     * 为假只给 NET。白标不可点不在这里做 —— 触摸层命中后二次读 net_up 拦下，
-     * 渲染层只负责画。 */
+     * 为假只给 NET。渲染层只负责显示状态，点击由 touch_policy 路由。 */
     const bool net_on  = (f->badges & DISP_BADGE_NET_ON) != 0;
     const bool net_off = (f->badges & DISP_BADGE_NET) != 0;
     if (net_on) {
-        lv_image_set_src(s_badge_net_img, &wifi_icon_on);
+        lv_obj_set_style_text_color(s_badge_net_icon, lv_color_hex(COL_TEXT), 0);
     } else if (net_off) {
-        lv_image_set_src(s_badge_net_img, &wifi_icon_off);
+        lv_obj_set_style_text_color(s_badge_net_icon, lv_color_hex(COL_TEXT_DIM), 0);
     }
     show(s_badge_net, net_on || net_off);
 

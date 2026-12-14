@@ -86,22 +86,40 @@ bool touch_policy_mic_badge(int16_t screen_w, int16_t screen_h, int16_t x, int16
 
 touch_wifi_action_t touch_policy_wifi_badge(int16_t screen_w, int16_t screen_h,
                                             int16_t x, int16_t y,
-                                            bool net_up, bool paired)
+                                            bool paired)
 {
     const cand_rect_t r = ui_wifi_badge_rect(screen_w, screen_h);
     if (!ui_rect_hit(&r, x, y)) {
         return TOUCH_WIFI_NONE;
-    }
-    /* 白标不可点：这里必须是**状态判据**，不能由调用方按颜色/文案反推。
-     * 若省掉这一行，已连网设备点白标也会进配网，A5 直接红。 */
-    if (net_up) {
-        return TOUCH_WIFI_SWALLOW;
     }
     /* 未绑定：只回原配网引导；扫描入口只对已绑定设备开放。 */
     if (!paired) {
         return TOUCH_WIFI_PROV_HINT;
     }
     return TOUCH_WIFI_OPEN;
+}
+
+bool touch_policy_wifi_back(int16_t screen_w, int16_t screen_h, int16_t x, int16_t y)
+{
+    /* 场景闸门在 app_touch（用 app_scene_is_wifi_overlay）；这里只判坐标，
+     * 几何与显示共用 ui_wifi_back_rect()，不另写一套 800-12-44。 */
+    return ui_wifi_back_hit(screen_w, screen_h, x, y);
+}
+
+int16_t touch_policy_wifi_list_row(int16_t screen_w, int16_t screen_h,
+                                   int16_t x, int16_t y)
+{
+    if (screen_w != 800 || screen_h != 480) {
+        return -1;
+    }
+    if (x < 12 || x >= 788 || y < 124) {
+        return -1;
+    }
+    const int16_t row = (int16_t)((y - 124) / 28);
+    if (row < 0 || row >= 12) {
+        return -1;
+    }
+    return row;
 }
 
 touch_hold_t touch_policy_hold(uint32_t hold_ms,

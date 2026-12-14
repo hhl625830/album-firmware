@@ -17,6 +17,7 @@
 #include <stdint.h>
 
 #include "app_err.h"
+#include "app_event.h" /* app_wifi_ap_t：扫描结果唯一 schema */
 #include "app_search.h"
 #include "pair_flow.h"
 
@@ -162,20 +163,13 @@ app_err_t net_apply_wifi(const char *ssid, const char *psk);
  * `wifi_ap_record_t` 不出本文件；任何 APP_LOG* 不打印 SSID/BSSID/口令。
  * 扫描结果不进入任何上行请求。
  * ---------------------------------------------------------------------- */
-#define NET_WIFI_SCAN_MAX 12U
+#define NET_WIFI_SCAN_MAX APP_WIFI_SCAN_MAX
 
 /**
- * 一条扫描结果。固定 40 字节（33 + 1 + 1 + 5 保留），
- * 12 条 = 480B，整块常驻 PSRAM，不随每次扫描增长。
+ * 扫描结果条目：直接复用 app_event.h 的 `app_wifi_ap_t`（唯一 schema），
+ * 写者与读者（app_net ↔ app_ui_model）共用同一个 40B 布局，禁止各定义一份。
  */
-typedef struct {
-    char    ssid[33];   /* 可见 SSID，已保证 NUL 结尾 */
-    int8_t  rssi;       /* dBm，越大越强 */
-    uint8_t auth;       /* wifi_auth_mode_t，仅用于 UI 是否需要密码 */
-    uint8_t reserved[5];/* 对齐/后续扩展位；**禁止**塞 BSSID/MAC */
-} net_wifi_ap_t;
-
-_Static_assert(sizeof(net_wifi_ap_t) == 40, "net_wifi_ap_t 必须固定 40B（12 条=480B）");
+typedef app_wifi_ap_t net_wifi_ap_t;
 
 typedef enum {
     NET_WIFI_SCAN_IDLE = 0, /* 从未扫描 / 已被读取后的静止态 */

@@ -20,6 +20,7 @@
 #include "app_core.h"
 #include "cand_layout.h"
 #include "keypad.h"
+#include "wifi_kbd.h"
 #include "touch_policy.h"
 
 #if CONFIG_ESP_BOARD_DEV_LCD_TOUCH_SUPPORT
@@ -122,6 +123,30 @@ app_err_t touch_handle_gesture(int16_t x0, int16_t y0, int16_t x1, int16_t y1)
 
     const uint32_t ms = (uint32_t)((esp_timer_get_time() - s_press_us) / 1000);
 
+    /* Wi-Fi 覆盖页的右上角「返回」出口（A10：进得去也要出得来）。
+     *
+     * 必须判在列表 / 键盘 / 候选条**所有场景分支之前**：SCAN 页原本没有任何
+     * 专属分支，会一路落到下面的 `scene != SCENE_PHOTO` 直接 return。覆盖页期间
+     * Wi-Fi 角标被 app_scene_shows_wifi_badge() 隐藏，这块 y=12..56 的空区
+     * 才复用成返回键；照片页同位置仍是角标，所以闸门只用
+     * app_scene_is_wifi_overlay()，不能拿「角标没画」反推。
+     *
+     * 只发已有的 EV_WIFI_CLOSE（无载荷）：app_wifisetup 收到即 cancel（清密码 /
+     * 停轮询），app_ui_model 收到即恢复照片，两个订阅者都有完整收尾，不新增事件。 */
+    if (app_scene_is_wifi_overlay((app_scene_id_t)st.scene) &&
+        touch_policy_wifi_back(CAND_PANEL_W, CAND_PANEL_H, x0, y0)) {
+        app_event_t ev = {0};
+        ev.id  = EV_WIFI_CLOSE;
+        ev.len = 0;
+        const app_err_t err = app_event_post(&ev);
+        APP_LOGI(TAG, "wifi_back", "x=%d y=%d scene=%u err=%d",
+                 (int)x0, (int)y0, (unsigned)st.scene, (int)err);
+        if (err != APP_OK) {
+            APP_LOGW(TAG, "wifi_back_dropped", "scene=%u", (unsigned)st.scene);
+        }
+        return APP_OK;
+    }
+
     /* 确认弹窗：整屏只有两个可点区域，其它地方点了什么都不做（弹窗不消失）。
      * 判在麦克风角标之前 —— 角标此刻被遮罩盖住了，看上去就点不到。 */
     if (st.scene == (uint8_t)SCENE_CONFIRM_UNBIND) {
@@ -165,25 +190,20 @@ app_err_t touch_handle_gesture(int16_t x0, int16_t y0, int16_t x1, int16_t y1)
         return APP_OK;
     }
 
-    /* V1.9 T34：Wi-Fi 角标（灰标入口）。
+    /* Wi-Fi 状态图标入口。
      *
      * 隐藏页不判：可见性只问 app_scene_shows_wifi_badge()（§2.5 单一真源），
      * 本文件不得再枚举场景 —— 否则 display 与 touch 的隐藏清单会各长一份。
      * 页面看不到角标却还能点中，是比"点了没反应"更糟的隐形入口。
      *
-     * 判据全在 touch_policy_wifi_badge：白标（net_up）返回 NONE，未绑定只回
-     * PROV_HINT。本层只转发事件 —— 扫描入口要等 T35 的 app_wifisetup 接住
-     * EV_UI_WIFI_OPEN，此时发出但无人订阅是预期状态，不代表点击失败。 */
-    if (app_scene_shows_wifi_badge((app_scene_id_t)st.scene)) {
+     * 已绑定设备点击后打开 Wi-Fi 设置；未绑定设备只回原配网引导。
+     * 本层只转发事件，扫描由 app_wifisetup 处理。 */
+    const bool wifi_badge_active =
+        !st.net_up || app_wifi_connected_badge_visible(&st, esp_timer_get_time());
+    if (wifi_badge_active && app_scene_shows_wifi_badge((app_scene_id_t)st.scene)) {
         const touch_wifi_action_t wa = touch_policy_wifi_badge(
-            CAND_PANEL_W, CAND_PANEL_H, x0, y0, st.net_up, st.paired);
+            CAND_PANEL_W, CAND_PANEL_H, x0, y0, st.paired);
         if (wa != TOUCH_WIFI_NONE) {
-            if (wa == TOUCH_WIFI_SWALLOW) {
-                /* 白标：吞掉整次手势。**不能**落到下方照片区的「召回」分支，
-                 * 否则点白标会弹出候选条（A5 要求照片页不变）。 */
-                APP_LOGI(TAG, "wifi_badge_swallow", "x=%d y=%d net_up=1", (int)x0, (int)y0);
-                return APP_OK;
-            }
             app_event_t ev = {0};
             ev.id  = (wa == TOUCH_WIFI_OPEN) ? EV_UI_WIFI_OPEN : EV_UI_PROV_HINT;
             ev.len = 0;
@@ -196,6 +216,33 @@ app_err_t touch_handle_gesture(int16_t x0, int16_t y0, int16_t x1, int16_t y1)
             }
             return APP_OK;
         }
+    }
+
+    /* V1.9 T36：Wi-Fi 列表与密码页只接收专用事件，不复用候选条或配对键盘。 */
+    if (app_scene_is_wifi_list((app_scene_id_t)st.scene)) {
+        const int16_t row = touch_policy_wifi_list_row(
+            CAND_PANEL_W, CAND_PANEL_H, x0, y0);
+        if (row >= 0) {
+            app_event_t ev = {0};
+            ev.id = EV_WIFI_SELECT;
+            ev.len = 1;
+            ev.p.raw[0] = (uint8_t)row;
+            (void)app_event_post(&ev);
+        }
+        return APP_OK;
+    }
+
+    if (app_scene_is_wifi_password((app_scene_id_t)st.scene)) {
+        const wifi_kbd_t kbd = wifi_kbd_layout(CAND_PANEL_W, CAND_PANEL_H);
+        const uint8_t key = wifi_kbd_hit(&kbd, x0, y0);
+        if (key != WIFI_KEY_NONE) {
+            app_event_t ev = {0};
+            ev.id = EV_WIFI_KEY;
+            ev.len = 1;
+            ev.p.raw[0] = key;
+            (void)app_event_post(&ev);
+        }
+        return APP_OK;
     }
 
     /* 配对场景：屏上是数字键盘，点和候选条无关。场景判断放在这里而不是让上层

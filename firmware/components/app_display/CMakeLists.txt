@@ -13,10 +13,6 @@ idf_component_register(
         # LVGL 的 custom 分配器：把 64KB 对象堆从内部 RAM 静态数组搬进 PSRAM。
         # 没有这个文件，开了 CONFIG_LV_USE_CUSTOM_MALLOC 会链接失败（9 个符号）。
         "lv_mem_psram.c"
-        # Wi-Fi 状态图标（32×32 ARGB8888，白/灰两版）。曾经只在 app_display_ui.c 里
-        # LV_IMAGE_DECLARE、却没进这个 SRCS —— 于是链接期找不到符号，界面退化成
-        # 一个「网」字。图标资源必须在这里登记，否则「声明了」不等于「编进去了」。
-        "icons/wifi_icon.c"
         # 未绑定时铺满屏幕的默认照片（768KB 常量，只读，不进 PSRAM）
         "icons/default_photo.c"
         "fonts/ui_font_20.c"

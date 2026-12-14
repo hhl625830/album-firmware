@@ -9,9 +9,11 @@
 #include "app_pair_text.h"
 #include "app_search.h"
 #include "fault_recovery.h"
+#include "wifi_kbd.h"
 
 #include <string.h>
 
+#include "esp_heap_caps.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -34,6 +36,22 @@ static app_scene_id_t      s_prev_scene = SCENE_IDLE;
  */
 static fault_recovery_t    s_fault;
 static esp_timer_handle_t  s_fault_timer = NULL;
+
+/* V1.9 T35：扫描列表是 UI 瞬态，固定 12×40B，一次性从 PSRAM 取。
+ * 不放进 ui_model_snapshot_t（每帧拷贝 480B 白烧），display 通过 accessor 逐条读。 */
+static app_wifi_ap_t      *s_wifi_ap;
+static uint8_t             s_wifi_count;
+static uint8_t             s_wifi_psk_len;
+
+/** 配网覆盖页期间 EV_PHOTO_READY 只刷新 asset，不许抢场景（Q5 硬约束）。
+ *  场景判定复用 app_state.h 的单一真源，不在本文件再枚举 WIFI_*。 */
+static bool wifi_overlay_active(void)
+{
+    taskENTER_CRITICAL(&s_lock);
+    const bool on = app_scene_is_wifi_overlay(s_snapshot.scene);
+    taskEXIT_CRITICAL(&s_lock);
+    return on;
+}
 
 /* 恢复路径在本文件后段定义；这里先声明，避免把事件/定时器辅助函数拆到别的文件。 */
 static void set_scene(app_scene_id_t scene);
@@ -115,6 +133,14 @@ static const app_event_id_t s_subscribed[] = {
     EV_UI_FAULT_RECOVER,
     /* V1.9 T34：未绑定设备点灰标 → 回原配网引导（不进扫描） */
     EV_UI_PROV_HINT,
+    /* V1.9 T35：灰标打开 → 先画搜索态；扫描结果 / 失败 / 退出覆盖页 */
+    EV_UI_WIFI_OPEN,
+    EV_WIFI_SCAN_RESULT,
+    EV_WIFI_SCAN_FAILED,
+    EV_WIFI_SELECT,
+    EV_WIFI_KEY,
+    EV_WIFI_CONNECT_RESULT,
+    EV_WIFI_CLOSE,
 };
 
 /**
@@ -201,6 +227,19 @@ app_err_t ui_model_init(void)
     memset(&s_snapshot, 0, sizeof(s_snapshot));
     s_snapshot.scene = SCENE_BOOT;
     fault_recovery_init(&s_fault);
+
+    /* 扫描列表固定表：12×40B=480B，PSRAM 一次分配。失败只降级为「列表画不出」，
+     * 不阻断开机；result 事件到达时若表为空会退化为 SCAN_FAILED。 */
+    s_wifi_count = 0U;
+    s_wifi_psk_len = 0U;
+    if (s_wifi_ap == NULL) {
+        s_wifi_ap = heap_caps_calloc(APP_WIFI_SCAN_MAX, sizeof(app_wifi_ap_t),
+                                     MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+        if (s_wifi_ap == NULL) {
+            APP_LOGW(TAG, "wifi_list_alloc_fail", "bytes=%u",
+                     (unsigned)(APP_WIFI_SCAN_MAX * sizeof(app_wifi_ap_t)));
+        }
+    }
 
     /* 只建一次，后续每次进入 FAULT 复用同一个一次性定时器（stop + start_once）。
      * 创建失败不阻断 UI：仍可由 EV_PHOTO_READY / 触摸 / 新命令提前退出故障页，
@@ -421,6 +460,9 @@ void ui_model_on_event(const app_event_t *ev, void *ctx)
          * 不这么做，用户点完要盯着旧图等 1~3 秒 —— 和「点了没反应」无法区分。
          * cur_asset_id 已由 photo 置空，所以一并刷新（同一个真相来源）。 */
         refresh_asset_from_state();
+        if (wifi_overlay_active()) {
+            break; /* 覆盖页期间只刷新 asset，不抢场景 */
+        }
         set_scene(SCENE_PHOTO);
         set_text("", "");
         break;
@@ -429,12 +471,23 @@ void ui_model_on_event(const app_event_t *ev, void *ctx)
         /* 要显示哪张只有一个来源：photo 域写进运行态快照的 cur_asset_id。
          * 事件载荷只有 20 字节，装不下 uuid —— 别为此再造一条携带字符串的事件。 */
         refresh_asset_from_state();
+        /* Q5 硬约束：配网覆盖页期间轮播仍在跑，EV_PHOTO_READY 只刷新 asset，
+         * **不许 set_scene(PHOTO)** —— 否则帮忙配网的人会被一脚踢回照片页。 */
+        if (wifi_overlay_active()) {
+            APP_LOGI(TAG, "photo_ready_defer", "reason=wifi_overlay");
+            break;
+        }
         set_scene(SCENE_PHOTO);
         set_text("", "");
         break;
     }
 
     case EV_PHOTO_FAIL:
+        /* 覆盖页期间解码失败同样不抢场景：配网界面不能被一句「照片加载失败」顶掉。 */
+        if (wifi_overlay_active()) {
+            APP_LOGW(TAG, "photo_fail_defer", "reason=wifi_overlay");
+            break;
+        }
         set_scene(SCENE_FAULT);
         set_text("照片加载失败", "请稍后重试");
         break;
@@ -547,6 +600,126 @@ void ui_model_on_event(const app_event_t *ev, void *ctx)
         break;
     }
 
+    case EV_UI_WIFI_OPEN: {
+        /* 灰标入口（已绑定）。app_touch 已先过 paired，这里第二道闸门：
+         * 状态可能在两次读取之间变化，未绑定绝不进扫描页（A15）。 */
+        app_state_t st;
+        if (app_state_get(&st) != APP_OK || !st.paired) {
+            APP_LOGW(TAG, "wifi_open_denied", "reason=unpaired");
+            break;
+        }
+        set_scene(SCENE_WIFI_SCAN);
+        set_text("正在搜索 Wi-Fi", "请稍后");
+        break;
+    }
+
+    case EV_WIFI_SCAN_RESULT: {
+        /* 句柄由总线在回调结束后 release；本回调内直接复制到自己的 PSRAM 表。
+         * 先清 count 再填表，最后置 count：display 读侧不会看到半张表。 */
+        app_ref_t *h = (app_ref_t *)ev->p.ptr;
+        if (h == NULL || s_wifi_ap == NULL ||
+            app_ref_len(h) < sizeof(app_wifi_scan_payload_t)) {
+            APP_LOGW(TAG, "wifi_result_bad", "stage=ref");
+            set_scene(SCENE_WIFI_SCAN);
+            set_text("没找到 Wi-Fi", "再扫一次或点返回");
+            break;
+        }
+        const app_wifi_scan_payload_t *p =
+            (const app_wifi_scan_payload_t *)app_ref_data(h);
+        uint8_t n = (p->count > APP_WIFI_SCAN_MAX) ? APP_WIFI_SCAN_MAX : p->count;
+
+        taskENTER_CRITICAL(&s_lock);
+        s_wifi_count = 0U;
+        taskEXIT_CRITICAL(&s_lock);
+        for (uint8_t i = 0U; i < n; i++) {
+            s_wifi_ap[i] = p->ap[i];
+        }
+        taskENTER_CRITICAL(&s_lock);
+        s_wifi_count = n;
+        taskEXIT_CRITICAL(&s_lock);
+
+        set_scene(SCENE_WIFI_LIST);
+        set_text("Wi-Fi", "");
+        APP_LOGI(TAG, "wifi_list", "count=%u", (unsigned)n);
+        break;
+    }
+
+    case EV_WIFI_SCAN_FAILED: {
+        /* raw[0]=0 无 AP / 1 驱动错误。两态都给「再扫一次或点返回」这条出路，
+         * 否则用户对着失败页没有任何下一步（A8）。 */
+        const uint8_t cls = (ev->len > 0U) ? ev->p.raw[0] : 1U;
+        set_scene(SCENE_WIFI_SCAN);
+        if (cls == 0U) {
+            set_text("没找到 Wi-Fi", "再扫一次或点返回");
+        } else {
+            set_text("Wi-Fi 出问题", "再扫一次或点返回");
+        }
+        APP_LOGW(TAG, "wifi_scan_failed", "class=%u", (unsigned)cls);
+        break;
+    }
+
+    case EV_WIFI_SELECT: {
+        if (ev->len > 0U) {
+            s_wifi_psk_len = 0U;
+            set_scene(SCENE_WIFI_PASS);
+            set_text("输入密码", "输完按确定，点返回退出");
+        }
+        break;
+    }
+
+    case EV_WIFI_KEY: {
+        if (ev->len == 0U) {
+            break;
+        }
+        const uint8_t key = ev->p.raw[0];
+        if (key == WIFI_KEY_BKSP) {
+            s_wifi_psk_len = (s_wifi_psk_len > 0U) ? (uint8_t)(s_wifi_psk_len - 1U) : 0U;
+        } else if (wifi_kbd_is_printable(key)) {
+            if (s_wifi_psk_len < 63U) {
+                s_wifi_psk_len = (uint8_t)(s_wifi_psk_len + 1U);
+            }
+        } else if (key == WIFI_KEY_ESC) {
+            s_wifi_psk_len = 0U;
+        }
+        if (s_wifi_psk_len > 0U) {
+            char masked[32];
+            snprintf(masked, sizeof(masked), "已输入 %u 位（掩码）", (unsigned)s_wifi_psk_len);
+            set_text("输入密码", masked);
+        } else {
+            /* 删空一个字符也回到同一句提示：退出出口必须全程可见，不能只在进页瞬间出现。 */
+            set_text("输入密码", "输完按确定，点返回退出");
+        }
+        break;
+    }
+
+    case EV_WIFI_CONNECT_RESULT: {
+        if (!wifi_overlay_active()) {
+            break;
+        }
+        const uint8_t cls = (ev->len > 0U) ? ev->p.raw[0] : 2U;
+        s_wifi_psk_len = 0U;
+        if (cls == 1U) {
+            set_scene(SCENE_WIFI_PASS);
+            set_text("密码可能不对，请重试", "SSID 保留，密码已清空");
+        } else {
+            set_scene(SCENE_WIFI_LIST);
+            set_text("暂时连不上这个 Wi-Fi", "重试或返回列表");
+        }
+        break;
+    }
+
+    case EV_WIFI_CLOSE: {
+        /* 退出覆盖页：有上一张就回照片，否则待机（沿用 EV_VOICE_IDLE 的恢复规则）。 */
+        refresh_asset_from_state();
+        bool has_photo = false;
+        taskENTER_CRITICAL(&s_lock);
+        has_photo = (s_snapshot.asset_id[0] != '\0');
+        taskEXIT_CRITICAL(&s_lock);
+        set_scene(has_photo ? SCENE_PHOTO : SCENE_IDLE);
+        set_text("", "");
+        break;
+    }
+
     case EV_UI_DEBUG_SCENE: {
         /* 开发期预览：直接写快照场景，**绕过 set_scene 的「配对页独占」闸门**。
          *
@@ -642,6 +815,23 @@ app_err_t ui_model_snapshot(ui_model_snapshot_t *out)
     taskENTER_CRITICAL(&s_lock);
     *out = s_snapshot;
     out->cand_count = cand;
+    out->wifi_count = s_wifi_count;
+    taskEXIT_CRITICAL(&s_lock);
+    return APP_OK;
+}
+
+app_err_t ui_model_wifi_ap(uint8_t index, char ssid[33], int8_t *rssi)
+{
+    if (ssid == NULL || rssi == NULL) {
+        return APP_ERR_INVALID_ARG;
+    }
+    taskENTER_CRITICAL(&s_lock);
+    if (s_wifi_ap == NULL || index >= s_wifi_count) {
+        taskEXIT_CRITICAL(&s_lock);
+        return APP_ERR_INVALID_ARG;
+    }
+    memcpy(ssid, s_wifi_ap[index].ssid, sizeof(s_wifi_ap[index].ssid));
+    *rssi = s_wifi_ap[index].rssi;
     taskEXIT_CRITICAL(&s_lock);
     return APP_OK;
 }

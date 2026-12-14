@@ -36,7 +36,12 @@ typedef enum {
     /* ---- v1.2 追加：设备端解绑的确认弹窗。只追加，不改既有值 ---- */
     SCENE_CONFIRM_UNBIND,  /* 「解除绑定？」两个按钮。不可撤销，所以必须两步 */
     /* ---- v1.3 T04 追加：SET 短按出的绑定二维码页。只追加，不改既有值 ---- */
-    SCENE_BIND_QR          /* lv_qrcode + 热点名；载荷来自 app_state.qr_payload，SN 空则不进本场景 */
+    SCENE_BIND_QR,         /* lv_qrcode + 热点名；载荷来自 app_state.qr_payload，SN 空则不进本场景 */
+    /* ---- V1.9 T35 追加：设备端 Wi-Fi 配网覆盖页。只追加，不改既有值 ---- */
+    SCENE_WIFI_SCAN,       /* 正在搜索 / 搜索失败（失败文案走 title/text） */
+    SCENE_WIFI_LIST,       /* 扫描结果列表（SSID + RSSI） */
+    SCENE_WIFI_PASS,       /* 密码输入页（自绘键盘、掩码） */
+    SCENE_WIFI_CONNECT     /* 连接中（保留退出出口） */
 } app_scene_id_t;
 
 typedef enum {
@@ -82,6 +87,21 @@ static inline bool app_scene_owns_text(app_scene_id_t scene)
 }
 
 /**
+ * 是否为 Wi-Fi 配网覆盖页（SCAN/LIST/PASS/CONNECT）。
+ *
+ * Q5 的两条硬约束都靠它：app_photo 判「轮播是否仍在看照片」、
+ * app_ui_model 判「EV_PHOTO_READY/FAIL 是否允许抢场景」。V1.9 的返回出口也靠它：
+ * app_touch 只在覆盖页把右上角解释成「返回」，照片页同一位置仍是 Wi-Fi 角标。
+ * 场景表只在这里维护，消费者不得各写一份 —— 漏一处就是「配网时被踢回照片」、
+ * 「轮播被冻结」或「进得去出不来」。
+ */
+static inline bool app_scene_is_wifi_overlay(app_scene_id_t scene)
+{
+    return scene == SCENE_WIFI_SCAN || scene == SCENE_WIFI_LIST ||
+           scene == SCENE_WIFI_PASS || scene == SCENE_WIFI_CONNECT;
+}
+
+/**
  * 当前场景是否显示 Wi-Fi 角标（以及 S4「还没连上 Wi-Fi」横条）。
  *
  * **单一真源**：display（画不画）与 touch（判不判命中）都只调这一个函数，
@@ -91,7 +111,8 @@ static inline bool app_scene_owns_text(app_scene_id_t scene)
  * false：
  *   - SCENE_BOOT：初始化未完成，net_up 还是初值，画了就是误报（S1）；
  *   - SCENE_NET_CONFIG / SCENE_PAIR / SCENE_BIND_QR：页面自带标题；
- *   - SCENE_WIFI_*（后续 T35 追加）：配网覆盖页同样自带标题。
+ *   - Wi-Fi 覆盖页：复用 app_scene_is_wifi_overlay() 判定，避免在角标
+ *     可见性与返回键可见性两处各维护一份 SCENE_WIFI_* 清单。
  * true：其余场景（照片 / 待机 / 故障提示等）。
  *
  * header-only：不新增 .c、不改 CMake、不改分层允许表；scene→可见性是场景语义，
@@ -99,6 +120,9 @@ static inline bool app_scene_owns_text(app_scene_id_t scene)
  */
 static inline bool app_scene_shows_wifi_badge(app_scene_id_t scene)
 {
+    if (app_scene_is_wifi_overlay(scene)) {
+        return false;
+    }
     switch (scene) {
     case SCENE_BOOT:
     case SCENE_NET_CONFIG:
@@ -110,6 +134,22 @@ static inline bool app_scene_shows_wifi_badge(app_scene_id_t scene)
     }
 }
 
+static inline bool app_scene_is_wifi_list(app_scene_id_t scene)
+{
+    return scene == SCENE_WIFI_LIST;
+}
+
+static inline bool app_scene_is_wifi_password(app_scene_id_t scene)
+{
+    return scene == SCENE_WIFI_PASS;
+}
+
+/** 当前场景是否应继续轮播：照片页与配网覆盖页都算「在看照片」（Q5）。 */
+static inline bool app_scene_watches_photo(app_scene_id_t scene)
+{
+    return scene == SCENE_PHOTO || app_scene_is_wifi_overlay(scene);
+}
+
 #define APP_FW_VERSION_MAX 32   /* esp_app_desc_t::version 上限 32 字节 */
 #define APP_RESET_REASON_MAX 16
 #define APP_ASSET_ID_MAX    40  /* asset_id 为 uuid 36 + NUL */
@@ -117,6 +157,7 @@ static inline bool app_scene_shows_wifi_badge(app_scene_id_t scene)
 typedef struct {
     uint8_t  scene;      /* app_scene_id_t */
     bool     net_up;
+    int64_t  net_connected_at_us; /* 本次变为在线的单调时钟时间；仅在 net_up 时有效 */
     /**
      * 本次开机以来**曾经连上过**。
      *
@@ -181,6 +222,15 @@ typedef struct {
      */
     char     bind_nonce[17];
 } app_state_t;
+
+#define APP_WIFI_CONNECTED_BADGE_VISIBLE_US 5000000LL
+
+static inline bool app_wifi_connected_badge_visible(const app_state_t *state, int64_t now_us)
+{
+    return state != 0 && state->net_up &&
+           now_us >= state->net_connected_at_us &&
+           now_us - state->net_connected_at_us < APP_WIFI_CONNECTED_BADGE_VISIBLE_US;
+}
 
 /**
  * 开机首屏 / SET 短按共用的场景判据（纯函数，host 可断言）。

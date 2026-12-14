@@ -56,6 +56,9 @@ typedef struct {
      *  由 ui_model_snapshot() 现读 app_cand，不在本结构里长期驻留 —— 候选表本体
      *  归 app_cand（唯一写者），这里留一份就是两份真相。 */
     uint8_t        cand_count;
+    /** V1.9 T35：扫描列表条数（0 = 无列表；WIFI_LIST 场景下有效）。
+     *  列表本体存本文件的 PSRAM 固定表，快照只带条数，避免每帧拷 480B。 */
+    uint8_t        wifi_count;
     /**
      * 长按进行中（已过 1.2s，还没到 3s）。
      *
@@ -83,6 +86,14 @@ app_err_t ui_model_set_scene(app_scene_id_t scene);
 void      ui_model_on_event(const app_event_t *ev, void *ctx);
 
 app_err_t ui_model_snapshot(ui_model_snapshot_t *out);
+
+/**
+ * V1.9 T35：读取扫描列表第 index 条（SSID + RSSI）。
+ *
+ * 列表是 UI 瞬态，存本文件的 PSRAM 固定表；display 依赖 ui_model，直接读这里，
+ * 不把 480B 列表塞进每帧快照。index 越界返回 APP_ERR_INVALID_ARG。
+ */
+app_err_t ui_model_wifi_ap(uint8_t index, char ssid[33], int8_t *rssi);
 
 #ifdef __cplusplus
 }

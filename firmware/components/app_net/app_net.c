@@ -35,6 +35,7 @@
 #include "nvs.h"
 
 #include "app_core.h"
+#include "wifi_kbd.h"
 #include "app_json.h"
 #include "app_key.h"
 #include "http_slot.h"
@@ -329,6 +330,7 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
             app_state_t st;
             if (app_state_get(&st) == APP_OK && st.net_up) {
                 st.net_up = false;
+                st.net_connected_at_us = 0;
                 (void)app_state_set(&st);
             }
         }
@@ -339,6 +341,12 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
         } else {
             APP_LOGW(TAG, "sta_disconnected", "reason=%u rssi=%d",
                      (unsigned)(d != NULL ? d->reason : 0U), (int)(d != NULL ? d->rssi : 0));
+            const uint32_t reason = d != NULL ? d->reason : 0U;
+            app_event_t wifi_result = {0};
+            wifi_result.id = EV_WIFI_CONNECT_RESULT;
+            wifi_result.len = 1;
+            wifi_result.p.raw[0] = wifi_reason_to_result(reason);
+            (void)app_event_post(&wifi_result);
         }
         /* 配网模式下不自动重连：STA 配置刚被清空，重连只会制造无谓的失败日志 */
         if (s_prov_mode) {
@@ -371,6 +379,9 @@ static void on_wifi_event(void *arg, esp_event_base_t base, int32_t id, void *da
 
         app_state_t st;
         if (app_state_get(&st) == APP_OK) {
+            if (!st.net_up) {
+                st.net_connected_at_us = esp_timer_get_time();
+            }
             st.net_up = true;
             /* 记下「本次开机连上过」：断网角标只在这之后才允许点亮，
              * 否则开机那 1~4 秒的「还没连上」会被画成「断网」 */

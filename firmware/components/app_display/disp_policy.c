@@ -78,6 +78,12 @@ static disp_main_t main_of(app_scene_id_t scene)
     /* 确认弹窗必须单独一档：它要盖住底下的照片，并且只有两个可点区域 */
     case SCENE_CONFIRM_UNBIND: return DISP_MAIN_CONFIRM;
     case SCENE_BIND_QR:        return DISP_MAIN_BIND_QR;
+    /* V1.9 T35：四个 WIFI_* 场景共用覆盖页布局；PASS/CONNECT 本批只占位，
+     * 真落到那里也先画搜索/提示层，不会掉进 default 的 BOOT 页。 */
+    case SCENE_WIFI_SCAN:
+    case SCENE_WIFI_LIST:
+    case SCENE_WIFI_PASS:
+    case SCENE_WIFI_CONNECT:   return DISP_MAIN_WIFI;
     /* 下面这些共用「大字提示」布局：只有文案不同，布局一致 */
     case SCENE_LISTENING:
     case SCENE_THINKING:
@@ -237,7 +243,7 @@ disp_frame_t disp_policy_resolve(const ui_model_snapshot_t *snap,
                 f.badges |= DISP_BADGE_NET;
             }
 
-            /* S2：已连网 → 白色常驻。白标不可点由 touch 层二次读 net_up 拦下。 */
+            /* S2：已连网 → 白色联网标记；可见时长由 app_display 限制为 5 秒。 */
             if (state->net_up) {
                 f.badges |= DISP_BADGE_NET_ON;
             }
@@ -392,3 +398,4 @@ bool disp_frame_equal(const disp_frame_t *a, const disp_frame_t *b)
            /* 背光等级变化必须触发一次重绘，否则夜间切档停在上一个亮度计划 */
            a->backlight_pct == b->backlight_pct;
 }
+

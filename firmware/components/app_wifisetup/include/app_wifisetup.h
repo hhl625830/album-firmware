@@ -34,9 +34,9 @@ typedef enum {
     APP_WIFISETUP_ST_IDLE = 0,      /* 未进入配网覆盖页 */
     APP_WIFISETUP_ST_SCANNING,      /* 第 2 步：正在搜索 Wi-Fi */
     APP_WIFISETUP_ST_LIST,          /* 第 3 步：列表可读可点 */
-    APP_WIFISETUP_ST_PASSWORD,      /* 第 4 步：已选 SSID，等待输密码（T36） */
-    APP_WIFISETUP_ST_CONNECTING,    /* 第 5 步：已受理连接，等待 EV_NET_UP（T37） */
-    APP_WIFISETUP_ST_CONNECTED,     /* 第 6 步：连接成功（T37 由 EV_NET_UP 置） */
+    APP_WIFISETUP_ST_PASSWORD,      /* 第 4 步：已选 SSID，等待输密码 */
+    APP_WIFISETUP_ST_CONNECTING,    /* 第 5 步：已受理连接，等待 EV_NET_UP */
+    APP_WIFISETUP_ST_CONNECTED,     /* 第 6 步：连接成功，由 EV_NET_UP 收敛 */
 
     /* ---- 失败 / 中断分支（§3.3） ---- */
     APP_WIFISETUP_ST_SCAN_EMPTY,    /* 扫不到任何网络：给「再扫一次/返回」 */
@@ -80,6 +80,12 @@ app_err_t app_wifisetup_select(uint8_t index);
 
 /** 任意状态退出：清目标 SSID（PSK 缓冲 T36 再加入并同样清空），回 IDLE。 */
 app_err_t app_wifisetup_cancel(void);
+
+/** 密码页按键：可打印字符、BKSP、SHIFT、ENTER、ESC。 */
+app_err_t app_wifisetup_key(uint8_t key);
+
+/** 连接失败结果：1=认证失败，2=超时；成功由 EV_NET_UP 收敛。 */
+void app_wifisetup_connect_result(uint8_t cls);
 
 /** 当前选中的 SSID（未选中返回空串，永不返回 NULL）。 */
 const char *app_wifisetup_target_ssid(void);

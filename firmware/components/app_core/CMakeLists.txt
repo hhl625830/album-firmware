@@ -4,7 +4,7 @@
 idf_component_register(
     SRCS "app_core.c" "app_task.c" "app_event.c" "app_ref.c" "app_json.c" "app_pair_text.c" "cmd_gate.c" "app_search.c"
          "app_search_pub.c" "app_cand.c" "cand_table.c" "cand_layout.c" "keypad.c" "provision.c"
-         "app_buf.c" "ui_geom.c" "night_policy.c"
+         "app_buf.c" "ui_geom.c" "wifi_kbd.c" "night_policy.c"
          # V1.3 T04：display_config 纯解析 / app_key 4 键手势（均无 IDF 依赖）
          "display_config.c" "app_key.c"
     INCLUDE_DIRS "include"

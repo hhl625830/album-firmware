@@ -9,5 +9,6 @@ idf_component_register(
     REQUIRES
         app_core
         app_net
+        esp_timer
         heap
 )

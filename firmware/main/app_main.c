@@ -38,6 +38,7 @@
 #include "app_photo.h"
 #include "app_storage.h"
 #include "app_touch.h"
+#include "app_wifisetup.h"
 #include "app_ui_model.h"
 #include "app_voice.h"
 
@@ -333,6 +334,9 @@ void app_main(void)
 
     stage("audio", audio_init());
     stage("photo", photo_init());
+    /* V1.9 T35：配网覆盖页状态机。排在 photo 之后、不阻塞首帧；只订阅事件 +
+     * 分配 480B PSRAM 固定表，不建任务。 */
+    stage("wifisetup", app_wifisetup_init());
 
     if (need_voice) {
         stage("voice", voice_start());

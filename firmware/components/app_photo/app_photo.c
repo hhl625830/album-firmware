@@ -1089,7 +1089,10 @@ static bool slideshow_tick(bool user_action)
     bool busy = true; /* 拿不到状态 = 不换图：宁可不转，也不在未知界面上乱切 */
     bool watching = false;
     if (app_state_get(&st) == APP_OK) {
-        watching = (st.scene == (uint8_t)SCENE_PHOTO);
+        /* V1.9 Q5：配网覆盖页仍算「正在看照片」—— 轮播节拍不重置、不进 HOLD_BUSY。
+         * 否则「救网」期间照片停在进入那一张，退出后用户看到的是旧画面。
+         * 场景表在 app_state.h 单一真源，app_photo 不自己枚举 WIFI_*。 */
+        watching = app_scene_watches_photo((app_scene_id_t)st.scene);
         busy = (st.scene == (uint8_t)SCENE_PAIR || st.scene == (uint8_t)SCENE_OTA ||
                 st.scene == (uint8_t)SCENE_CONFIRM_UNBIND ||
                 st.scene == (uint8_t)SCENE_LISTENING ||

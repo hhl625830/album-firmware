@@ -22,6 +22,30 @@
 extern "C" {
 #endif
 
+/* -------------------------------------------------------------------------
+ * V1.9 T35：Wi-Fi 扫描结果的**唯一事件 schema**。
+ *
+ * 放在 app_event.h 而不是 app_net.h：写者 app_net、读者 app_ui_model 分别属于
+ * 网络域与渲染域，两者不得互相依赖；共享的只能是 app_core 的事件契约。
+ * 结构里**没有 BSSID 字段**，只有 ssid / rssi / auth —— 隐私红线的编译期体现。
+ * 12×40B + count = 481B，走 app_ref 句柄（8KB 槽）而不是值事件。
+ * ---------------------------------------------------------------------- */
+#define APP_WIFI_SCAN_MAX 12U
+
+typedef struct {
+    char    ssid[33];    /* 可见 SSID，NUL 结尾 */
+    int8_t  rssi;        /* dBm，越大越强 */
+    uint8_t auth;        /* wifi_auth_mode_t */
+    uint8_t reserved[5]; /* 对齐/扩展；禁止塞 BSSID/MAC */
+} app_wifi_ap_t;
+
+_Static_assert(sizeof(app_wifi_ap_t) == 40, "app_wifi_ap_t 必须固定 40B（12 条=480B）");
+
+typedef struct {
+    uint8_t      count;                    /* 0..APP_WIFI_SCAN_MAX */
+    app_wifi_ap_t ap[APP_WIFI_SCAN_MAX];   /* 按 RSSI 降序 */
+} app_wifi_scan_payload_t;
+
 typedef enum {
     EV_NET_UP = 0,
     EV_NET_DOWN,
@@ -178,6 +202,18 @@ typedef enum {
      *   **绝不触发扫描**。丢了：用户点了没反应，必须靠再点恢复。 */
     EV_UI_WIFI_OPEN,
     EV_UI_PROV_HINT,
+    /* ================= V1.9 T35：扫描结果与覆盖页退出（只追加） =================
+     * EV_WIFI_SCAN_RESULT：p.ptr = app_ref_t*（app_wifi_scan_payload_t）。
+     *   发者 app_wifisetup；收者 app_ui_model（复制到自身 PSRAM 表后总线自动 release）。
+     * EV_WIFI_SCAN_FAILED：p.raw[0] = 0（无 AP）/ 1（驱动错误）。
+     * EV_WIFI_CLOSE：无载荷；app_wifisetup + app_ui_model，退出覆盖页回照片。 */
+    EV_WIFI_SCAN_RESULT,
+    EV_WIFI_SCAN_FAILED,
+    /* V1.9 T36/T37：列表选中、密码键盘、连接结果。 */
+    EV_WIFI_SELECT,
+    EV_WIFI_KEY,
+    EV_WIFI_CONNECT_RESULT,
+    EV_WIFI_CLOSE,
     EV_ID_MAX
 } app_event_id_t;
 

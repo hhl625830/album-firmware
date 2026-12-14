@@ -14,6 +14,7 @@
 #include <stdio.h>
 #include <string.h>
 
+#include "esp_timer.h"
 #include "esp_task_wdt.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -375,6 +376,10 @@ void display_tick(void)
 
     /* 可变：未绑定时要把默认图按 READY 交给 apply_photo，只改本帧局部计划。 */
     disp_frame_t f = disp_policy_resolve(&snap, &st, &s_env);
+    if ((f.badges & DISP_BADGE_NET_ON) != 0 &&
+        !app_wifi_connected_badge_visible(&st, esp_timer_get_time())) {
+        f.badges &= (uint8_t)~DISP_BADGE_NET_ON;
+    }
 
     /*
      * 未绑定的初始化画面：用预置雪景照片铺满屏幕，替代黑屏 / 「照片正在加载」占位。
@@ -431,6 +436,23 @@ void display_tick(void)
     memset(thumbs, 0, sizeof(thumbs));
     memset(&main_px, 0, sizeof(main_px));
     memset(pair_px, 0, sizeof(pair_px));
+
+    /* V1.9 T35：覆盖页列表从 ui_model 的 PSRAM 表逐条拷进本帧视图；
+     * 非 WIFI 场景不拷（480B 没必要每帧搬）。 */
+    ui_wifi_list_t wifi_list;
+    memset(&wifi_list, 0, sizeof(wifi_list));
+    if (f.main == DISP_MAIN_WIFI) {
+        const uint8_t n = (snap.wifi_count > UI_WIFI_LIST_MAX) ? UI_WIFI_LIST_MAX : snap.wifi_count;
+        for (uint8_t i = 0U; i < n; i++) {
+            int8_t rssi = 0;
+            if (ui_model_wifi_ap(i, wifi_list.ap[i].ssid, &rssi) == APP_OK) {
+                wifi_list.ap[i].rssi = rssi;
+                wifi_list.count = (uint8_t)(i + 1U);
+            } else {
+                break;
+            }
+        }
+    }
 
     /* A09 竖屏配对：云端 playlist 附带 asset_id 对，设备只按既有 L1 左右拼版。
      * 只有原尺寸能并排放下时才跳过主图解码；否则仍准备单图回退。 */
@@ -514,7 +536,7 @@ void display_tick(void)
         s_has_last = false;
         return;
     }
-    display_ui_apply(&f, snap.title, snap.text, &set);
+    display_ui_apply(&f, snap.title, snap.text, &set, &wifi_list);
     lvgl_port_unlock();
 
     if (!default_photo_on && f.photo == DISP_PHOTO_READY && snap.asset_id[0] != '\0' &&

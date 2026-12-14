@@ -44,7 +44,8 @@ static uint16_t       s_seq;
 /* 只有这两类事件的丢失会直接让人看见后果，才配独占队列 */
 static bool event_carries_ref(app_event_id_t id)
 {
-    return (id == EV_VOICE_ASR_TEXT || id == EV_SEARCH_RESULT);
+    return (id == EV_VOICE_ASR_TEXT || id == EV_SEARCH_RESULT ||
+            id == EV_WIFI_SCAN_RESULT);
 }
 
 static void dispatch(const app_event_t *ev)

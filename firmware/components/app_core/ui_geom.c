@@ -20,36 +20,41 @@ static cand_rect_t rect_of(int16_t x, int16_t y, int16_t w, int16_t h)
 
 cand_rect_t ui_mic_badge_rect(int16_t screen_w, int16_t screen_h)
 {
-    /* 屏幕装不下「角标 + 两侧留白」时整块作废：宁可点不到，也不要画到屏幕外 */
+    /* 麦克风按钮位于 Wi-Fi 角标下方；两者都必须完整落在屏内。 */
     if (screen_w < (int16_t)(UI_MIC_BADGE_SIZE + 2 * UI_EDGE_MARGIN) ||
-        screen_h < (int16_t)(UI_MIC_BADGE_SIZE + 2 * UI_EDGE_MARGIN)) {
+        screen_h < (int16_t)(UI_WIFI_BADGE_SIZE + UI_MIC_BADGE_SIZE +
+                             3 * UI_EDGE_MARGIN)) {
         return rect_of(0, 0, 0, 0);
     }
     return rect_of((int16_t)(screen_w - UI_EDGE_MARGIN - UI_MIC_BADGE_SIZE),
-                   UI_EDGE_MARGIN,
+                   (int16_t)(UI_EDGE_MARGIN + UI_WIFI_BADGE_SIZE + UI_EDGE_MARGIN),
                    UI_MIC_BADGE_SIZE,
                    UI_MIC_BADGE_SIZE);
 }
 
 cand_rect_t ui_wifi_badge_rect(int16_t screen_w, int16_t screen_h)
 {
-    /* 位置由麦克风角标派生：水平居中于其下，垂直隔一个 UI_EDGE_MARGIN。
-     * 800×480 下 = (734, 88, 44, 44)，与旧版绘制算式逐字段一致。 */
-    const cand_rect_t mb = ui_mic_badge_rect(screen_w, screen_h);
-    if (mb.w <= 0 || mb.h <= 0) {
+    /* 屏幕右侧纵向堆叠：Wi-Fi 在上，麦克风在下；水平中心对齐。 */
+    if (screen_w < (int16_t)(UI_MIC_BADGE_SIZE + 2 * UI_EDGE_MARGIN) ||
+        screen_h < (int16_t)(UI_WIFI_BADGE_SIZE + UI_EDGE_MARGIN)) {
         return rect_of(0, 0, 0, 0);
     }
 
-    const int16_t x = (int16_t)(mb.x + (mb.w - UI_WIFI_BADGE_SIZE) / 2);
-    const int16_t y = (int16_t)(mb.y + mb.h + UI_EDGE_MARGIN);
+    const int16_t mic_x = (int16_t)(screen_w - UI_EDGE_MARGIN - UI_MIC_BADGE_SIZE);
+    const int16_t x = (int16_t)(mic_x + (UI_MIC_BADGE_SIZE - UI_WIFI_BADGE_SIZE) / 2);
+    return rect_of(x, UI_EDGE_MARGIN, UI_WIFI_BADGE_SIZE, UI_WIFI_BADGE_SIZE);
+}
 
-    /* 屏幕装不下整块时作废：宁可点不到，也不要画/判到屏幕外 */
-    if (x < 0 || y < 0 ||
-        x + UI_WIFI_BADGE_SIZE > screen_w ||
-        y + UI_WIFI_BADGE_SIZE > screen_h) {
+cand_rect_t ui_wifi_back_rect(int16_t screen_w, int16_t screen_h)
+{
+    /* 位置直接取 Wi-Fi 角标：覆盖页隐藏的是角标图形，不是这块触摸区域。
+     * 角标自己的小屏作废判据这里一并继承，不会在同一个角上出现
+     * 「角标不可点、返回却可点」两套尺寸口径。 */
+    const cand_rect_t badge = ui_wifi_badge_rect(screen_w, screen_h);
+    if (badge.w <= 0 || badge.h <= 0) {
         return rect_of(0, 0, 0, 0);
     }
-    return rect_of(x, y, UI_WIFI_BADGE_SIZE, UI_WIFI_BADGE_SIZE);
+    return rect_of(badge.x, UI_EDGE_MARGIN, UI_WIFI_BADGE_SIZE, UI_WIFI_BADGE_SIZE);
 }
 
 cand_rect_t ui_hint_bar_rect(int16_t screen_w, int16_t screen_h)
@@ -77,6 +82,12 @@ bool ui_rect_hit(const cand_rect_t *r, int16_t x, int16_t y)
     }
     return x >= r->x && x < (int16_t)(r->x + r->w) &&
            y >= r->y && y < (int16_t)(r->y + r->h);
+}
+
+bool ui_wifi_back_hit(int16_t screen_w, int16_t screen_h, int16_t x, int16_t y)
+{
+    const cand_rect_t r = ui_wifi_back_rect(screen_w, screen_h);
+    return ui_rect_hit(&r, x, y);
 }
 
 cand_rect_t ui_confirm_panel_rect(int16_t screen_w, int16_t screen_h)

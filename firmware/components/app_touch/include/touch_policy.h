@@ -87,30 +87,38 @@ touch_action_t touch_policy_swipe(const cand_strip_t *strip, bool selecting,
 bool touch_policy_mic_badge(int16_t screen_w, int16_t screen_h, int16_t x, int16_t y);
 
 /**
- * 点在 Wi-Fi 角标上意味着什么（V1.9 T34）。
+ * 点在 Wi-Fi 角标上意味着什么。
  *
  * 判定顺序即产品规则：
  *   1. 不在矩形内 → NONE；
- *   2. `net_up == true`（白标）→ NONE：**白标不可点**，命中后二次读 net_up
- *      而不是靠调用方传 "color"—— 颜色是渲染结果，状态才是判据；
- *   3. `paired == false` → PROV_HINT：只回原配网引导，**绝不**进扫描；
- *   4. 其余 → OPEN：交给 app_wifisetup（T35）开扫描。
+ *   2. `paired == false` → PROV_HINT：只回原配网引导，**绝不**进扫描；
+ *   3. 已绑定 → OPEN：无论当前是否联网，都允许打开 Wi-Fi 设置。
  *
- * 几何来自 `ui_wifi_badge_rect()`，与 display 摆位同源；本函数不读全局状态，
- * net_up / paired 由调用方从同一次 app_state 快照传入，避免两次读取之间状态跳变。
+ * 几何来自 `ui_wifi_badge_rect()`，与 display 摆位同源；paired 由调用方从
+ * app_state 快照传入。
  */
 typedef enum {
     TOUCH_WIFI_NONE = 0,   /* 没点中角标：后续手势照常解释 */
-    TOUCH_WIFI_OPEN,       /* 灰标 + 已绑定：打开扫描 */
-    TOUCH_WIFI_PROV_HINT,  /* 灰标 + 未绑定：回原配网引导 */
-    /* 白标命中：**必须吞掉**，不能返回 NONE。返回 NONE 会让同一点继续落到
-     * 照片区的「轻触召回」分支 —— 用户点白标，候选条却弹出来，A5 直接红。 */
-    TOUCH_WIFI_SWALLOW
+    TOUCH_WIFI_OPEN,       /* 已绑定：打开 Wi-Fi 设置 */
+    TOUCH_WIFI_PROV_HINT   /* 未绑定：回原配网引导 */
 } touch_wifi_action_t;
 
 touch_wifi_action_t touch_policy_wifi_badge(int16_t screen_w, int16_t screen_h,
-                                            int16_t x, int16_t y,
-                                            bool net_up, bool paired);
+                                            int16_t x, int16_t y, bool paired);
+
+/**
+ * Wi-Fi 覆盖页右上角「返回」按钮是否命中。
+ *
+ * 命中直接复用 ui_wifi_back_hit()，而它与 display 摆位用的 ui_wifi_back_rect()
+ * 是同一个矩形 —— 画与判不可能差开。是否处于覆盖页由调用方用
+ * app_scene_is_wifi_overlay() 决定；本层只回答「这个坐标是不是返回键」，
+ * 不枚举场景，以免照片页右上角的 Wi-Fi 角标被误判成返回。
+ */
+bool touch_policy_wifi_back(int16_t screen_w, int16_t screen_h, int16_t x, int16_t y);
+
+/** Wi-Fi 扫描列表的行命中：仅返回可见的 12 行下标，不依赖 LVGL 对象。 */
+int16_t touch_policy_wifi_list_row(int16_t screen_w, int16_t screen_h,
+                                   int16_t x, int16_t y);
 
 /* -------------------------------------------------------------------------
  * 长按
