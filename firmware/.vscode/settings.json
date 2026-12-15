@@ -1,0 +1,19 @@
+{
+    "idf.currentSetup": "/Users/huhonglin/.espressif/v6.1.1/esp-idf",
+    "idf.toolsPath": "/Users/huhonglin/.espressif",
+    "idf.port": "/dev/tty.SLAB_USBtoUART",
+    "idf.openOcdConfigs": [
+        "board/esp32s31-builtin.cfg"
+    ],
+    "idf.customExtraVars": {
+        "ADF_PATH": "/Users/huhonglin/esp/esp-brookesia"
+    },
+    "clangd.path": "/Users/huhonglin/.espressif/tools/esp-clangd/esp-21.1.3_20260408/esp-clangd/bin/clangd",
+    "clangd.arguments": [
+      "--background-index",
+      "--query-driver=**",
+      "--compile-commands-dir=/Users/huhonglin/Documents/workspace/album_firmware/firmware/build"
+    ],
+    "python.terminal.useEnvFile": true,
+    "idf.flashType": "UART"
+}
