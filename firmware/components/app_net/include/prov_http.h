@@ -1,11 +1,13 @@
 /**
- * prov_http.h — SoftAP 配网页（本地 HTTP 服务）
+ * prov_http.h — SoftAP 配网页（本地 HTTP 服务）+ Captive Portal
  *
- * 只做三件事：在 AP 的网关地址上起一个服务、把配网表单发给浏览器、
- * 把浏览器 POST 上来的字节交给 prov_parse() 解析后回调上层。
+ * 做四件事：在 AP 的网关地址（192.168.4.1）上起 HTTP 服务、把配网表单发给浏览器、
+ * 把浏览器 POST 上来的字节交给 prov_parse() 解析后回调上层；同时起 UDP 53
+ * DNS 劫持（所有域名答成网关）并把其余 GET 探测 URL 302 到配网页，让手机
+ * 连上热点后自动弹出配网页。
  *
  * **本模块不碰 Wi-Fi**：存凭据、停 AP、切回 STA 由 app_net 在回调里做。
- * 这样 HTTP 层可以只关心"收字节、回页面"，Wi-Fi 状态机只在 app_net 一处。
+ * 这样 HTTP 层可以只关心"收字节、回页面/劫持"，Wi-Fi 状态机只在 app_net 一处。
  */
 #pragma once
 

@@ -131,6 +131,8 @@ run t_wifi_flow "$HERE/t_wifi_flow.c" "$CORE/wifi_kbd.c"
 run t_keypad "$HERE/t_keypad.c" "$CORE/keypad.c"
 # SoftAP 配网表单：不可信 POST 字节的 URL 解码/长度校验，错了只能等真机配网失败才发现
 run t_provision "$HERE/t_provision.c" "$CORE/provision.c"
+# Captive portal DNS：把探测域名答成网关地址；压缩指针/截断/超长 QNAME 只能靠畸形输入穷举
+run t_prov_dns  "$HERE/t_prov_dns.c"  "$NET/prov_dns.c"
 # 升级：清单是不可信输入里权限最大的一种；Range 被忽略、摘要晚校验、确认时机，
 # 这三样错了的后果都是"变砖"或"永远升不上去"，只能在 host 上穷举
 run t_ota "$HERE/t_ota.c" "$OTA/ota_manifest.c" "$OTA/ota_sm.c" "$CORE/app_json.c"
