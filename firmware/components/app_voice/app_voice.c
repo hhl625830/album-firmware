@@ -91,6 +91,9 @@ static int16_t s_feed_frame[APP_AUDIO_MONO_SAMPLES * 2U];
 static int16_t s_preroll[APP_VOICE_PREROLL_SAMPLES];
 static size_t  s_preroll_n;
 
+/** 上次 earcon 提交时刻（voice 任务单写，无需加锁）；0 = 本轮尚未播过 */
+static uint32_t s_last_earcon_ms;
+
 /* 事件标志：回调只写这里，工作全在 voice 任务里做 */
 static volatile bool     s_flag_mute_toggle;
 static volatile bool     s_flag_pair_bound;
@@ -106,6 +109,28 @@ static void post_ev(app_event_id_t id)
 {
     app_event_t ev = { .id = id, .len = 0 };
     (void)app_event_post(&ev);
+}
+
+/**
+ * 唤醒提示音：只提交，不等待（audio_play_tone 会阻塞 200ms+，voice 任务不能等）。
+ * BUSY 是正常竞态（上一次 earcon 还在播 / 麦克风自检占用），提示音可丢，不记告警；
+ * 其它错误才需要留日志，否则刷屏会把真正的唤醒统计淹掉。
+ */
+static void play_wake_earcon(uint32_t now_ms)
+{
+    if (!audio_dac_ready()) {
+        return;
+    }
+    if (s_last_earcon_ms != 0U &&
+        (uint32_t)(now_ms - s_last_earcon_ms) < APP_VOICE_EARCON_DEBOUNCE_MS) {
+        return;
+    }
+    const app_err_t err = audio_play_tone_async(APP_VOICE_EARCON_HZ, APP_VOICE_EARCON_MS);
+    if (err == APP_OK) {
+        s_last_earcon_ms = now_ms;
+    } else if (err != APP_ERR_BUSY && err != APP_ERR_NOT_SUPPORTED) {
+        APP_LOGW(TAG, "earcon_fail", "err=%d", (int)err);
+    }
 }
 
 static void preroll_reset(void)
@@ -176,6 +201,7 @@ static void restore_idle(uint32_t now_ms)
 {
     vsm_init(&s_sm, now_ms);
     voice_carry_reset(&s_carry);
+    s_last_earcon_ms = 0U;
     preroll_reset();
     /* 重新开唤醒前 afe_port_wakenet(true) 会 reset_buffer：上一轮的残留音频不能
      * 拿去算下一次唤醒（见 afe_port.h）。麦克风的真实开关由主循环的「对齐」一步做 */
@@ -335,6 +361,7 @@ static void on_afe_frame(const afe_out_t *out, uint32_t now_ms)
             app_state_counter_inc(STATE_COUNTER_WAKE_IGNORED_BUSY);
         } else {
             app_state_counter_inc(STATE_COUNTER_WAKE);
+            play_wake_earcon(now_ms);
         }
         apply_out(o, now_ms);
         return; /* 唤醒帧不参与 VAD：同一帧既算唤醒又算起音会让下一轮多录一次 */
@@ -694,6 +721,7 @@ app_err_t voice_start(void)
 
     vsm_init(&s_sm, app_core_uptime_ms());
     voice_carry_reset(&s_carry);
+    s_last_earcon_ms = 0U;
     voice_feed_gate_init(&s_feed_gate);
     preroll_reset();
     (void)voice_rec_begin(&s_rec, s_rec_buf, s_rec_cap);

@@ -1062,8 +1062,13 @@ app_err_t audio_play_pcm(const int16_t *pcm, size_t samples, uint32_t timeout_ms
     return play_wait(seq);
 }
 
-app_err_t audio_play_tone(uint32_t freq_hz, uint32_t duration_ms, uint32_t timeout_ms)
+/** 提示音参数的唯一校验口，同步/异步 API 共用，避免两边上限悄悄长歪 */
+static app_err_t tone_samples(uint32_t freq_hz, uint32_t duration_ms, size_t *samples)
 {
+    if (samples == NULL) {
+        return APP_ERR_INVALID_ARG;
+    }
+    *samples = 0U;
     if (freq_hz == 0U || freq_hz > APP_AUDIO_TONE_MAX_HZ) {
         return APP_ERR_INVALID_ARG;
     }
@@ -1073,9 +1078,20 @@ app_err_t audio_play_tone(uint32_t freq_hz, uint32_t duration_ms, uint32_t timeo
     if (!s_dac_ready || s_dac_dev == NULL) {
         return APP_ERR_NOT_SUPPORTED;
     }
-    const size_t samples = audio_tone_samples_for_ms(duration_ms, APP_AUDIO_RATE_HZ);
-    if (samples == 0U) {
+    const size_t n = audio_tone_samples_for_ms(duration_ms, APP_AUDIO_RATE_HZ);
+    if (n == 0U) {
         return APP_ERR_INVALID_ARG;
+    }
+    *samples = n;
+    return APP_OK;
+}
+
+app_err_t audio_play_tone(uint32_t freq_hz, uint32_t duration_ms, uint32_t timeout_ms)
+{
+    size_t samples = 0U;
+    const app_err_t verr = tone_samples(freq_hz, duration_ms, &samples);
+    if (verr != APP_OK) {
+        return verr;
     }
     uint32_t seq = 0U;
     const app_err_t err = play_submit(AUDIO_PLAY_SRC_TONE, NULL, samples, freq_hz, timeout_ms, &seq);
@@ -1083,6 +1099,17 @@ app_err_t audio_play_tone(uint32_t freq_hz, uint32_t duration_ms, uint32_t timeo
         return err;
     }
     return play_wait(seq);
+}
+
+app_err_t audio_play_tone_async(uint32_t freq_hz, uint32_t duration_ms)
+{
+    size_t samples = 0U;
+    const app_err_t verr = tone_samples(freq_hz, duration_ms, &samples);
+    if (verr != APP_OK) {
+        return verr;
+    }
+    uint32_t seq = 0U; /* 不等待：提交后本调用就结束，done_seq 有无人取都不影响播放 */
+    return play_submit(AUDIO_PLAY_SRC_TONE, NULL, samples, freq_hz, 0U, &seq);
 }
 
 app_err_t audio_play_stop(void)

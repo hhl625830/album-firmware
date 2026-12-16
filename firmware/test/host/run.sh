@@ -180,6 +180,8 @@ run t_home_scene "$HERE/t_home_scene.c"
 # feed 失败决策器：真机 FEED 环死锁的回归测试。数学（t_voice_pcm）全绿也漏掉的控制流 bug，
 # 靠注入 [-302,-302,OK] 验证「失败不 consume carry + 连续失败 reset + 成功清零」。
 run t_voice_feed "$HERE/t_voice_feed.c" "$VOICE/voice_feed.c"
+# AEC 档位表：真机调参靠串口切档，这张表错了会表现为「切档没生效」且无法和算法效果区分
+run t_aec_tuning "$HERE/t_aec_tuning.c" "$VOICE/aec_tuning.c"
 # WAV 头 44 字节逐字节：后端 parseWav() 严格校验，头里错一个字节就是 400，设备侧只看到"没听清"
 run t_voice_rec "$HERE/t_voice_rec.c" "$VOICE/voice_rec.c"
 # 上行响应分类：设计 §2.10b 的 12 行映射表决定"用户看到哪句话"。

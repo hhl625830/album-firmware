@@ -11,6 +11,8 @@
  *           通不通只能看数字，靠「对着设备说话然后猜采到了没」是最贵的验证方式
  *   spk     扬声器自检：播正弦提示音（audio_out 任务 → I2S TX → ES8389 DAC → PA），
  *           另含 vol <0..100> / stop / stat。接线上板第一件事就是听 1kHz 响不响
+ *   aec     回声抵消调参：stat 看当前档位/滤波长度/NLP，profile 切档写 NVS 重启生效。
+ *           真机跑完按回声残留与 p95 决定是否切 strong/lite，不必改代码重烧
  *   voice   语音链路自检：stat 一次打全「静音四者是否同源」，say 用一句话跑通
  *           上行 → 检索 → 出图整条路（不等麦克风，也不花 ASR 的钱）
  *   tap     合成一次点击：候选条命中与点选取图不用手指也能回归
@@ -34,6 +36,7 @@
 #include "app_net.h"
 #include "app_touch.h"
 #include "app_voice.h"
+#include "afe_port.h"      /* AEC 档位查看/切换：真机跑完后不用改代码重烧 */
 #include "app_pair_text.h" /* APP_PAIR_ST_* / APP_PAIR_RS_*：与屏幕文案同一套枚举 */
 #include "cand_layout.h"   /* CAND_PANEL_W/H：与 display 画条、touch 命中共用同一对值 */
 #include "app_cand.h"      /* app_cand_selecting()：cands 命令回执里报两态 */
@@ -401,6 +404,38 @@ static int cmd_spk(int argc, char **argv)
     return (err == APP_OK) ? 0 : 1;
 }
 
+/**
+ * aec stat              查看本次开机生效的 AEC 档位与参数
+ * aec profile <name>    切档并写 NVS，重启生效（AFE 只在开机建一次，运行中重建会打断 feed/fetch）
+ *   name: default/balanced/0（4 段 128ms AGGR）、strong/1（6 段 192ms VERYAGGR）、
+ *         lite/2（3 段 96ms NORMAL）
+ */
+static int cmd_aec(int argc, char **argv)
+{
+    const aec_profile_t active = afe_port_aec_profile_get();
+    const aec_tuning_t  tuning = afe_port_aec_tuning_get();
+    if (argc < 2 || strcmp(argv[1], "stat") == 0) {
+        printf("aec=%d profile=%s filter=%u nlp=%u chunk=%u（切档：aec profile strong|lite|default，重启生效）\n",
+               (int)afe_port_aec_enabled(), aec_profile_name(active),
+               (unsigned)tuning.filter_length, (unsigned)tuning.nlp_level,
+               (unsigned)afe_port_chunk_samples());
+        return 0;
+    }
+    if (strcmp(argv[1], "profile") == 0 && argc >= 3) {
+        const aec_profile_t want = aec_profile_parse(argv[2], AEC_PROFILE_COUNT);
+        if (want == AEC_PROFILE_COUNT) {
+            printf("用法: aec profile default|strong|lite（或 0|1|2）\n");
+            return 1;
+        }
+        const app_err_t err = afe_port_aec_profile_set(want);
+        printf("saved=%s err=%d reboot=required（当前生效仍是 %s）\n",
+               aec_profile_name(want), (int)err, aec_profile_name(active));
+        return (err == APP_OK) ? 0 : 1;
+    }
+    printf("用法: aec [stat | profile <default|strong|lite>]\n");
+    return 1;
+}
+
 static int cmd_voice(int argc, char **argv)
 {
     if (argc < 2 || strcmp(argv[1], "stat") == 0) {
@@ -715,6 +750,7 @@ static const esp_console_cmd_t s_cmds[] = {
     { .command = "cands",  .help = "注入 N 张假候选（验证候选条与两态）", .func = cmd_cands },
     { .command = "mic",    .help = "麦克风自检：status/on/off/level", .func = cmd_mic },
     { .command = "spk",    .help = "扬声器自检：spk [freq] [ms] / vol / stop / stat", .func = cmd_spk },
+    { .command = "aec",    .help = "AEC 调参：aec stat / aec profile <default|strong|lite>（重启生效）", .func = cmd_aec },
     { .command = "voice",  .help = "语音链路自检：stat / say <一句话>", .func = cmd_voice },
     { .command = "tap",    .help = "合成一次点击（验证候选条命中）",  .func = cmd_tap },
     { .command = "swipe",  .help = "合成一次滑动（验证翻页）",        .func = cmd_swipe },

@@ -7,6 +7,7 @@ idf_component_register(
     SRCS
         "app_voice.c"
         "afe_port.c"
+        "aec_tuning.c"
         "voice_pcm.c"
         "voice_feed.c"
         "voice_sm.c"

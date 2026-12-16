@@ -84,6 +84,15 @@ extern "C" {
  */
 #define APP_VOICE_REC_PCM_MAX_BYTES (APP_VOICE_REC_MAX_MS * 16U * 2U)
 
+/**
+ * 唤醒提示音（PRD P1-2 earcon）。唤醒被状态机接纳后由 voice 任务**非阻塞**提交，
+ * 播放任务现算 2kHz 正弦 200ms；AEC 已接同源回采，播报期间麦克风保持开启。
+ * 连续唤醒有 1s 去抖，防止播放声本身或重复喊词把提示音叠成一串。
+ */
+#define APP_VOICE_EARCON_HZ        2000U
+#define APP_VOICE_EARCON_MS        200U
+#define APP_VOICE_EARCON_DEBOUNCE_MS 1000U
+
 app_err_t voice_start(void);
 app_err_t voice_set_muted(bool muted);
 bool      voice_is_muted(void);

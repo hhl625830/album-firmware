@@ -40,8 +40,10 @@
  * 于是 feed:fetch 从 3.2:1 变成 1:1；每次喂 2×512 个交织样本，产物仍是 512 个单声道
  * 样本，`s_pending` 按**每通道**样本记账即可。
  *
- * `aec_filter_length=4` 表示滤波器覆盖 4 个 feed chunk（官方 issue #138 的答复），
- * 16k 下 4×512/16000 = 128ms，覆盖 I2S DMA 队列（6×240 帧≈90ms）+ 声波传播时延；
+ * `aec_filter_length` 表示滤波器覆盖几个 feed chunk（官方 issue #138 的答复）：
+ * 16k 下每段 512/16000 = 32ms。默认档 4 段 = 128ms，覆盖 I2S DMA 队列
+ * （6×240 帧≈90ms）+ 声波传播时延；真机若发现回声残留/CPU 超预算，用串口
+ * `aec profile strong|lite` 切档（重启生效，参数表在 aec_tuning.c），不改本文件。
  * `AEC_MODE_SR_LOW_COST` 是 esp-sr 头文件对 16k 语音识别的推荐档，内存/CPU 都可控。
  * se 仍关闭：本板主麦只有一路有效信号，没有空间信息可做波束成形。
  */#include "afe_port.h"
@@ -55,6 +57,8 @@
 #include "esp_afe_sr_iface.h"
 #include "esp_afe_sr_models.h"
 #include "model_path.h"
+
+#include "nvs.h"
 
 #include "app_core.h"
 #include "app_voice.h" /* APP_VOICE_CARRY_SAMPLES：喂帧长度必须装得进 carry */
@@ -77,11 +81,12 @@ static int         s_diag_raw_last    = 0;
 /** esp-sr 的模型分区名（partitions.csv 里 `model` 那一行，由 esp-sr 的 CMake 打包烧写） */
 #define AFE_MODEL_PARTITION "model"
 
+/** AEC 档位持久化。命名空间与 app_voice 的静音偏好共用，key 不同，互不牵连 */
+#define AFE_NVS_NAMESPACE      "voice"
+#define AFE_NVS_KEY_AEC_PROFILE "aec_prof"
+
 /** AFE 输入格式，取值理由见文件头第一节。**改这一行等于改喂进来的路数** */
 #define AFE_INPUT_FORMAT "MR"
-
-/** AEC 滤波器长度（单位：feed chunk 段数；4×512 samples @16k = 128ms） */
-#define AFE_AEC_FILTER_LENGTH 4
 
 /**
  * AFE 内部任务的核与优先级（只对「会自建任务的版本 / 配置」有效，见 afe_port.h 的实测结论）：
@@ -137,12 +142,66 @@ static uint32_t                  s_chunk;       /**< get_feed_chunksize()：M=16
 static uint32_t                  s_fetch_chunk; /**< get_fetch_chunksize()，真机 512 */
 static uint32_t                  s_pending;     /**< 已 feed 成功、尚未被 fetch 消费的样本数 */
 static bool                      s_wakenet_on;
+static aec_profile_t             s_aec_profile = AEC_PROFILE_DEFAULT;
+static aec_tuning_t              s_aec_tuning  = { 4U, 1U };
+
+/** 开机读档位：NVS 没有记录 / 值越界都回默认档，绝不把非法值喂给 esp-sr */
+static aec_profile_t load_aec_profile(void)
+{
+    nvs_handle_t h;
+    if (nvs_open(AFE_NVS_NAMESPACE, NVS_READONLY, &h) != ESP_OK) {
+        return AEC_PROFILE_DEFAULT;
+    }
+    uint8_t v = (uint8_t)AEC_PROFILE_DEFAULT;
+    const esp_err_t err = nvs_get_u8(h, AFE_NVS_KEY_AEC_PROFILE, &v);
+    nvs_close(h);
+    if (err != ESP_OK || (int)v >= (int)AEC_PROFILE_COUNT) {
+        return AEC_PROFILE_DEFAULT;
+    }
+    return (aec_profile_t)v;
+}
+
+aec_profile_t afe_port_aec_profile_get(void)
+{
+    return s_aec_profile;
+}
+
+aec_tuning_t afe_port_aec_tuning_get(void)
+{
+    return s_aec_tuning;
+}
+
+app_err_t afe_port_aec_profile_set(aec_profile_t profile)
+{
+    if ((int)profile < 0 || (int)profile >= (int)AEC_PROFILE_COUNT) {
+        return APP_ERR_INVALID_ARG;
+    }
+    nvs_handle_t h;
+    if (nvs_open(AFE_NVS_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) {
+        return APP_ERR_NOT_SUPPORTED;
+    }
+    esp_err_t err = nvs_set_u8(h, AFE_NVS_KEY_AEC_PROFILE, (uint8_t)profile);
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    return (err == ESP_OK) ? APP_OK : APP_ERR_IO;
+}
 
 app_err_t afe_port_init(void)
 {
     if (s_afe != NULL) {
         return APP_OK;
     }
+
+    s_aec_profile = load_aec_profile();
+    if (!aec_tuning_get(s_aec_profile, &s_aec_tuning)) {
+        s_aec_profile = AEC_PROFILE_DEFAULT;
+        (void)aec_tuning_get(s_aec_profile, &s_aec_tuning);
+    }
+    APP_LOGI(TAG, "aec_profile", "name=%s filter=%u nlp=%u reboot_applied=1",
+             aec_profile_name(s_aec_profile), (unsigned)s_aec_tuning.filter_length,
+             (unsigned)s_aec_tuning.nlp_level);
 
     /* 模型表来自 flash 分区（CONFIG_MODEL_IN_FLASH=y）。拿不到就是「分区表里没有
      * model 这一行」或者「模型没烧进去」—— 这两种情况必须一眼分清，所以日志里
@@ -175,8 +234,8 @@ app_err_t afe_port_init(void)
     /* ---- 算法开关：aec + ns + vad + wakenet；se 仍关（只有一路有效麦）---- */
     cfg->aec_init         = true; /* 回采参考已接通，见文件头两节 */
     cfg->aec_mode         = AEC_MODE_SR_LOW_COST;
-    cfg->aec_filter_length = AFE_AEC_FILTER_LENGTH;
-    cfg->aec_nlp_level    = AEC_NLP_LEVEL_AGGR;
+    cfg->aec_filter_length = (int)s_aec_tuning.filter_length;
+    cfg->aec_nlp_level    = (aec_nlp_level_t)s_aec_tuning.nlp_level;
     cfg->se_init          = false; /* 单麦没有波束成形可做 */
     cfg->ns_init          = true;  /* 单通道降噪对远场唤醒有实际收益 */
     cfg->vad_init         = true;  /* 起音/判停的唯一人声判据 */
@@ -220,8 +279,8 @@ app_err_t afe_port_init(void)
      * 其它冲突项（se/ns/vad）仍由 check 决定，不在这里覆盖。 */
     s_cfg->aec_init          = true;
     s_cfg->aec_mode          = AEC_MODE_SR_LOW_COST;
-    s_cfg->aec_filter_length = AFE_AEC_FILTER_LENGTH;
-    s_cfg->aec_nlp_level     = AEC_NLP_LEVEL_AGGR;
+    s_cfg->aec_filter_length = (int)s_aec_tuning.filter_length;
+    s_cfg->aec_nlp_level     = (aec_nlp_level_t)s_aec_tuning.nlp_level;
 
     s_handle = esp_afe_handle_from_config(s_cfg);
     if (s_handle == NULL) {
@@ -264,11 +323,12 @@ app_err_t afe_port_init(void)
     /* chunk 与 fetch_chunk 一并打印：feed:fetch 配比是判断 AFE 是否会挨饿的第一手证据。
      * aec 参数也进日志：真机若出现「播报时被自己唤醒」，第一件事是核对 filter_len。 */
     APP_LOGI(TAG, "ready",
-             "format=%s ch=%d chunk=%u fetch_chunk=%u rate=%d wakenet=%s vad_ns=%d aec=%d aec_mode=%d aec_len=%d se=%d",
+             "format=%s ch=%d chunk=%u fetch_chunk=%u rate=%d wakenet=%s vad_ns=%d "
+             "aec=%d aec_mode=%d aec_len=%d aec_nlp=%d aec_prof=%s se=%d",
              AFE_INPUT_FORMAT, ch, (unsigned)s_chunk, (unsigned)s_fetch_chunk,
              (int)s_handle->get_samp_rate(s_afe), wn_name, (int)(s_cfg->vad_min_noise_ms),
              (int)(s_cfg->aec_init), (int)(s_cfg->aec_mode), (int)(s_cfg->aec_filter_length),
-             (int)(s_cfg->se_init));
+             (int)(s_cfg->aec_nlp_level), aec_profile_name(s_aec_profile), (int)(s_cfg->se_init));
     return APP_OK;
 }
 

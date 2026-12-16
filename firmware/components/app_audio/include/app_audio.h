@@ -146,6 +146,20 @@ app_err_t audio_play_pcm(const int16_t *pcm, size_t samples, uint32_t timeout_ms
 app_err_t audio_play_tone(uint32_t freq_hz, uint32_t duration_ms, uint32_t timeout_ms);
 
 /**
+ * 非阻塞版提示音：只提交给 audio_out 任务，不等待播放结束。
+ *
+ * 给 voice 这类有 WDT 的实时任务用 —— audio_play_tone() 会阻塞到播完（200ms 以上），
+ * 在 prio19 上直接等会把 20ms 采集节拍拖死。本函数只做参数校验 + 临界区提交 +
+ * `app_task_notify()`，没有 vTaskDelay / 无动态分配 / 无调用方缓冲生命周期问题
+ * （tone 由播放任务现算）。
+ *
+ * 返回 APP_OK（已排队）/ APP_ERR_BUSY（已有播放或麦克风自检占用，提示音可丢）/
+ * APP_ERR_INVALID_ARG / APP_ERR_NOT_SUPPORTED（DAC 未就绪）。
+ * `duration_ms` 仍受 APP_AUDIO_TONE_MAX_MS 约束；提交时的软期限 = 时长 + 0.5s。
+ */
+app_err_t audio_play_tone_async(uint32_t freq_hz, uint32_t duration_ms);
+
+/**
  * 请求停止当前播放（另一个任务可调；正在阻塞的 audio_play_pcm/tone 在当前帧写完后返回
  * APP_OK）。无播放时幂等返回 APP_OK。
  */

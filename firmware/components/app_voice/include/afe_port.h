@@ -25,6 +25,7 @@
 #include <stdint.h>
 
 #include "app_err.h"
+#include "aec_tuning.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -50,6 +51,17 @@ app_err_t afe_port_init(void);
 
 /** AFE 实例是否真的开了 AEC（控制台 `voice stat` 自检用；未 init 时返回 false） */
 bool afe_port_aec_enabled(void);
+
+/**
+ * 当前生效 / 已保存的 AEC 档位。
+ *
+ * `get` 读的是本次开机建 AFE 时用的档位；`profile_set()` 只写 NVS，**不重建 AFE**，
+ * 串口提示重启生效 —— 运行中 destroy/create 会打断 voice 任务的 feed/fetch 配比与
+ * carry，风险远大于「等一次重启」。非法档位写返回 APP_ERR_INVALID_ARG。
+ */
+aec_profile_t afe_port_aec_profile_get(void);
+aec_tuning_t  afe_port_aec_tuning_get(void);
+app_err_t     afe_port_aec_profile_set(aec_profile_t profile);
 
 /** 每次要喂多少**每通道**样本（= afe->get_feed_chunksize()）。开启 AEC 后 16k 下
  *  由 160 变为 512（AEC 帧长）；`afe_port_feed()` 实际收 2×本值个交织样本。
