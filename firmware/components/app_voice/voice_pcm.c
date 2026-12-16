@@ -70,27 +70,23 @@ void voice_carry_reset(voice_carry_t *c)
     c->n = 0U;
 }
 
-size_t voice_carry_push(voice_carry_t *c, const int16_t *interleaved2ch, size_t frames, size_t chunk)
+size_t voice_carry_push(voice_carry_t *c, const int16_t *mono, size_t n, size_t chunk)
 {
-    const size_t capacity = APP_VOICE_CARRY_SAMPLES * 2U;
-    if (c == NULL || interleaved2ch == NULL || chunk == 0U || chunk > APP_VOICE_CARRY_SAMPLES ||
-        frames > SIZE_MAX / 2U) {
+    if (c == NULL || mono == NULL || chunk == 0U || chunk > APP_VOICE_CARRY_SAMPLES) {
         return 0U;
     }
 
-    size_t n = frames * 2U; /* 每通道 frames → 交织样本 2×frames */
-    if (n > capacity) {
+    if (n > APP_VOICE_CARRY_SAMPLES) {
         /* 单次输入就超过整个累加器：只留最新的尾部（正常路径不可能发生，
-         * 采集帧是 2×320，容量是 2×2048。触发即说明帧长被改而没改容量） */
-        interleaved2ch += (n - capacity);
-        n = capacity;
+         * 采集帧是 320，容量是 2048。触发即说明帧长被改而没改容量） */
+        mono += (n - APP_VOICE_CARRY_SAMPLES);
+        n = APP_VOICE_CARRY_SAMPLES;
         c->n = 0U;
     }
 
-    if (c->n + n > capacity) {
-        /* 丢最老的交织样本腾地方（M/R 成对丢，绝不能只丢一路造成相位错位）。
-         * 丢老不丢新：用户刚说的两个字比 200ms 前的重要 */
-        const size_t overflow = c->n + n - capacity;
+    if (c->n + n > APP_VOICE_CARRY_SAMPLES) {
+        /* 丢最老的样本腾地方。丢老不丢新：用户刚说的两个字比 200ms 前的重要 */
+        const size_t overflow = c->n + n - APP_VOICE_CARRY_SAMPLES;
         if (overflow >= c->n) {
             c->n = 0U;
         } else {
@@ -99,10 +95,10 @@ size_t voice_carry_push(voice_carry_t *c, const int16_t *interleaved2ch, size_t 
         }
     }
 
-    memcpy(c->carry + c->n, interleaved2ch, n * sizeof(int16_t));
+    memcpy(c->carry + c->n, mono, n * sizeof(int16_t));
     c->n += n;
 
-    return c->n / (chunk * 2U);
+    return c->n / chunk;
 }
 
 const int16_t *voice_carry_head(const voice_carry_t *c)
@@ -115,14 +111,13 @@ const int16_t *voice_carry_head(const voice_carry_t *c)
 
 void voice_carry_consume(voice_carry_t *c, size_t chunk)
 {
-    if (c == NULL || chunk == 0U || chunk > APP_VOICE_CARRY_SAMPLES) {
+    if (c == NULL || chunk == 0U) {
         return;
     }
-    const size_t samples = chunk * 2U;
-    if (samples >= c->n) {
+    if (chunk >= c->n) {
         c->n = 0U;
         return;
     }
-    memmove(c->carry, c->carry + samples, (c->n - samples) * sizeof(int16_t));
-    c->n -= samples;
+    memmove(c->carry, c->carry + chunk, (c->n - chunk) * sizeof(int16_t));
+    c->n -= chunk;
 }

@@ -129,27 +129,27 @@ static void test_aec_interleave(void)
 }
 
 /**
- * carry 稳态守恒，对给定 chunk 参数化。
- * chunk 是每通道样本数；carry.n 记的是交织样本数（2×）。
+ * carry 稳态守恒，对给定 chunk 参数化（单声道 "M"，AEC 已回退）。
+ * carry.n 记的是单声道样本数。
  */
 static void test_carry_steady_for_chunk(size_t chunk)
 {
     char name[96];
-    snprintf(name, sizeof(name), "carry 稳态 chunk=%u(MR)", (unsigned)chunk);
+    snprintf(name, sizeof(name), "carry 稳态 chunk=%u", (unsigned)chunk);
     t_begin(name);
 
     voice_carry_t c;
     voice_carry_reset(&c);
     t_eq_int((long)c.n, 0, "reset 后无残留");
 
-    int16_t frame[APP_AUDIO_MONO_SAMPLES * 2U];
+    int16_t frame[APP_AUDIO_MONO_SAMPLES];
     size_t produced = 0U;
     size_t bad      = 0U;
     size_t pushes_with_2 = 0U;
 
     for (size_t f = 0U; f < 1000U; f++) {
-        for (size_t i = 0U; i < APP_AUDIO_MONO_SAMPLES * 2U; i++) {
-            frame[i] = seq_at(f * APP_AUDIO_MONO_SAMPLES * 2U + i);
+        for (size_t i = 0U; i < APP_AUDIO_MONO_SAMPLES; i++) {
+            frame[i] = seq_at(f * APP_AUDIO_MONO_SAMPLES + i);
         }
         const size_t ready = voice_carry_push(&c, frame, APP_AUDIO_MONO_SAMPLES, chunk);
         if (ready >= 2U) {
@@ -157,22 +157,22 @@ static void test_carry_steady_for_chunk(size_t chunk)
         }
         for (size_t r = 0U; r < ready; r++) {
             const int16_t *head = voice_carry_head(&c);
-            for (size_t j = 0U; j < chunk * 2U; j++) {
+            for (size_t j = 0U; j < chunk; j++) {
                 if (head[j] != seq_at(produced + j)) {
                     bad++;
                 }
             }
-            produced += chunk * 2U;
+            produced += chunk;
             voice_carry_consume(&c, chunk);
         }
     }
 
     char buf[128];
-    snprintf(buf, sizeof(buf), "序列守恒：喂出去的 %u 帧逐样本等于输入交织序列",
+    snprintf(buf, sizeof(buf), "序列守恒：喂出去的 %u 帧逐样本等于输入序列",
              (unsigned)(1000U * APP_AUDIO_MONO_SAMPLES / chunk));
     t_eq_int((long)bad, 0, buf);
-    t_eq_int((long)produced, 1000L * APP_AUDIO_MONO_SAMPLES * 2L,
-             "样本守恒：1000×320 帧的 M/R 全部喂出，零丢零重");
+    t_eq_int((long)produced, 1000L * APP_AUDIO_MONO_SAMPLES,
+             "样本守恒：1000×320 全部喂出，零丢零重");
     snprintf(buf, sizeof(buf), "结束时无残留（1000×320 %% %u = 0）", (unsigned)chunk);
     t_eq_int((long)c.n, 0, buf);
 
@@ -191,29 +191,29 @@ static void test_carry_steady(void)
 
 static void test_carry_edges(void)
 {
-    t_begin("voice_pcm / carry 边界（MR）");
+    t_begin("voice_pcm / carry 边界（单声道）");
 
     voice_carry_t c;
     voice_carry_reset(&c);
 
-    int16_t frame[APP_AUDIO_MONO_SAMPLES * 2U];
-    for (size_t i = 0U; i < APP_AUDIO_MONO_SAMPLES * 2U; i++) {
+    int16_t frame[APP_AUDIO_MONO_SAMPLES];
+    for (size_t i = 0U; i < APP_AUDIO_MONO_SAMPLES; i++) {
         frame[i] = seq_at(i);
     }
 
     t_eq_int((long)voice_carry_push(&c, frame, APP_AUDIO_MONO_SAMPLES, AFE_CHUNK_AEC), 0,
              "320 < 512 不喂");
-    t_eq_int((long)c.n, 640, "carry 记 640 个交织样本");
+    t_eq_int((long)c.n, 320, "carry 记 320");
     t_eq_int((long)voice_carry_push(&c, frame, APP_AUDIO_MONO_SAMPLES, AFE_CHUNK_AEC), 1,
              "再 320 → 凑够 1 帧");
-    t_eq_int((long)c.n, 1280, "push 后记 1280");
+    t_eq_int((long)c.n, 640, "push 后 carry 记 640");
     voice_carry_consume(&c, AFE_CHUNK_AEC);
-    t_eq_int((long)c.n, 256, "consume 512/通道后剩 256 交织样本");
+    t_eq_int((long)c.n, 128, "consume 后剩 128");
 
     voice_carry_reset(&c);
     t_eq_int((long)voice_carry_push(&c, frame, APP_AUDIO_MONO_SAMPLES, AFE_CHUNK_PLAIN), 2,
              "chunk=160：一帧 push 320 → 吐 2 帧");
-    t_eq_int((long)c.n, 640, "push 只入栈不消费");
+    t_eq_int((long)c.n, 320, "push 只入栈不消费，carry 记 320");
     voice_carry_consume(&c, AFE_CHUNK_PLAIN);
     voice_carry_consume(&c, AFE_CHUNK_PLAIN);
     t_eq_int((long)c.n, 0, "吐 2 帧后无残留");
@@ -230,21 +230,20 @@ static void test_carry_edges(void)
     t_eq_int((long)voice_carry_push(NULL, frame, APP_AUDIO_MONO_SAMPLES, AFE_CHUNK_AEC), 0,
              "空 carry 返回 0");
 
-    /* 超容量 push：丢最老的交织样本（M/R 成对），不越界 */
+    /* 超容量 push：丢最老，保住最新，且不越界（ASan 会在这里抓） */
     voice_carry_reset(&c);
-    static int16_t big[APP_VOICE_CARRY_SAMPLES * 2U + 500U];
+    static int16_t big[APP_VOICE_CARRY_SAMPLES + 500U];
     for (size_t i = 0U; i < sizeof(big) / sizeof(big[0]); i++) {
         big[i] = seq_at(i);
     }
     const size_t total = sizeof(big) / sizeof(big[0]);
-    const size_t ready = voice_carry_push(&c, big, total / 2U, AFE_CHUNK_AEC);
-    t_eq_int((long)c.n, (long)(APP_VOICE_CARRY_SAMPLES * 2U), "超容量后 carry 恰好装满");
+    const size_t ready = voice_carry_push(&c, big, total, AFE_CHUNK_AEC);
+    t_eq_int((long)c.n, (long)APP_VOICE_CARRY_SAMPLES, "超容量后 carry 恰好装满");
     t_eq_int((long)ready, (long)(APP_VOICE_CARRY_SAMPLES / AFE_CHUNK_AEC), "装满后可喂 4 帧");
-    t_eq_int((long)voice_carry_head(&c)[0], (long)seq_at(total - APP_VOICE_CARRY_SAMPLES * 2U),
-             "丢弃的是最老的交织样本，起点是保留段的第一个");
+    t_eq_int((long)voice_carry_head(&c)[0], (long)seq_at(total - APP_VOICE_CARRY_SAMPLES),
+             "丢弃的是最老的样本，起点是保留段的第一个");
 
-    /* chunk 是每通道口径：2048/通道 = 4096 交织样本，正好把 carry 吃空 */
-    voice_carry_consume(&c, APP_VOICE_CARRY_SAMPLES);
+    voice_carry_consume(&c, APP_VOICE_CARRY_SAMPLES * 4U);
     t_eq_int((long)c.n, 0, "consume 过量归零");
 }
 

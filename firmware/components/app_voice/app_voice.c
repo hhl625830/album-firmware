@@ -5,10 +5,12 @@
  * 允许调 `afe_*` 的地方。三件事在这里汇合：采集环（app_audio）、AFE（esp-sr）、
  * 状态机与录音缓冲（voice_sm / voice_rec / voice_pcm，全是可 host 测的纯逻辑）。
  *
- * AEC 全双工（2026-12-16）：播放期间不再关麦。本文件同时读主麦帧与「同一时隙的
- * 播放参考帧」（`audio_read_frame_aec()`），拼成 "MR" 交织流喂 AFE；DAC close 后的
- * ADC 重建由 app_audio 做（约 70ms 空窗，期间缺帧由 carry + feed 门控吸收）。
- * 只有静音与状态机（BUSY/HOLD）才关麦，播放不再改变 `want_mic`。
+ * 音频链路（2026-12-16 回退）：AFE 用单声道 "M"，本文件只读主麦帧
+ * （`audio_read_frame_mono()`）喂 AFE。曾短暂接入 "MR" + AEC 全双工，真机 coredump
+ * 证明该模式下 WakeNet 推理必 panic，且旧固件靠 deadline 永久暂停 wakenet 掩盖它
+ * （代价是语音完全唤不醒）；因 TTS 播报未接、AEC 无收益，回退到 12-10 验证过的
+ * 单声道链路。app_audio 的 DAC 播放/AEC 回采保留但不再被本文件消费。
+ * 静音与状态机（BUSY/HOLD）决定 `want_mic`。
  *
  * 本批（T03）边界：**从唤醒一路到「屏上出现那张照片」已经打通** ——
  *   REC_END → 关麦 → EV_SEARCH_START → BUSY → voice_uplink_send()（同步阻塞 ≤6.5s）
@@ -84,8 +86,6 @@ static voice_feed_gate_t s_feed_gate;
  * 单声道主麦 + 同一时隙的 AEC 参考各一块；2 路交织在 feed 前一拍现拼
  * （voice_aec_interleave，纯逻辑、host 可测），降混策略只有 app_audio 一份实现。 */
 static int16_t s_mono[APP_AUDIO_MONO_SAMPLES];
-static int16_t s_ref[APP_AUDIO_MONO_SAMPLES];
-static int16_t s_feed_frame[APP_AUDIO_MONO_SAMPLES * 2U];
 
 /* 预录尾巴：线性、最老在 [0]、最新在 [n-1]。起音时整段塞进录音缓冲头部 */
 static int16_t s_preroll[APP_VOICE_PREROLL_SAMPLES];
@@ -420,16 +420,15 @@ static void on_afe_frame(const afe_out_t *out, uint32_t now_ms)
  *     完整覆盖：无论 got 真假，feed 失败都走 VFD_HOLD 累加，8 次后必 reset，
  *     不会在无进展的空转里无限循环。
  */
-static void feed_audio(const int16_t *mono, const int16_t *ref, uint32_t now_ms)
+static void feed_audio(const int16_t *mono, uint32_t now_ms)
 {
     const size_t chunk = afe_port_chunk_samples();
     if (chunk == 0U) {
         return;
     }
 
-    /* AFE 输入 "MR"：偶数 M / 奇数 R。无播放时 ref 是全零帧，时间基不中断。 */
-    voice_aec_interleave(mono, ref, APP_AUDIO_MONO_SAMPLES, s_feed_frame);
-    size_t ready = voice_carry_push(&s_carry, s_feed_frame, APP_AUDIO_MONO_SAMPLES, chunk);
+    /* 单声道 "M"（AEC 已回退，见 afe_port.c）：直接把主麦帧推进 carry。 */
+    size_t ready = voice_carry_push(&s_carry, mono, APP_AUDIO_MONO_SAMPLES, chunk);
     while (ready > 0U) {
         const app_err_t feed_ret = afe_port_feed(voice_carry_head(&s_carry));
 
@@ -543,13 +542,23 @@ static void handle_flags(void)
 static bool s_audio_degraded_reported;
 
 /**
- * wakenet 开关的唯一出口。OTA 暂停与音频帧节拍降级都会停唤醒推理，两者必须
- * 合成一个判定：否则「OTA 结束恢复」会把仍在降级中的 wakenet 误打开。
- * afe_port_wakenet 自身幂等，这里负责决定「谁有权打开」。
+ * wakenet 开关的唯一出口。
+ *
+ * 【2026-12-16 真机修正】原来这里把 audio_deadline 的 degraded 也作为停 wakenet
+ * 的条件，真机证明是灾难：启动抖动触发降级后 dl_degraded 永久为 1（连续 50 帧
+ * 正常的恢复条件在双工 I2S 节拍下永远达不到），wakenet 被永久关闭 → 喊唤醒词
+ * 毫无反应 =「语音无法识别」。更糟的是，试着在 degraded 下强制恢复喂帧会让
+ * esp-sr 的 WakeNet 推理踩内存 panic（afe_wn_run_single_mic Load access fault，
+ * 真机 coredump 实证）。
+ *
+ * 修正：degraded 退化为**纯观测**（日志 + 遥测仍能看到帧节拍质量问题），
+ * 不再有权关闭 wakenet。只有两个真正可靠的门控能停唤醒：OTA 擦写、状态机
+ * 非 IDLE。AFE 从此保持喂帧状态连续，既不会永久失聪，也没有恢复瞬间的
+ * 状态切换崩溃。deadline 降级仍是有效的诊断信号，只是不再驱动破坏性动作。
  */
-static void apply_wakenet_gate(bool ota_hold, bool audio_degraded)
+static void apply_wakenet_gate(bool ota_hold)
 {
-    const bool want = !ota_hold && !audio_degraded && vsm_should_feed_wakenet(&s_sm);
+    const bool want = !ota_hold && vsm_should_feed_wakenet(&s_sm);
     afe_port_wakenet(want);
 }
 
@@ -569,21 +578,18 @@ static void voice_task(void *arg)
 
         uint32_t now = app_core_uptime_ms();
 
-        /* ---- 音频帧节拍降级：停唤醒推理，把 CPU 让给采集/显示 ----
-         * 读快照而不是订阅边沿事件：控制面事件满即丢，若「恢复」那条丢了，
-         * voice 会永远停在降级态、再也叫不醒。快照每帧重读，丢一次采样下一帧自愈。
-         * 滞回在 audio_deadline 内部（5 帧降 / 50 帧恢复），这里绝不叠第二层，
-         * 否则两个滞回相乘会把恢复拖到几十秒。
-         * 降级只停 wakenet、不碰静音真相（s_muted 的唯一写者仍是 voice_set_muted）。 */
+        /* ---- 音频帧节拍降级：仅观测，不再停唤醒推理 ----
+         * 【2026-12-16 真机修正】这里过去把 degraded 当成停 wakenet 的门控，
+         * 结果启动抖动触发后永久卡死（dl_degraded=1，wakenet 永久关闭）。
+         * 现在只读快照打翻转日志：dl_* 照常进遥测，工程师仍能诊断帧节拍质量，
+         * 但 degraded 不再驱动任何破坏性动作。翻转日志改用 neutral 名字，
+         * 避免运维看到 paused/resumed 误以为唤醒真的被停过。 */
         bool audio_degraded = false;
         audio_deadline_stats(NULL, NULL, NULL, &audio_degraded);
         if (audio_degraded != s_audio_degraded_reported) {
             s_audio_degraded_reported = audio_degraded;
-            if (audio_degraded) {
-                APP_LOGW(TAG, "afe_paused", "reason=audio_deadline");
-            } else {
-                APP_LOGI(TAG, "afe_resumed", "reason=audio_deadline");
-            }
+            APP_LOGW(TAG, "deadline_observed",
+                     "degraded=%d action=none(观测-only,不停wakenet)", (int)audio_degraded);
         }
 
         /* ---- OTA 期间不喂 AFE ----
@@ -600,10 +606,10 @@ static void voice_task(void *arg)
             }
         }
 
-        /* 两个门控合成单一出口：OTA 结束那一帧若仍在音频降级态，不得恢复 wakenet。
-         * 任一门控成立则采集照读、推理全停。 */
-        apply_wakenet_gate(ota_hold, audio_degraded);
-        if (ota_hold || audio_degraded) {
+        /* 唯一门控是 OTA：擦写期间推理超期会和模型问题混在一起，必须停。
+         * 音频降级不再停喂 —— 采集照读、AFE 状态保持连续（见上方 apply_wakenet_gate）。 */
+        apply_wakenet_gate(ota_hold);
+        if (ota_hold) {
             (void)audio_read_frame_mono(s_mono, APP_AUDIO_MONO_SAMPLES, NULL,
                                         APP_AUDIO_FRAME_MS);
             (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(APP_AUDIO_FRAME_MS));
@@ -619,12 +625,12 @@ static void voice_task(void *arg)
             (void)audio_mic_enable(want_mic);
         }
 
-        /* ---- 取一帧：主麦（已降混）+ 同一时隙的播放参考，两路缺一不可 ---- */
+        /* ---- 取一帧：主麦（已降混）。AEC 已回退，不再需要播放参考通道 ---- */
         size_t got = 0U;
         const app_err_t aerr =
             audio_mic_enabled()
-                ? audio_read_frame_aec(s_mono, s_ref, APP_AUDIO_MONO_SAMPLES, &got,
-                                       APP_AUDIO_FRAME_MS)
+                ? audio_read_frame_mono(s_mono, APP_AUDIO_MONO_SAMPLES, &got,
+                                        APP_AUDIO_FRAME_MS)
                 : APP_ERR_INVALID_STATE;
 
         if (aerr != APP_OK || got < APP_AUDIO_MONO_SAMPLES) {
@@ -644,7 +650,7 @@ static void voice_task(void *arg)
 
         /* BUSY / HOLD 不喂 AFE：麦已关，没有可处理的音频 */
         if (vsm_mic_wanted(&s_sm)) {
-            feed_audio(s_mono, s_ref, now);
+            feed_audio(s_mono, now);
         }
     }
 }

@@ -49,38 +49,41 @@ uint32_t voice_rms(const int16_t *pcm, size_t samples);
 void voice_aec_interleave(const int16_t *mic, const int16_t *ref, size_t samples, int16_t *out);
 
 /**
- * carry 累加器：把 320 样本/20ms 的**双路交织**采集帧重排成 AFE 要的帧。
+ * carry 累加器：把 320 样本/20ms 的采集帧重排成 AFE 要的帧（单声道 "M"）。
+ *
+ * 【2026-12-16 回退】曾短暂改为 "MR" 双路交织 + AEC，真机证明 AEC 模式下
+ * WakeNet 推理会 NULL handle 踩内存 panic（coredump: dl_esp32p4_sr_pointwise_conv1d，
+ * handle=0x0，栈损坏），而此前靠 deadline 永久暂停 wakenet 掩盖了这个崩溃、
+ * 代价是语音完全无法唤醒。因 TTS 播报尚未接入、AEC 无实际收益，回退到 12-10
+ * 已真机验证的单声道链路，恢复核心的「语音找照片」能力。
  *
  * 为什么不是「攒 8 帧喂 5 帧」：那样唤醒→屏显要等满 160ms（用户会感到「喊了没反应」），
  * 而且每 160ms 出现一次 ~40ms 的连续 CPU 峰值，会直接压死同核的 display(18)。
  * 本实现每来一帧就尽可能喂，附加延迟 0~40ms（均值 20ms），CPU 完全平坦。
  */
 typedef struct {
-    /* 每通道 APP_VOICE_CARRY_SAMPLES，交织后字节容量翻倍（M/R 各占一个 int16） */
-    int16_t carry[APP_VOICE_CARRY_SAMPLES * 2U];
-    size_t  n; /* 已缓存但还没喂出去的**交织样本**数，稳态 ∈ [0, 2*511] */
+    int16_t carry[APP_VOICE_CARRY_SAMPLES];
+    size_t  n; /* 已缓存但还没喂出去的样本数，稳态 ∈ [0, 511] */
 } voice_carry_t;
 
 void voice_carry_reset(voice_carry_t *c);
 
 /**
- * 追加一帧双路交织样本，返回**现在可以喂的完整 chunk 数**（0 / 1 / 2）。
+ * 追加一帧单声道样本，返回**现在可以喂的完整 chunk 数**（0 / 1 / 2）。
  *
- * `frames` 是每通道样本数（采集帧 320），`chunk` 也是每通道样本数（AFE chunk 512）。
- * 内部按 2× 展开成交织样本：推入 2*frames，按 2*chunk 判断可读帧数。
- *
+ * `n` 是本次追加的样本数（采集帧 320），`chunk` 是 AFE 每帧样本数（"M" 时 160）。
  * 调用方随后循环 { feed(head()) ; consume(chunk) }。返回 2 只在
  * 「上一轮没 consume」或 chunk 很小时出现，正常节奏恒为 0 或 1。
  *
- * `n > 剩余空间` 时丢**最老**的交织样本保住最新的 —— 用户刚说的两个字永远比
+ * `n > 剩余空间` 时丢**最老**的样本保住最新的 —— 用户刚说的两个字永远比
  * 200ms 前的重要；这条分支正常永不触发，触发即说明调用方漏了 consume。
  */
-size_t voice_carry_push(voice_carry_t *c, const int16_t *interleaved2ch, size_t frames, size_t chunk);
+size_t voice_carry_push(voice_carry_t *c, const int16_t *mono, size_t n, size_t chunk);
 
-/** 下一个可喂帧的起始地址（长度 2*chunk，不足时返回 carry 起点，调用方必须先用 push 的返回值判断） */
+/** 下一个可喂帧的起始地址（不足 chunk 时返回 carry 起点，调用方必须先用 push 的返回值判断） */
 const int16_t *voice_carry_head(const voice_carry_t *c);
 
-/** 吃掉 chunk 个**每通道**样本（实际前移 2*chunk 个交织样本） */
+/** 吃掉 chunk 个样本（把剩余样本前移） */
 void voice_carry_consume(voice_carry_t *c, size_t chunk);
 
 #ifdef __cplusplus

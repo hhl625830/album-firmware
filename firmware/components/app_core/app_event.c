@@ -18,9 +18,12 @@
 static const char *TAG = "app_core";
 
 #define APP_EVENT_QUEUE_LEN      32
-/* 上限按「事件 × 域」增长，不是按域数：ui_model 一域就订阅 20 个事件，
- * cand 4 个。按 24 估会刚好用满，后订阅的 photo / ota / pair 静默失败（真机首启实测） */
-#define APP_EVENT_MAX_HANDLERS   64
+/* 上限按「事件 × 域」增长，不是按域数：ui_model 一域就订阅 40 个事件（V1.9 后），
+ * photo 11、cand 4、wifisetup 6，加上 audio/display/net/pair/voice/mqtt/ota，
+ * 已绑定态开机静态订阅实测 72 个 —— 旧上限 64 导致 voice/mqtt/ota 的订阅静默失败
+ * （真机 2026-12-16：handler_table_full id=22/17/11/0，voice 收不到配对/照片就绪）。
+ * 96 = 72 + 24 余量，留给后续域；槽位每个 12B，多出的 32 槽仅 384B .bss。 */
+#define APP_EVENT_MAX_HANDLERS   96
 #define APP_EVENT_DROP_LOG_EVERY 64
 /* 分发任务等队列集的上限：既是喂狗节拍，也是「空闲时多久醒一次」的开销上限 */
 #define APP_EVENT_WDT_POLL_MS    1000

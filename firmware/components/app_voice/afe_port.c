@@ -85,8 +85,15 @@ static int         s_diag_raw_last    = 0;
 #define AFE_NVS_NAMESPACE      "voice"
 #define AFE_NVS_KEY_AEC_PROFILE "aec_prof"
 
-/** AFE 输入格式，取值理由见文件头第一节。**改这一行等于改喂进来的路数** */
-#define AFE_INPUT_FORMAT "MR"
+/**
+ * AFE 输入格式。
+ *
+ * 【2026-12-16 回退到 "M"】曾改为 "MR" + AEC 全双工，真机 coredump 证实
+ * AEC 模式下 WakeNet 推理必 panic（dl_esp32p4_sr_pointwise_conv1d，handle=0x0，
+ * 栈损坏）；旧固件靠 deadline 永久暂停 wakenet 掩盖了它，代价是语音完全唤不醒。
+ * TTS 播报尚未接入、AEC 暂无收益，故回退到 12-10 真机验证过的单声道链路。
+ */
+#define AFE_INPUT_FORMAT "M"
 
 /**
  * AFE 内部任务的核与优先级（只对「会自建任务的版本 / 配置」有效，见 afe_port.h 的实测结论）：
@@ -231,11 +238,10 @@ app_err_t afe_port_init(void)
         return APP_ERR_AFE;
     }
 
-    /* ---- 算法开关：aec + ns + vad + wakenet；se 仍关（只有一路有效麦）---- */
-    cfg->aec_init         = true; /* 回采参考已接通，见文件头两节 */
-    cfg->aec_mode         = AEC_MODE_SR_LOW_COST;
-    cfg->aec_filter_length = (int)s_aec_tuning.filter_length;
-    cfg->aec_nlp_level    = (aec_nlp_level_t)s_aec_tuning.nlp_level;
+    /* ---- 算法开关：ns + vad + wakenet；aec/se 关（回退到单声道，见 AFE_INPUT_FORMAT）----
+     * aec_init 必须 false：真机证明 "MR"+AEC 下 WakeNet 推理踩内存 panic。
+     * aec_tuning 的 NVS/串口调参保留（无副作用），但本配置不启用 AEC。 */
+    cfg->aec_init         = false;
     cfg->se_init          = false; /* 单麦没有波束成形可做 */
     cfg->ns_init          = true;  /* 单通道降噪对远场唤醒有实际收益 */
     cfg->vad_init         = true;  /* 起音/判停的唯一人声判据 */
@@ -271,16 +277,8 @@ app_err_t afe_port_init(void)
              ringbuf_size_before, s_cfg->afe_ringbuf_size,
              (s_cfg->afe_ringbuf_size < ringbuf_size_before) ? 1 : 0);
 
-    /* ⚠️ `afe_config_check()` 在 total_ch_num!=1 且 agc_mode==AFE_AGC_MODE_WEBRTC(0) 时，
-     * 会把 aec_init 直接清零（反汇编 `afe_config_check+0x12..0x144`：先读
-     * `agc_mode(+104)`，为 0 且 `aec_init(+0)` 为真 → 日志 → `sb zero,0(s0)`）。
-     * 本配置 agc_init=false、agc_mode 默认 0，所以必须在 check **之后**把 AEC 四项
-     * 重新钉回 —— 否则 create_from_config 拿到的仍是无 AEC 配置，"MR" 会喂出越界读。
-     * 其它冲突项（se/ns/vad）仍由 check 决定，不在这里覆盖。 */
-    s_cfg->aec_init          = true;
-    s_cfg->aec_mode          = AEC_MODE_SR_LOW_COST;
-    s_cfg->aec_filter_length = (int)s_aec_tuning.filter_length;
-    s_cfg->aec_nlp_level     = (aec_nlp_level_t)s_aec_tuning.nlp_level;
+    /* 单声道配置无需事后重钉 AEC 参数（旧版为 "MR" 重钉四项，是 AEC 状态不一致的
+     * 来源；已随 AEC 回退一并移除）。其余冲突项（se/ns/vad）仍由 check 决定。 */
 
     s_handle = esp_afe_handle_from_config(s_cfg);
     if (s_handle == NULL) {
@@ -309,10 +307,10 @@ app_err_t afe_port_init(void)
     s_pending     = 0U;
     s_wakenet_on  = true; /* afe_config_init 默认已启用 */
 
-    /* 这一条是给「喂进来的路数」兜底的硬断言：carry 只准备了 2 路交织，
-     * 万一 esp-sr 把 "MR" 解析成别的路数，feed 会直接读越界。宁可现在就失败。 */
+    /* 硬断言：单声道配置要求 feed 恰为 1 路。万一 esp-sr 解析出多通道，
+     * feed 会按单声道长度喂入导致读越界。宁可在 init 就失败。 */
     const int ch = s_handle->get_feed_channel_num(s_afe);
-    if (ch != 2 || s_chunk == 0U || s_fetch_chunk == 0U || s_chunk > APP_VOICE_CARRY_SAMPLES) {
+    if (ch != 1 || s_chunk == 0U || s_fetch_chunk == 0U || s_chunk > APP_VOICE_CARRY_SAMPLES) {
         APP_LOGE(TAG, "feed_shape_bad", "format=%s ch=%d chunk=%u fetch_chunk=%u carry=%u",
                  AFE_INPUT_FORMAT, ch, (unsigned)s_chunk, (unsigned)s_fetch_chunk,
                  (unsigned)APP_VOICE_CARRY_SAMPLES);
