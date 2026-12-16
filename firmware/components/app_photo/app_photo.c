@@ -492,6 +492,24 @@ static ce_result_t port_show(void *user, const char *asset_id, uint32_t *revisio
     snprintf(s_cur_asset, sizeof(s_cur_asset), "%s", asset_id);
     *revision = next_revision;
     last_asset_store(asset_id); /* 相纸心智：掉电/重启后还能从上次的画面醒来 */
+
+    /*
+     * 关键通知：上面的 app_state_set_current_asset() 只改了运行态，**ui_model 的
+     * asset 字段仍停在 EV_PHOTO_LOADING 时的空串**（那条事件刚把它清空）。
+     * 不补这一下，app_display 的 post_photo_render_result() 会因为
+     * `snap.asset_id[0] == '\0'` 永远不触发 → cmd_exec 卡在 CE_RENDER 直到
+     * 20s deadline → ack failed + EV_PHOTO_FAIL 弹 12s 故障页；故障页退出后
+     * 才解码出图，用户看到的就是「先说无法解码，几秒后相框又亮了」。
+     *
+     * 缓存命中路径不会发 LOADING，所以旧代码只在**新照片**上必现。
+     * 这里复用 EV_PHOTO_LOADING（语义：asset 已确定、像素还在准备），
+     * 它会 refresh_asset_from_state() 把 asset 填回并把故障页让位。
+     */
+    {
+        app_event_t ev = {0};
+        ev.id = EV_PHOTO_LOADING;
+        (void)app_event_post(&ev);
+    }
     return CE_OK;
 }
 

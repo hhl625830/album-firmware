@@ -444,6 +444,17 @@ void cmd_exec_render_result(cmd_exec_t *ce, uint32_t now_ms, uint32_t revision, 
         emit(ce, CE_SIG_PHOTO_READY);
         ce->state = CE_ACK;
     } else {
-        job_fail(ce, true);
+        /*
+         * 首帧解码失败不再立刻判死刑。实测现场：L1 刚落盘 / PSRAM 抖动时
+         * 第一帧 photo_view_load() 会失败，但 display 已 reset 并在下一帧
+         * 重试同一 revision，几百毫秒后照片就正常亮了。旧逻辑在这时已经
+         * ack failed，云端/小程序显示「无法解码这张照片」，而相框其实亮着——
+         * 用户看到的就是「先说失败、几秒后又显示」。
+         *
+         * 这里只记一次重试，继续留在 CE_RENDER：下一帧成功会走上面的
+         * displayed；真的一直失败，由 cmd_exec_next() 的 20s deadline
+         * 收敛到 failed，不会悬挂。
+         */
+        ce->stat_retries++;
     }
 }

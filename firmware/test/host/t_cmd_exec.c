@@ -414,7 +414,7 @@ int main(void)
                  "2.11 队列空了才回到空闲心跳");
     }
 
-    /* 2b. 显示失败必须以 failed ack 收尾，不能发出 ready 信号 */
+    /* 2b. 首帧显示失败不立刻定论：先重试，到 deadline 仍失败才 failed */
     {
         fake_t f;
         fake_reset(&f);
@@ -428,9 +428,38 @@ int main(void)
 
         uint32_t now = 0;
         run_to_wait(&f, &ce, &now);
-        t_eq_int(f.last_ack_result, CE_ACK_FAILED, "2b.1 解码/渲染失败 ack 标记 failed");
-        t_eq_int(count_signal(&f, CE_SIG_PHOTO_READY), 0, "2b.2 失败不播报照片就绪");
-        t_eq_int(count_signal(&f, CE_SIG_PHOTO_FAIL), 1, "2b.3 失败播报照片错误");
+        t_eq_int(ce.state, CE_RENDER, "2b.1 首帧失败仍留在 RENDER 等待重试");
+        t_eq_int(f.last_ack_result, CE_ACK_IGNORED, "2b.2 首帧失败不立刻 ack");
+        t_eq_int(count_signal(&f, CE_SIG_PHOTO_READY), 0, "2b.3 失败不播报照片就绪");
+
+        step(&f, &ce, CE_JOB_DEADLINE_MS);
+        t_eq_int(f.last_ack_result, CE_ACK_FAILED, "2b.4 到 deadline 仍失败才 ack failed");
+        t_eq_int(count_signal(&f, CE_SIG_PHOTO_FAIL), 1, "2b.5 超时失败播报照片错误");
+    }
+
+    /* 2b2. 首帧失败后下一帧成功：必须报 displayed，不能再报 failed（现场误报回归） */
+    {
+        fake_t f;
+        fake_reset(&f);
+        f.cached = true;
+        cmd_gate_reset();
+        script_one(&f, "cmd-render-flaky", 711, ASSET_A);
+        cmd_exec_ports_t ports = make_ports(&f);
+        cmd_exec_t ce;
+        cmd_exec_init(&ce, &ports);
+
+        step(&f, &ce, 0U); /* poll */
+        step(&f, &ce, 0U); /* show -> RENDER */
+        const uint32_t revision = ce.job.render_revision;
+        cmd_exec_render_result(&ce, 1U, revision, false); /* 首帧瞬时失败 */
+        t_eq_int(ce.state, CE_RENDER, "2b2.1 瞬时失败不结束命令");
+        t_eq_int(f.last_ack_result, CE_ACK_IGNORED, "2b2.2 瞬时失败不 ack");
+        cmd_exec_render_result(&ce, 2U, revision, true);  /* 下一帧成功 */
+        t_eq_int(ce.state, CE_ACK, "2b2.3 重试成功进入 ACK");
+        step(&f, &ce, 2U);
+        t_eq_int(f.last_ack_result, CE_ACK_DISPLAYED, "2b2.4 重试成功 ack displayed");
+        t_eq_int(count_signal(&f, CE_SIG_PHOTO_READY), 1, "2b2.5 重试成功播报就绪");
+        t_eq_int(count_signal(&f, CE_SIG_PHOTO_FAIL), 0, "2b2.6 不再误报失败");
     }
 
     /* 2c. 只接受与当前 show 对应的渲染 revision */
