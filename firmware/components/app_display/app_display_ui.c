@@ -134,6 +134,8 @@ static lv_obj_t *s_wifi_title;
 static lv_obj_t *s_wifi_status;
 /** A10 退出出口：右上角「返回」。几何与 touch 命中共用 ui_wifi_back_rect() */
 static lv_obj_t *s_wifi_back;
+/* V1.9 A8/A13：「再扫一次」按钮（仅扫描态可见，位置由 ui_wifi_retry_rect 决定） */
+static lv_obj_t *s_wifi_retry;
 static lv_obj_t *s_wifi_row[UI_WIFI_LIST_MAX];
 static lv_obj_t *s_wifi_row_label[UI_WIFI_LIST_MAX];
 static char      s_wifi_row_text[UI_WIFI_LIST_MAX][64];
@@ -831,6 +833,27 @@ static void build_wifi(lv_obj_t *scr)
     lv_obj_center(back_label);
     show(s_wifi_back, false);
 
+    /* A8/A13「再扫一次」：文案承诺了「再扫一次或点返回」，就必须真有一个能点的入口。
+     * 几何只从 ui_wifi_retry_rect() 取，touch 用 ui_wifi_retry_hit() 判命中；
+     * 仅在扫描态（frame.wifi_scan）显示，列表 / 密码页同一坐标是列表行 / 键盘。 */
+    const cand_rect_t retry = ui_wifi_retry_rect(SCR_W, SCR_H);
+    s_wifi_retry = lv_obj_create(s_wifi);
+    lv_obj_set_pos(s_wifi_retry, retry.x, retry.y);
+    lv_obj_set_size(s_wifi_retry, retry.w, retry.h);
+    lv_obj_set_style_bg_color(s_wifi_retry, lv_color_hex(COL_BTN), 0);
+    lv_obj_set_style_bg_opa(s_wifi_retry, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_wifi_retry, 0, 0);
+    lv_obj_set_style_radius(s_wifi_retry, 8, 0);
+    lv_obj_set_style_pad_all(s_wifi_retry, 0, 0);
+    lv_obj_set_scrollable(s_wifi_retry, false);
+    lv_obj_set_clickable(s_wifi_retry, false);
+    lv_obj_t *retry_label = lv_label_create(s_wifi_retry);
+    lv_obj_set_style_text_font(retry_label, &ui_font_28, 0);
+    lv_obj_set_style_text_color(retry_label, lv_color_hex(COL_TEXT), 0);
+    lv_label_set_text(retry_label, "再扫一次");
+    lv_obj_center(retry_label);
+    show(s_wifi_retry, false);
+
     /* 12 行 × 28px：y=124..460，底部留 20px；行高 28 > 20 号字，
      * 保证老人看得清、点得到（T36 加命中时按同一行高算）。 */
     for (int i = 0; i < (int)UI_WIFI_LIST_MAX; i++) {
@@ -1150,7 +1173,6 @@ static void apply_bind_qr(void)
 static void apply_wifi(const disp_frame_t *f, const char *title, const char *text,
                        const ui_wifi_list_t *wifi)
 {
-    (void)f;
     const bool password =
         (title != NULL && strstr(title, "密码") != NULL);
     const uint8_t n = (wifi != NULL)
@@ -1189,6 +1211,9 @@ static void apply_wifi(const disp_frame_t *f, const char *title, const char *tex
     /* 能进到这里就说明 f->main == DISP_MAIN_WIFI（disp_policy 对四个 WIFI_*
      * 场景的唯一映射）：SCAN / LIST / PASS / CONNECT 都画返回键，无需本层枚举场景。 */
     show(s_wifi_back, true);
+    /* 「再扫一次」只在扫描态（frame.wifi_scan）出现：列表 / 密码页不画，避免被
+     * 误认成行或键；是否显示由 disp_policy 从 scene 折算，本层不读快照。 */
+    show(s_wifi_retry, f->wifi_scan);
 }
 
 void display_ui_apply(const disp_frame_t *f, const char *title, const char *text,
@@ -1208,6 +1233,7 @@ void display_ui_apply(const disp_frame_t *f, const char *title, const char *text
     show(s_bind_qr, false);
     show(s_wifi, false);
     show(s_wifi_back, false); /* 非覆盖页不残留「返回」（尤其照片页同位置是 Wi-Fi 角标） */
+    show(s_wifi_retry, false); /* 非覆盖页不残留「再扫一次」（屏幕中心不能被按钮占着） */
 
     switch (f->main) {
     case DISP_MAIN_PHOTO:    apply_photo(f, text, px);      break;

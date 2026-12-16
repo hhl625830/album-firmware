@@ -23,6 +23,9 @@ CFLAGS+=(-fsanitize=address,undefined)
 
 INC=(
     -I"$HERE"
+    # stubs/：产品源码（app_wifisetup.c 等）在 host 上编译所需的最小 ESP-IDF 头替身
+    # （esp_timer / esp_heap_caps / esp_log / esp_err）。只有声明，实现由测试文件给。
+    -I"$HERE/stubs"
     -I"$ROOT/firmware/components/app_core/include"
     -I"$ROOT/firmware/components/app_display/include"
     -I"$ROOT/firmware/components/app_net/include"
@@ -36,6 +39,7 @@ INC=(
     -I"$ROOT/firmware/components/app_audio/include"
     -I"$ROOT/firmware/components/app_als/include"
     -I"$ROOT/firmware/components/app_ble/include"
+    -I"$ROOT/firmware/components/app_wifisetup/include"
 )
 
 CORE="$ROOT/firmware/components/app_core"
@@ -50,6 +54,7 @@ VOICE="$ROOT/firmware/components/app_voice"
 AUDIO="$ROOT/firmware/components/app_audio"
 ALS="$ROOT/firmware/components/app_als"
 BLE="$ROOT/firmware/components/app_ble"
+WIFISETUP="$ROOT/firmware/components/app_wifisetup"
 
 OUT="$(mktemp -d)"
 trap 'rm -rf "$OUT"' EXIT
@@ -127,6 +132,11 @@ run t_browse     "$HERE/t_browse.c"
 run t_ui_geom  "$HERE/t_ui_geom.c"  "$CORE/ui_geom.c" "$CORE/cand_layout.c"
 run t_wifi_kbd "$HERE/t_wifi_kbd.c" "$CORE/wifi_kbd.c"
 run t_wifi_flow "$HERE/t_wifi_flow.c" "$CORE/wifi_kbd.c"
+# V1.9 Wi-Fi 覆盖页状态机（V1.9 验收记录 §七 已知边界 1 关闭）：
+# 扫描收敛 / 选网 / 键盘 / 20s 超时 / 认证失败 / apply 失败 / EV_NET_UP 收敛 / cancel。
+# 曾经因为「依赖 esp_timer，host 编不了」整块没测，藏了两个真机主路径死锁：
+# publish 后清 AP 计数导致 select 必败；超时/认证失败后状态卡死导致重试必被拒。
+run t_wifisetup "$HERE/t_wifisetup.c" "$WIFISETUP/app_wifisetup.c" "$CORE/wifi_kbd.c"
 # 配对键盘：少一个数字键 = 含它的码永远输不进去，而这件事发生在拆箱第一天
 run t_keypad "$HERE/t_keypad.c" "$CORE/keypad.c"
 # SoftAP 配网表单：不可信 POST 字节的 URL 解码/长度校验，错了只能等真机配网失败才发现
@@ -147,6 +157,9 @@ run t_voice_sm  "$HERE/t_voice_sm.c"  "$VOICE/voice_sm.c"
 run t_voice_pcm "$HERE/t_voice_pcm.c" "$VOICE/voice_pcm.c" "$AUDIO/audio_pcm.c"
 # 帧节拍期限看门狗：TWDT 只抓「卡死」抓不到「迟到」，±2ms 抖动只能靠假时间戳逐帧穷举
 run t_audio_deadline "$HERE/t_audio_deadline.c" "$AUDIO/audio_deadline.c"
+# 播放侧纯逻辑：单声道→双声道交织、尾帧补零、64 点正弦表（跨帧相位连续）。
+# 错了的表现是「只有一侧响 / 尾帧杂音 / 帧间咔哒」，只能靠 host 逐样本对账
+run t_audio_tone "$HERE/t_audio_tone.c" "$AUDIO/audio_tone.c" "$AUDIO/audio_pcm.c"
 # 光照换算：增益/积分时间换算错了只会表现为「灯一暗就熄屏」，没有崩溃也没有日志
 run t_als_policy "$HERE/t_als_policy.c" "$ALS/als_policy.c"
 # 夜间策略：时钟基线 + 光感迟滞 + 唤醒锁，只靠上板观察无法穷举 30s/5s 门限

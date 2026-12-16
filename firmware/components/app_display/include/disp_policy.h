@@ -195,6 +195,13 @@ typedef struct {
      * 就是这条横条。
      */
     disp_strip_t strip_hint;
+    /**
+     * V1.9 A8/A13：Wi-Fi 覆盖页处于扫描态（SCENE_WIFI_SCAN：搜索中 / 没找到 /
+     * 出问题）。display 据此显示 / 隐藏「再扫一次」按钮；touch 的命中不读帧
+     * （scene + 同一块几何即可），但**必须进 disp_frame_equal()**：从「搜索中」
+     * 变成「没找到」时 text 变了、本字段若漏比，按钮的显隐切换就传不到渲染层。
+     */
+    bool         wifi_scan;
 } disp_frame_t;
 
 /** 环境（硬件与用户设置），不来自事件总线 */

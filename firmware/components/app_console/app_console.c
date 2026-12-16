@@ -9,6 +9,8 @@
  *   search  设备侧检索一句话，把「候选条 + 点选」整条路径跑通（不等麦克风）
  *   mic     麦克风自检：开关与电平。语音链路第一段（ES8389 → I2S → 环形缓冲）
  *           通不通只能看数字，靠「对着设备说话然后猜采到了没」是最贵的验证方式
+ *   spk     扬声器自检：播正弦提示音（audio_out 任务 → I2S TX → ES8389 DAC → PA），
+ *           另含 vol <0..100> / stop / stat。接线上板第一件事就是听 1kHz 响不响
  *   voice   语音链路自检：stat 一次打全「静音四者是否同源」，say 用一句话跑通
  *           上行 → 检索 → 出图整条路（不等麦克风，也不花 ASR 的钱）
  *   tap     合成一次点击：候选条命中与点选取图不用手指也能回归
@@ -308,9 +310,10 @@ static void voice_print_stat(void)
     printf("voice err=%d started=%d muted=%d mic=%s state_muted=%d mic_fault=%d auto_muted=%d\n",
            (int)err, (int)vs.started, (int)vs.muted, vs.mic_enabled ? "on" : "off",
            (int)vs.state_muted, (int)vs.mic_fault, (int)vs.auto_muted);
-    printf("  sm=%s rec=%uB/%ums speech=%ums silent=%ums buf=%u(%s)\n", st,
+    printf("  sm=%s rec=%uB/%ums speech=%ums silent=%ums buf=%u(%s) aec=%s\n", st,
            (unsigned)vs.rec_bytes, (unsigned)vs.rec_ms, (unsigned)vs.speech_ms,
-           (unsigned)vs.silent_ms, (unsigned)vs.buf_cap, vs.buf_ok ? "ok" : "missing");
+           (unsigned)vs.silent_ms, (unsigned)vs.buf_cap, vs.buf_ok ? "ok" : "missing",
+           vs.aec ? "on" : "off");
 
     /* 四者同源判定。这不是"再多打一行"，而是把**这一条**契约变成可执行的自检：
      * 意图（muted）与硬件（mic）必须相反；快照（state_muted）必须等于意图。
@@ -338,6 +341,64 @@ static void voice_print_stat(void)
         printf("  scene=%u net_up=%d paired=%d online=%d\n", (unsigned)sst.scene,
                (int)sst.net_up, (int)net_is_paired(), (int)net_is_online());
     }
+}
+
+/**
+ * spk — 扬声器（DAC 播放）自检。
+ *
+ * 走真实链路：audio_play_tone() → audio_out 任务（核1 prio21）→ BSP audio_dac →
+ * I2S TX → ES8389 DAC → PA(GPIO7)。不是绕过任务直接写 I2S —— 否则测不到 20ms 帧节拍
+ * 与 AEC 同源回采（播放期间麦保持开启，`voice stat` 的 aec=on 可核对）。
+ *
+ * 命令形态：
+ *   spk [freq_hz] [ms]   播放提示音（默认 1000Hz 300ms；阻塞到播完）
+ *   spk vol <0..100>     设音量（播放中立即生效）
+ *   spk stop             叫停当前播放（另一任务/调用路径正在播时才有意义）
+ *   spk stat             打印 DAC 就绪/播放中/音量/麦克风状态
+ */
+static int cmd_spk(int argc, char **argv)
+{
+    if (argc >= 2 && strcmp(argv[1], "stat") == 0) {
+        printf("dac_ready=%d playing=%d vol=%u mic=%s\n", (int)audio_dac_ready(),
+               (int)audio_play_active(), (unsigned)audio_get_volume(),
+               audio_mic_enabled() ? "on" : "off");
+        return 0;
+    }
+    if (argc >= 2 && strcmp(argv[1], "stop") == 0) {
+        const app_err_t err = audio_play_stop();
+        printf("spk stop err=%d playing=%d\n", (int)err, (int)audio_play_active());
+        return (err == APP_OK) ? 0 : 1;
+    }
+    if (argc >= 3 && strcmp(argv[1], "vol") == 0) {
+        const int v = atoi(argv[2]);
+        if (v < 0 || v > 100) {
+            printf("音量 0..100\n");
+            return 1;
+        }
+        const app_err_t err = audio_set_volume((uint8_t)v);
+        printf("vol=%u err=%d\n", (unsigned)audio_get_volume(), (int)err);
+        return (err == APP_OK) ? 0 : 1;
+    }
+
+    int freq = 1000;
+    int ms = 300;
+    if (argc >= 2) {
+        freq = atoi(argv[1]);
+    }
+    if (argc >= 3) {
+        ms = atoi(argv[2]);
+    }
+    if (freq < 1 || freq > (int)APP_AUDIO_TONE_MAX_HZ || ms < 1 || ms > 5000) {
+        printf("用法: spk [freq_hz 1..%u] [ms 1..5000] | spk vol <0..100> | spk stop | spk stat\n",
+               (unsigned)APP_AUDIO_TONE_MAX_HZ);
+        return 1;
+    }
+    printf("播放 %dHz %dms（dac_ready=%d vol=%u）...\n", freq, ms, (int)audio_dac_ready(),
+           (unsigned)audio_get_volume());
+    fflush(stdout);
+    const app_err_t err = audio_play_tone((uint32_t)freq, (uint32_t)ms, 0U);
+    printf("spk err=%d\n", (int)err);
+    return (err == APP_OK) ? 0 : 1;
 }
 
 static int cmd_voice(int argc, char **argv)
@@ -653,6 +714,7 @@ static const esp_console_cmd_t s_cmds[] = {
     { .command = "search", .help = "设备侧检索（等价于说一句话）",    .func = cmd_search },
     { .command = "cands",  .help = "注入 N 张假候选（验证候选条与两态）", .func = cmd_cands },
     { .command = "mic",    .help = "麦克风自检：status/on/off/level", .func = cmd_mic },
+    { .command = "spk",    .help = "扬声器自检：spk [freq] [ms] / vol / stop / stat", .func = cmd_spk },
     { .command = "voice",  .help = "语音链路自检：stat / say <一句话>", .func = cmd_voice },
     { .command = "tap",    .help = "合成一次点击（验证候选条命中）",  .func = cmd_tap },
     { .command = "swipe",  .help = "合成一次滑动（验证翻页）",        .func = cmd_swipe },

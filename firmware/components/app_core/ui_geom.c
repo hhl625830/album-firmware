@@ -58,6 +58,22 @@ cand_rect_t ui_wifi_back_rect(int16_t screen_w, int16_t screen_h)
     return rect_of(badge.x, UI_EDGE_MARGIN, UI_WIFI_BADGE_SIZE, UI_WIFI_BADGE_SIZE);
 }
 
+cand_rect_t ui_wifi_retry_rect(int16_t screen_w, int16_t screen_h)
+{
+    if (screen_w < (int16_t)(UI_WIFI_RETRY_W + 2 * UI_EDGE_MARGIN) ||
+        screen_h < (int16_t)(UI_WIFI_RETRY_Y + UI_WIFI_RETRY_H + UI_EDGE_MARGIN)) {
+        return rect_of(0, 0, 0, 0);
+    }
+    return rect_of((int16_t)((screen_w - UI_WIFI_RETRY_W) / 2),
+                   UI_WIFI_RETRY_Y, UI_WIFI_RETRY_W, UI_WIFI_RETRY_H);
+}
+
+bool ui_wifi_retry_hit(int16_t screen_w, int16_t screen_h, int16_t x, int16_t y)
+{
+    const cand_rect_t r = ui_wifi_retry_rect(screen_w, screen_h);
+    return ui_rect_hit(&r, x, y);
+}
+
 cand_rect_t ui_hint_bar_rect(int16_t screen_w, int16_t screen_h)
 {
     if (screen_h < (int16_t)(UI_HINT_BAR_H + 2 * UI_EDGE_MARGIN)) {

@@ -42,6 +42,9 @@ static esp_timer_handle_t  s_fault_timer = NULL;
 static app_wifi_ap_t      *s_wifi_ap;
 static uint8_t             s_wifi_count;
 static uint8_t             s_wifi_psk_len;
+/* 当前选中的 SSID（V1.9 A9/A12：密码页标题与失败提示都要说出在连哪个、保留的是哪个）。
+ * 写者唯一 = 本文件（EV_WIFI_SELECT 时按同一下标从 s_wifi_ap 取），不跨任务读。 */
+static char                s_wifi_ssid[33];
 
 /** 配网覆盖页期间 EV_PHOTO_READY 只刷新 asset，不许抢场景（Q5 硬约束）。
  *  场景判定复用 app_state.h 的单一真源，不在本文件再枚举 WIFI_*。 */
@@ -168,6 +171,64 @@ static void set_text(const char *title, const char *text)
     set_text_ex(title, text, false);
 }
 
+/* ---------------------------------------------------------------------------
+ * V1.9 A9/A12：密码页 / 失败页文案要带所选 SSID。
+ *
+ * SSID 是外部字节（路由器可下发任意 UTF-8），按容量直接 %.*s 截断可能切在一个
+ * 多字节字符中间 —— 屏上就是方块。这里按容量拷，截断点回退到字符边界。
+ * ------------------------------------------------------------------------- */
+static void wifi_label_join(char *dst, size_t cap, const char *prefix,
+                            const char *ssid, const char *suffix)
+{
+    if (dst == NULL || cap == 0U) {
+        return;
+    }
+    size_t n = 0U;
+    if (prefix != NULL) {
+        for (size_t i = 0U; prefix[i] != '\0' && n + 1U < cap; i++) {
+            dst[n++] = prefix[i];
+        }
+    }
+    if (ssid != NULL) {
+        const size_t suf_len = (suffix != NULL) ? strlen(suffix) : 0U;
+        const size_t budget = (n + suf_len + 1U < cap) ? (cap - 1U - n - suf_len) : 0U;
+        size_t m = 0U;
+        while (ssid[m] != '\0' && m < budget) {
+            m++;
+        }
+        if (ssid[m] != '\0') {
+            /* 被截断且下一字节是续字节（10xxxxxx）→ 最后那个字符只拷了一半，
+             * 回退到它的前导字节之前。 */
+            while (m > 0U && ((uint8_t)ssid[m] & 0xC0U) == 0x80U) {
+                m--;
+                if (((uint8_t)ssid[m] & 0xC0U) != 0x80U) {
+                    break;
+                }
+            }
+        }
+        for (size_t i = 0U; i < m; i++) {
+            dst[n++] = ssid[i];
+        }
+    }
+    if (suffix != NULL) {
+        for (size_t i = 0U; suffix[i] != '\0' && n + 1U < cap; i++) {
+            dst[n++] = suffix[i];
+        }
+    }
+    dst[n] = '\0';
+}
+
+/* 密码页标题（A9：标题必须含 SSID；输入过程中标题同样保留 SSID，
+ * 否则输第一位后 SSID 就消失 —— 用户确认不了自己在给哪个网输密码）。 */
+static void wifi_pass_title(char *dst, size_t cap)
+{
+    if (s_wifi_ssid[0] != '\0') {
+        wifi_label_join(dst, cap, "输入密码 · ", s_wifi_ssid, NULL);
+    } else {
+        wifi_label_join(dst, cap, "输入密码", NULL, NULL);
+    }
+}
+
 static void set_scene(app_scene_id_t scene)
 {
     /* 未绑定期间配对页独占屏幕。
@@ -232,6 +293,7 @@ app_err_t ui_model_init(void)
      * 不阻断开机；result 事件到达时若表为空会退化为 SCAN_FAILED。 */
     s_wifi_count = 0U;
     s_wifi_psk_len = 0U;
+    s_wifi_ssid[0] = '\0';
     if (s_wifi_ap == NULL) {
         s_wifi_ap = heap_caps_calloc(APP_WIFI_SCAN_MAX, sizeof(app_wifi_ap_t),
                                      MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -608,6 +670,14 @@ void ui_model_on_event(const app_event_t *ev, void *ctx)
             APP_LOGW(TAG, "wifi_open_denied", "reason=unpaired");
             break;
         }
+        /* 重扫（「再扫一次」按钮 / 再次点角标）与首次进入共用这里：
+         * 清上一轮的列表条数与目标 SSID。不清的话 display 的 apply_wifi 按
+         * wifi_count>0 判「列表态」，会在搜索提示同时显示旧列表；失败页也会
+         * 带上一轮的 SSID。列表本体在 s_wifi_ap（PSRAM 固定表），无需搬动。 */
+        taskENTER_CRITICAL(&s_lock);
+        s_wifi_count = 0U;
+        taskEXIT_CRITICAL(&s_lock);
+        s_wifi_ssid[0] = '\0';
         set_scene(SCENE_WIFI_SCAN);
         set_text("正在搜索 Wi-Fi", "请稍后");
         break;
@@ -660,9 +730,18 @@ void ui_model_on_event(const app_event_t *ev, void *ctx)
 
     case EV_WIFI_SELECT: {
         if (ev->len > 0U) {
+            const uint8_t idx = ev->p.raw[0];
+            /* 记下所选 SSID（A9 标题要看得见在连哪个 / A12 失败页要说出保留的是哪个）。
+             * 从本层 PSRAM 表按同一下标取：载荷只有下标，不为文案去扩事件契约。 */
+            s_wifi_ssid[0] = '\0';
+            if (s_wifi_ap != NULL && idx < s_wifi_count) {
+                memcpy(s_wifi_ssid, s_wifi_ap[idx].ssid, sizeof(s_wifi_ssid) - 1U);
+            }
             s_wifi_psk_len = 0U;
             set_scene(SCENE_WIFI_PASS);
-            set_text("输入密码", "输完按确定，点返回退出");
+            char title[UI_MODEL_TITLE_MAX];
+            wifi_pass_title(title, sizeof(title));
+            set_text(title, "输完按确定，点返回退出");
         }
         break;
     }
@@ -681,13 +760,15 @@ void ui_model_on_event(const app_event_t *ev, void *ctx)
         } else if (key == WIFI_KEY_ESC) {
             s_wifi_psk_len = 0U;
         }
+        char title[UI_MODEL_TITLE_MAX];
+        wifi_pass_title(title, sizeof(title));
         if (s_wifi_psk_len > 0U) {
             char masked[32];
             snprintf(masked, sizeof(masked), "已输入 %u 位（掩码）", (unsigned)s_wifi_psk_len);
-            set_text("输入密码", masked);
+            set_text(title, masked);
         } else {
             /* 删空一个字符也回到同一句提示：退出出口必须全程可见，不能只在进页瞬间出现。 */
-            set_text("输入密码", "输完按确定，点返回退出");
+            set_text(title, "输完按确定，点返回退出");
         }
         break;
     }
@@ -700,16 +781,32 @@ void ui_model_on_event(const app_event_t *ev, void *ctx)
         s_wifi_psk_len = 0U;
         if (cls == 1U) {
             set_scene(SCENE_WIFI_PASS);
-            set_text("密码可能不对，请重试", "SSID 保留，密码已清空");
+            /* A12：SSID 保留要说出是哪个 —— 只写「SSID 保留」用户并不知道保留的是谁。 */
+            char sub[UI_MODEL_TEXT_MAX];
+            if (s_wifi_ssid[0] != '\0') {
+                wifi_label_join(sub, sizeof(sub), "", s_wifi_ssid, " · 密码已清空，请重新输入");
+            } else {
+                snprintf(sub, sizeof(sub), "%s", "密码已清空，请重新输入");
+            }
+            set_text("密码可能不对，请重试", sub);
         } else {
             set_scene(SCENE_WIFI_LIST);
-            set_text("暂时连不上这个 Wi-Fi", "重试或返回列表");
+            /* A13：超时回列表后出口就是点列表重选 —— 文案必须指向屏上真有的东西。 */
+            char sub[UI_MODEL_TEXT_MAX];
+            if (s_wifi_ssid[0] != '\0') {
+                wifi_label_join(sub, sizeof(sub), "", s_wifi_ssid, " · 点列表重试，或点返回");
+            } else {
+                snprintf(sub, sizeof(sub), "%s", "点列表重试，或点返回");
+            }
+            set_text("暂时连不上这个 Wi-Fi", sub);
         }
         break;
     }
 
     case EV_WIFI_CLOSE: {
         /* 退出覆盖页：有上一张就回照片，否则待机（沿用 EV_VOICE_IDLE 的恢复规则）。 */
+        s_wifi_ssid[0] = '\0';
+        s_wifi_psk_len = 0U;
         refresh_asset_from_state();
         bool has_photo = false;
         taskENTER_CRITICAL(&s_lock);

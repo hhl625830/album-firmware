@@ -238,6 +238,42 @@ int main(void)
         t_eq_int(ui_wifi_back_rect(800, 55).w, 0, "屏高 55 装不下返回键 → 作废");
     }
 
+    /* ================= 5d. V1.9 A8/A13：扫描态「再扫一次」按钮 =================
+     * 只在 SCAN 态出现（此时列表行与键盘都没画）；几何与命中同源。
+     * 与返回键、标题/状态文字区（y<124）互不相交；不能压到键盘起点 y=248。
+     */
+    {
+        const cand_rect_t retry = ui_wifi_retry_rect(W, H);
+        const cand_rect_t back = ui_wifi_back_rect(W, H);
+        t_eq_int(retry.w, UI_WIFI_RETRY_W, "重扫按钮宽 = 240");
+        t_eq_int(retry.h, UI_WIFI_RETRY_H, "重扫按钮高 = 64");
+        t_eq_int(retry.x, (W - UI_WIFI_RETRY_W) / 2, "重扫按钮水平居中");
+        t_eq_int(retry.y, UI_WIFI_RETRY_Y, "重扫按钮 y = 150");
+        t_true(retry.x >= 0 && retry.y >= 0 &&
+               retry.x + retry.w <= W && retry.y + retry.h <= H, "重扫按钮完全在屏内");
+        t_true(!overlap(retry, back), "重扫按钮不与返回键重叠");
+        const cand_rect_t head = { 0, 0, W, 124 };
+        t_true(!overlap(retry, head), "重扫按钮不压标题/状态区（y<124）");
+        const cand_rect_t kbd_top = { 0, 248, W, H - 248 };
+        t_true(!overlap(retry, kbd_top), "重扫按钮不与键盘区（y≥248）相交");
+        t_true(ui_wifi_retry_hit(W, H, (int16_t)(retry.x + retry.w / 2),
+                                 (int16_t)(retry.y + retry.h / 2)), "重扫按钮中心命中");
+        t_true(ui_wifi_retry_hit(W, H, retry.x, retry.y), "左上角（闭）命中");
+        t_true(ui_wifi_retry_hit(W, H, (int16_t)(retry.x + retry.w - 1),
+                                 (int16_t)(retry.y + retry.h - 1)), "右下内侧命中");
+        t_true(!ui_wifi_retry_hit(W, H, (int16_t)(retry.x + retry.w), retry.y),
+               "右边界（开）不命中重扫");
+        t_true(!ui_wifi_retry_hit(W, H, retry.x, (int16_t)(retry.y + retry.h)),
+               "下边界（开）不命中重扫");
+        t_true(!ui_wifi_retry_hit(W, H, 766, 34), "右上角返回键不落入重扫按钮");
+        t_true(!ui_wifi_retry_hit(W, H, 400, 240), "键盘区（y=240）不落入重扫按钮");
+        const cand_rect_t tiny_r = ui_wifi_retry_rect(40, 40);
+        t_eq_int(tiny_r.w, 0, "小屏重扫按钮宽 = 0（不可点）");
+        t_eq_int(tiny_r.h, 0, "小屏重扫按钮高 = 0（不可点）");
+        t_true(!ui_wifi_retry_hit(40, 40, 0, 0), "小屏上点 (0,0) 不命中重扫");
+        t_eq_int(ui_wifi_retry_rect(800, 200).w, 0, "屏高 200 装不下重扫按钮 → 作废");
+    }
+
     /* ================= 6. 极端小屏：宁可不可点，也不要负坐标 ================= */
     {
         const cand_rect_t b1 = ui_mic_badge_rect(40, 40);

@@ -5,6 +5,11 @@
  * 允许调 `afe_*` 的地方。三件事在这里汇合：采集环（app_audio）、AFE（esp-sr）、
  * 状态机与录音缓冲（voice_sm / voice_rec / voice_pcm，全是可 host 测的纯逻辑）。
  *
+ * AEC 全双工（2026-12-16）：播放期间不再关麦。本文件同时读主麦帧与「同一时隙的
+ * 播放参考帧」（`audio_read_frame_aec()`），拼成 "MR" 交织流喂 AFE；DAC close 后的
+ * ADC 重建由 app_audio 做（约 70ms 空窗，期间缺帧由 carry + feed 门控吸收）。
+ * 只有静音与状态机（BUSY/HOLD）才关麦，播放不再改变 `want_mic`。
+ *
  * 本批（T03）边界：**从唤醒一路到「屏上出现那张照片」已经打通** ——
  *   REC_END → 关麦 → EV_SEARCH_START → BUSY → voice_uplink_send()（同步阻塞 ≤6.5s）
  *   → 按结论进 HOLD（有候选等 EV_PHOTO_READY，没找到 6s，没听清/失败 3s）。
@@ -76,9 +81,11 @@ static voice_carry_t s_carry;
 static voice_feed_gate_t s_feed_gate;
 
 /* 热路径缓冲：内部 RAM（PSRAM 的 cache 抖动经不起 20ms 节拍放大）。
- * 只需要单声道这一块 —— 2 路交织的临时缓冲在 app_audio 里（audio_read_frame_mono），
- * 降混策略也只有那一份实现（app_audio/audio_pcm.c）。 */
+ * 单声道主麦 + 同一时隙的 AEC 参考各一块；2 路交织在 feed 前一拍现拼
+ * （voice_aec_interleave，纯逻辑、host 可测），降混策略只有 app_audio 一份实现。 */
 static int16_t s_mono[APP_AUDIO_MONO_SAMPLES];
+static int16_t s_ref[APP_AUDIO_MONO_SAMPLES];
+static int16_t s_feed_frame[APP_AUDIO_MONO_SAMPLES * 2U];
 
 /* 预录尾巴：线性、最老在 [0]、最新在 [n-1]。起音时整段塞进录音缓冲头部 */
 static int16_t s_preroll[APP_VOICE_PREROLL_SAMPLES];
@@ -386,14 +393,16 @@ static void on_afe_frame(const afe_out_t *out, uint32_t now_ms)
  *     完整覆盖：无论 got 真假，feed 失败都走 VFD_HOLD 累加，8 次后必 reset，
  *     不会在无进展的空转里无限循环。
  */
-static void feed_audio(const int16_t *mono, uint32_t now_ms)
+static void feed_audio(const int16_t *mono, const int16_t *ref, uint32_t now_ms)
 {
     const size_t chunk = afe_port_chunk_samples();
     if (chunk == 0U) {
         return;
     }
 
-    size_t ready = voice_carry_push(&s_carry, mono, APP_AUDIO_MONO_SAMPLES, chunk);
+    /* AFE 输入 "MR"：偶数 M / 奇数 R。无播放时 ref 是全零帧，时间基不中断。 */
+    voice_aec_interleave(mono, ref, APP_AUDIO_MONO_SAMPLES, s_feed_frame);
+    size_t ready = voice_carry_push(&s_carry, s_feed_frame, APP_AUDIO_MONO_SAMPLES, chunk);
     while (ready > 0U) {
         const app_err_t feed_ret = afe_port_feed(voice_carry_head(&s_carry));
 
@@ -576,17 +585,19 @@ static void voice_task(void *arg)
 
         /* ---- 麦克风预期状态与实际状态对齐 ----
          * 「预期」只有两个来源：状态机要不要麦（BUSY/HOLD 不要）+ 用户静音。
-         * 这是全工程唯一一处让 audio_mic_enabled() 跟随状态的地方。 */
+         * 播放不再关麦：AEC 需要播放期间的真实麦克风帧，否则播报会被自己拾到。
+         * 这是语音状态机这一侧唯一一处让 audio_mic_enabled() 跟随状态的地方。 */
         const bool want_mic = vsm_mic_wanted(&s_sm) && !s_muted;
         if (want_mic != audio_mic_enabled()) {
             (void)audio_mic_enable(want_mic);
         }
 
-        /* ---- 取一帧（已经是单声道：降混在采集层做，策略只有一份实现） ---- */
+        /* ---- 取一帧：主麦（已降混）+ 同一时隙的播放参考，两路缺一不可 ---- */
         size_t got = 0U;
         const app_err_t aerr =
             audio_mic_enabled()
-                ? audio_read_frame_mono(s_mono, APP_AUDIO_MONO_SAMPLES, &got, APP_AUDIO_FRAME_MS)
+                ? audio_read_frame_aec(s_mono, s_ref, APP_AUDIO_MONO_SAMPLES, &got,
+                                       APP_AUDIO_FRAME_MS)
                 : APP_ERR_INVALID_STATE;
 
         if (aerr != APP_OK || got < APP_AUDIO_MONO_SAMPLES) {
@@ -606,7 +617,7 @@ static void voice_task(void *arg)
 
         /* BUSY / HOLD 不喂 AFE：麦已关，没有可处理的音频 */
         if (vsm_mic_wanted(&s_sm)) {
-            feed_audio(s_mono, now);
+            feed_audio(s_mono, s_ref, now);
         }
     }
 }
@@ -753,6 +764,7 @@ app_err_t voice_status(voice_status_t *out)
     out->auto_muted  = s_auto_muted;
     out->state_muted = have_state ? st.muted : false;
     out->mic_fault   = have_state ? st.mic_fault : false;
+    out->aec         = afe_port_aec_enabled();
     out->buf_ok      = (s_rec_buf != NULL);
     out->buf_cap     = (uint32_t)s_rec_cap;
     out->state       = (uint8_t)s_sm.st;

@@ -63,11 +63,13 @@ extern "C" {
 #define APP_VOICE_PHOTO_WAIT_MS 6000U
 
 /**
- * carry 累加器容量（样本）。必须 ≥ 2 × 最大喂入帧长 + chunk - 1。
+ * carry 累加器容量（**每通道**样本数；carry 本体存的是 M/R 两路交织，字节容量 = 2×本值）。
+ * 必须 ≥ 2 × 最大喂入帧长 + chunk - 1。
  *
- * 实际用到的上界：AFE chunk = 512（16k 单声道 32ms），采集帧 320 样本，
- * 稳态 carry_n ∈ [0, 511]，push 后最多 831 → 喂 1 帧后 ≤ 319、喂 2 帧后 < 320。
- * 2048 是 2.4 倍余量，留的是「将来 chunk 变大」与「某次不 consume 的容错」。
+ * 启用 AEC 后 AFE 输入格式 "MR"，`get_feed_chunksize()` 由 160 变为 512（AEC 帧长，
+ * 见 afe_port.c 的反汇编结论），采集仍是 320 样本/20ms，lcm(320,512)=2560 →
+ * 8 帧进 5 帧出；稳态每通道 carry_n ∈ [0, 511]，push 后最多 831。
+ * 2048 是 2.4 倍余量，留的是「chunk 变大」与「某次不 consume 的容错」。
  */
 #define APP_VOICE_CARRY_SAMPLES 2048U
 
@@ -104,6 +106,7 @@ typedef struct {
     bool     state_muted;  /* app_state.muted：屏上读的那份 */
     bool     mic_fault;    /* app_state.mic_fault：常驻横条"请重启相框" */
     bool     auto_muted;   /* 「因未配对而自动静音」，配对成功后会自动解除 */
+    bool     aec;          /* AFE 实例是否真的开了 AEC（"MR" 回采链路自检） */
     bool     buf_ok;       /* 320KiB 录音缓冲拿到了 */
     uint8_t  state;        /* vsm_state_t（0=IDLE 1=LISTENING 2=RECORDING 3=BUSY 4=HOLD） */
     uint32_t buf_cap;      /* 录音缓冲容量（字节） */

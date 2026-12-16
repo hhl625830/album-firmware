@@ -336,6 +336,11 @@ disp_frame_t disp_policy_resolve(const ui_model_snapshot_t *snap,
     /* 放在最后算：它要读 f.main（BOOT 不画），而 f.main 可能被上面的分支改过 */
     f.strip_hint = strip_of(state, scene, f.main, snap->unbind_hold);
 
+    /* ---------------- Wi-Fi 扫描态按钮 ---------------- */
+    /* 只在 SCAN 页出「再扫一次」：列表 / 密码页同一块坐标是列表行 / 键盘。
+     * 用 scene 而不是 title 文案判断 —— 文案可改，场景枚举是契约。 */
+    f.wifi_scan = (f.main == DISP_MAIN_WIFI && scene == SCENE_WIFI_SCAN);
+
     /* ---------------- 灯与背光 ---------------- */
     f.led = led_of(scene, f.main);
     if (env != NULL && (!env->led_enabled || env->led_force_off)) {
@@ -396,6 +401,8 @@ bool disp_frame_equal(const disp_frame_t *a, const disp_frame_t *b)
            a->led.period_ms == b->led.period_ms &&
            a->backlight == b->backlight &&
            /* 背光等级变化必须触发一次重绘，否则夜间切档停在上一个亮度计划 */
-           a->backlight_pct == b->backlight_pct;
+           a->backlight_pct == b->backlight_pct &&
+           /* 「再扫一次」按钮显隐：搜索中 → 没找到 的切换就靠这一位到渲染层 */
+           a->wifi_scan == b->wifi_scan;
 }
 

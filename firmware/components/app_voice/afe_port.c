@@ -2,7 +2,7 @@
  * afe_port.c — ESP-SR AFE（AFE_SR）封装：建实例、喂帧、取结果、开关 WakeNet
  *
  * ============================================================================
- * 一、输入格式为什么是 "M" 而不是设计稿里写的 "MMNR"（这是本文件最要紧的一段）
+ * 一、输入格式为什么是 "MR"（2026-12-16 起；此前是 "M"）
  * ============================================================================
  *
  * esp-sr 的 input_format 只认三个字母（已从 libesp_audio_front_end.a 的
@@ -14,50 +14,36 @@
  *   N = unknown / unused  （占位，丢弃）
  *
  * 字符串的**每一位对应喂进来的一路交织样本**，长度 = pcm_config.total_ch_num。
- * 也就是说 "MMNR" 表示「你要喂 4 路交织数据：麦、麦、空、回采」。
+ * 反汇编确认解析结果：offset 0=total_ch_num、4=mic_num、8=mic_ids、
+ * 12=ref_num、16=ref_ids。因此 "MR" → total=2、mic=1（下标 0）、ref=1（下标 1），
+ * feed 必须给 2×chunk 个 int16，偶数 M / 奇数 R；1mic 分支保持不变
+ * （分支条件是 `pcm_config.mic_num==1`，不是 total_ch_num）。
  *
- * 我们这条链路上**只有 1 路**，证据链如下（按 app_audio.c 的实际读取顺序核对）：
+ * 回采参考来自**正在写进 I2S TX 的那一份 PCM/tone 数据本身**（不是从 ADC 再采一次），
+ * 由 app_audio 在 `esp_codec_dev_write()` 前按 20ms 时隙存进参考环，audio_in 任务
+ * 取采集帧时按同一时隙取出，voice 侧拼成交织流。无播放时填全零帧，时间基不能断。
  *
- *   1. `audio_mic_enable()` 用 `esp_codec_dev_open(&fs)` 打开，fs.channel = 2；
- *      `fs.channel_mask` 未设置（0）→ `platform/audio_codec_data_i2s.c:250-256`
- *      取 `slot_mask = I2S_STD_SLOT_BOTH`、`active_channel = fs.channel = 2`。
- *      即 I2S 上确实有两个 slot，**这就是 app_audio.h 里「不能用 1 通道」的实测依据**
- *      （单通道打开时只截一半数据，rms 掉 46dB）。
- *
- *   2. 板级的 `adc_channel_labels = "NA,RE,FR,FL"`、`adc_channel_mask = 0x7` 是
- *      **描述性的，没有进驱动**：`dev_audio_codec.c` 里只有 ES7210 的装配宏会读
- *      `adc_channel_mask`（`codec_cfg->mic_selected = base_cfg->adc_channel_mask`），
- *      ES8389 用的是通用宏，从头到尾没碰这个字段。所以那四个名字（NA/RE/FR/FL）
- *      是「板子上这四路接的是什么」的文档，不是「读回来第 i 个样本是哪一路」的契约。
- *
- *   3. `audio_read_frame()` 交出来的是 2 路交织（slot0 在偶数下标、slot1 在奇数下标），
- *      `voice_downmix()` 把它降成 1 路（哪一路是主麦由真机 rms 决定，见 voice_pcm.h），
- *      carry 累加器再把它重排成 `get_feed_chunksize()` 个样本的帧。
- *
- *   4. P0 没有 DAC 通路（`app_audio.c` 的 `audio_play_pcm()` 返回 NOT_SUPPORTED），
- *      所以**根本不存在回采信号**，任何 R 位都是假的。
- *
- * 结论：喂给 AFE 的是 1 路单声道 → "M"。
- *
- * 若照抄 "MMNR" 会怎样（写在这里，是因为它不报错）：
- *   - `afe_config_init("MMNR", ...)` 得到 pcm_config{total=4, mic=2, ref=1}，
- *     `get_feed_channel_num()` 返回 4；1mic/2mic 的选择读的是 `pcm_config.mic_num`
- *     （从 `esp_afe_handle_from_config` 反汇编确认：offset 96 == 1 → esp_afe_sr_1mic，
- *     否则 esp_afe_sr_2mic），于是走 2mic 分支并尝试启用 se（波束成形）；
- *   - `feed()` 会从 carry 的 512 个样本里读 4 × 512 = 2048 个样本 → **读越界 3KB**；
- *   - 表现不是「AEC 无效」而是「一喂就踩内存 / 唤醒率随机」。
- *
- * 将来若接 DAC 做回采（P1-2 唤醒提示音），正确写法是 "MR"：把 audio_read_frame 改成
- * 输出 2 路（M=主麦、R=回采），本文件同时把 aec_init 置 true、ref_num 自动变 1 ——
- * **本文件是唯一改动点**。
+ * 千万别写 "MMNR"：`mic_num` 会变 2 → 走 2mic/se 分支，`feed()` 每次读 4×chunk，
+ * 而 carry 只准备 2×chunk → 越界读 4KB。这不是「AEC 无效」而是「一喂就踩内存」。
  *
  * ============================================================================
- * 二、AEC 为什么不启用
+ * 二、AEC 参数与帧长（反汇编结论，别凭感觉改）
  * ============================================================================
- * AEC 需要一个「正在放什么」的回采参考。P0 的播放接口整体返回 NOT_SUPPORTED
- * （`app_audio.c` 的 audio_play_pcm / audio_play_stop / audio_set_volume 三个都是），
- * 没有回采信号，开了 AEC 只会拿一路全零参考去做回声估计 —— 白烧 CPU，还因为
- * 滤波器把真实人声压掉而降低唤醒率。se（波束成形）同理：单声道没有空间信息。
+ * `esp_afe_sr_1mic.c.obj:afe_init_aec_ns` 在 aec_init=true 时：
+ *   1. 把 feed_frame_size（实例 offset 144）先置 -1；
+ *   2. `aec_get_chunksize()`（libesp_audio_processor.a:esp_aec.c.obj，返回 handle+4）
+ *      得到 AEC 帧长，16kHz 下算得 512；
+ *   3. 因 -1 < 512 且 `512 % -1 == 0`，feed_frame_size 被改成 512 ——
+ *      **开 AEC 后 `get_feed_chunksize()` 从 160 变 512**，这是本文件所有配比记账、
+ *      carry 容量、日志数字的真相来源；
+ *   4. `get_fetch_chunksize()` 仍恒为 512，`get_fetch_channel_num()` 恒为 1。
+ * 于是 feed:fetch 从 3.2:1 变成 1:1；每次喂 2×512 个交织样本，产物仍是 512 个单声道
+ * 样本，`s_pending` 按**每通道**样本记账即可。
+ *
+ * `aec_filter_length=4` 表示滤波器覆盖 4 个 feed chunk（官方 issue #138 的答复），
+ * 16k 下 4×512/16000 = 128ms，覆盖 I2S DMA 队列（6×240 帧≈90ms）+ 声波传播时延；
+ * `AEC_MODE_SR_LOW_COST` 是 esp-sr 头文件对 16k 语音识别的推荐档，内存/CPU 都可控。
+ * se 仍关闭：本板主麦只有一路有效信号，没有空间信息可做波束成形。
  */#include "afe_port.h"
 
 #include <string.h>
@@ -92,7 +78,10 @@ static int         s_diag_raw_last    = 0;
 #define AFE_MODEL_PARTITION "model"
 
 /** AFE 输入格式，取值理由见文件头第一节。**改这一行等于改喂进来的路数** */
-#define AFE_INPUT_FORMAT "M"
+#define AFE_INPUT_FORMAT "MR"
+
+/** AEC 滤波器长度（单位：feed chunk 段数；4×512 samples @16k = 128ms） */
+#define AFE_AEC_FILTER_LENGTH 4
 
 /**
  * AFE 内部任务的核与优先级（只对「会自建任务的版本 / 配置」有效，见 afe_port.h 的实测结论）：
@@ -144,7 +133,7 @@ static const esp_afe_sr_iface_t *s_handle;
 static esp_afe_sr_data_t        *s_afe;
 static afe_config_t             *s_cfg;
 static srmodel_list_t           *s_models;
-static uint32_t                  s_chunk;       /**< get_feed_chunksize()，真机 160 */
+static uint32_t                  s_chunk;       /**< get_feed_chunksize()：M=160，MR+AEC=512（每通道样本） */
 static uint32_t                  s_fetch_chunk; /**< get_fetch_chunksize()，真机 512 */
 static uint32_t                  s_pending;     /**< 已 feed 成功、尚未被 fetch 消费的样本数 */
 static bool                      s_wakenet_on;
@@ -183,11 +172,14 @@ app_err_t afe_port_init(void)
         return APP_ERR_AFE;
     }
 
-    /* ---- 算法开关：只留 ns + vad + wakenet（设计 R1 的缓解措施）---- */
-    cfg->aec_init = false; /* 无回采参考，见文件头第二节 */
-    cfg->se_init  = false; /* 单声道没有波束成形可做 */
-    cfg->ns_init  = true;  /* 单通道降噪对远场唤醒有实际收益 */
-    cfg->vad_init = true;  /* 起音/判停的唯一人声判据 */
+    /* ---- 算法开关：aec + ns + vad + wakenet；se 仍关（只有一路有效麦）---- */
+    cfg->aec_init         = true; /* 回采参考已接通，见文件头两节 */
+    cfg->aec_mode         = AEC_MODE_SR_LOW_COST;
+    cfg->aec_filter_length = AFE_AEC_FILTER_LENGTH;
+    cfg->aec_nlp_level    = AEC_NLP_LEVEL_AGGR;
+    cfg->se_init          = false; /* 单麦没有波束成形可做 */
+    cfg->ns_init          = true;  /* 单通道降噪对远场唤醒有实际收益 */
+    cfg->vad_init         = true;  /* 起音/判停的唯一人声判据 */
 
     cfg->vad_model_name         = NULL; /* NULL = 用 WebRTC VAD，不额外占 PSRAM */
     cfg->vad_mode               = VAD_MODE_1;
@@ -220,6 +212,17 @@ app_err_t afe_port_init(void)
              ringbuf_size_before, s_cfg->afe_ringbuf_size,
              (s_cfg->afe_ringbuf_size < ringbuf_size_before) ? 1 : 0);
 
+    /* ⚠️ `afe_config_check()` 在 total_ch_num!=1 且 agc_mode==AFE_AGC_MODE_WEBRTC(0) 时，
+     * 会把 aec_init 直接清零（反汇编 `afe_config_check+0x12..0x144`：先读
+     * `agc_mode(+104)`，为 0 且 `aec_init(+0)` 为真 → 日志 → `sb zero,0(s0)`）。
+     * 本配置 agc_init=false、agc_mode 默认 0，所以必须在 check **之后**把 AEC 四项
+     * 重新钉回 —— 否则 create_from_config 拿到的仍是无 AEC 配置，"MR" 会喂出越界读。
+     * 其它冲突项（se/ns/vad）仍由 check 决定，不在这里覆盖。 */
+    s_cfg->aec_init          = true;
+    s_cfg->aec_mode          = AEC_MODE_SR_LOW_COST;
+    s_cfg->aec_filter_length = AFE_AEC_FILTER_LENGTH;
+    s_cfg->aec_nlp_level     = AEC_NLP_LEVEL_AGGR;
+
     s_handle = esp_afe_handle_from_config(s_cfg);
     if (s_handle == NULL) {
         APP_LOGE(TAG, "handle_fail", "");
@@ -247,10 +250,10 @@ app_err_t afe_port_init(void)
     s_pending     = 0U;
     s_wakenet_on  = true; /* afe_config_init 默认已启用 */
 
-    /* 这一条是给「喂进来的路数」兜底的硬断言：carry 只准备了单声道，
-     * 万一 esp-sr 把 "M" 解析成多通道，feed 会直接读越界。宁可现在就失败。 */
+    /* 这一条是给「喂进来的路数」兜底的硬断言：carry 只准备了 2 路交织，
+     * 万一 esp-sr 把 "MR" 解析成别的路数，feed 会直接读越界。宁可现在就失败。 */
     const int ch = s_handle->get_feed_channel_num(s_afe);
-    if (ch != 1 || s_chunk == 0U || s_fetch_chunk == 0U || s_chunk > APP_VOICE_CARRY_SAMPLES) {
+    if (ch != 2 || s_chunk == 0U || s_fetch_chunk == 0U || s_chunk > APP_VOICE_CARRY_SAMPLES) {
         APP_LOGE(TAG, "feed_shape_bad", "format=%s ch=%d chunk=%u fetch_chunk=%u carry=%u",
                  AFE_INPUT_FORMAT, ch, (unsigned)s_chunk, (unsigned)s_fetch_chunk,
                  (unsigned)APP_VOICE_CARRY_SAMPLES);
@@ -258,12 +261,20 @@ app_err_t afe_port_init(void)
         return APP_ERR_AFE;
     }
 
-    /* chunk 与 fetch_chunk 一并打印：feed:fetch 配比是判断 AFE 是否会挨饿的第一手证据 */
-    APP_LOGI(TAG, "ready", "format=%s ch=%d chunk=%u fetch_chunk=%u rate=%d wakenet=%s vad_ns=%d aec=%d se=%d",
+    /* chunk 与 fetch_chunk 一并打印：feed:fetch 配比是判断 AFE 是否会挨饿的第一手证据。
+     * aec 参数也进日志：真机若出现「播报时被自己唤醒」，第一件事是核对 filter_len。 */
+    APP_LOGI(TAG, "ready",
+             "format=%s ch=%d chunk=%u fetch_chunk=%u rate=%d wakenet=%s vad_ns=%d aec=%d aec_mode=%d aec_len=%d se=%d",
              AFE_INPUT_FORMAT, ch, (unsigned)s_chunk, (unsigned)s_fetch_chunk,
-             (int)s_handle->get_samp_rate(s_afe), wn_name,
-             (int)(s_cfg->vad_min_noise_ms), (int)(s_cfg->aec_init), (int)(s_cfg->se_init));
+             (int)s_handle->get_samp_rate(s_afe), wn_name, (int)(s_cfg->vad_min_noise_ms),
+             (int)(s_cfg->aec_init), (int)(s_cfg->aec_mode), (int)(s_cfg->aec_filter_length),
+             (int)(s_cfg->se_init));
     return APP_OK;
+}
+
+bool afe_port_aec_enabled(void)
+{
+    return (s_afe != NULL && s_cfg != NULL) ? (bool)s_cfg->aec_init : false;
 }
 
 uint32_t afe_port_chunk_samples(void)
@@ -281,8 +292,9 @@ app_err_t afe_port_feed(const int16_t *pcm)
     }
 
     /* feed() 成功返回写入的字节数（正数），不是 0 —— 见 voice_feed.h 的根因说明。
-     * 真机实测 raw=320（chunk=160 samples × 2 bytes）。原始返回值统一交给纯函数
-     * 翻译，host 可对同一份逻辑注入 raw 做契约测试。 */
+     * 长度口径是「每通道 chunk × 2 bytes」：AEC 开启后 chunk=512 → raw 预期 1024。
+     * 交织帧本身是 2×chunk 个 int16（4096B），别把两者混为一谈。
+     * 原始返回值统一交给纯函数翻译，host 可注入 raw 做契约测试。 */
     const int raw = s_handle->feed(s_afe, pcm);
     const app_err_t err = afe_feed_ret_to_err(raw, s_chunk);
 
@@ -316,8 +328,9 @@ app_err_t afe_port_fetch(afe_out_t *out)
         return APP_ERR_INVALID_ARG;
     }
 
-    /* ===== 配比门控（第 7 轮根因修复）=====
-     * AFE 一次 fetch 消费 fetch_chunk(512) 个样本，一次 feed 只写 chunk(160)。
+    /* ===== 配比门控（第 7 轮根因修复，AEC 开启后配比随之变化）=====
+     * AFE 一次 fetch 消费 fetch_chunk(512) 个样本；一次 feed 写 chunk 个样本
+     * （"M" 时 160 → 3.2:1，"MR"+AEC 时 512 → 1:1）。
      * 没攒够就直接返回 TIMEOUT，不调 fetch —— 否则 AFE 发现 FEED 环不足会报
      * "Ringbuffer of AFE is empty" 并空等，把唯一生产者（本任务）拖死。
      * APP_ERR_TIMEOUT 在这里是「这一轮没有结果」的正常语义，调用方按 got 判断消化。 */

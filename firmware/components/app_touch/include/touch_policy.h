@@ -116,6 +116,15 @@ touch_wifi_action_t touch_policy_wifi_badge(int16_t screen_w, int16_t screen_h,
  */
 bool touch_policy_wifi_back(int16_t screen_w, int16_t screen_h, int16_t x, int16_t y);
 
+/**
+ * Wi-Fi 覆盖页扫描态（app_scene_is_wifi_scan() 判定的那一页）的「再扫一次」是否命中。
+ *
+ * 命中直接复用 ui_wifi_retry_hit()（与 display 摆位同源）。场景闸门在 app_touch：
+ * 只有 app_scene_is_wifi_scan() 为真时才允许把这块坐标解释成重扫 ——
+ * 列表页 / 密码页同一块是列表行 / 键盘，本层不枚举场景，避免重扫被误触。
+ */
+bool touch_policy_wifi_retry(int16_t screen_w, int16_t screen_h, int16_t x, int16_t y);
+
 /** Wi-Fi 扫描列表的行命中：仅返回可见的 12 行下标，不依赖 LVGL 对象。 */
 int16_t touch_policy_wifi_list_row(int16_t screen_w, int16_t screen_h,
                                    int16_t x, int16_t y);

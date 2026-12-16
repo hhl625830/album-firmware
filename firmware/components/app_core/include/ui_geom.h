@@ -85,6 +85,27 @@ cand_rect_t ui_wifi_back_rect(int16_t screen_w, int16_t screen_h);
 bool ui_wifi_back_hit(int16_t screen_w, int16_t screen_h, int16_t x, int16_t y);
 
 /**
+ * Wi-Fi 配网覆盖页扫描态（SCENE_WIFI_SCAN：搜索中 / 没找到 / 出问题）的
+ * 「再扫一次」按钮（240×64，居中，y=150）。
+ *
+ * 为什么必须有这一块：A8/A13 的文案写着「再扫一次或点返回」，如果屏上只有返回，
+ * 用户遇到空列表/失败只能退出重进 —— 文案承诺的出口不能只是话。
+ *
+ * 只属于 SCAN 态：此时列表（y≥124）与键盘（y≥248）都没画，y=150..214 是空的；
+ * 列表页 / 密码页同一坐标是列表行 / 键盘，所以场景闸门必须在 app_touch
+ * （app_scene_is_wifi_scan()），不能只靠坐标。display 用本函数摆控件，
+ * touch 用 ui_wifi_retry_hit() 判命中，同一块矩形不许各写一遍。
+ */
+#define UI_WIFI_RETRY_W 240
+#define UI_WIFI_RETRY_H 64
+#define UI_WIFI_RETRY_Y 150
+
+cand_rect_t ui_wifi_retry_rect(int16_t screen_w, int16_t screen_h);
+
+/** 「再扫一次」命中：半开区间，与 ui_rect_hit 同判据；小屏作废返回 false。 */
+bool ui_wifi_retry_hit(int16_t screen_w, int16_t screen_h, int16_t x, int16_t y);
+
+/**
  * 顶部提示横条矩形（静音 / 麦克风故障）。
  *
  * 宽度 = 屏宽 - 角标 - 3×留白，右边界与角标左边界之间留 12px 空隙，

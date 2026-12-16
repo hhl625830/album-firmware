@@ -139,6 +139,19 @@ static inline bool app_scene_is_wifi_list(app_scene_id_t scene)
     return scene == SCENE_WIFI_LIST;
 }
 
+/**
+ * 是否为扫描态页（SCENE_WIFI_SCAN：搜索中 / 没找到 / 出问题都共用这一页，
+ * 具体文案由 ui_model 的 title/text 区分）。
+ *
+ * 用途：app_touch 只在扫描态把屏幕中部解释成「再扫一次」—— 列表页 / 密码页
+ * 同一坐标是列表行 / 键盘，不能误触发重扫。与 app_scene_is_wifi_list 同一套
+ * 「场景语义归 app_core」的纪律，touch 侧不得自己枚举 SCENE_WIFI_*（门禁检查）。
+ */
+static inline bool app_scene_is_wifi_scan(app_scene_id_t scene)
+{
+    return scene == SCENE_WIFI_SCAN;
+}
+
 static inline bool app_scene_is_wifi_password(app_scene_id_t scene)
 {
     return scene == SCENE_WIFI_PASS;

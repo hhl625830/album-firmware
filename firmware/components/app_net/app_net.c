@@ -691,7 +691,9 @@ app_err_t net_apply_wifi(const char *ssid, const char *psk)
 
     s_prov_done = true;
     (void)app_task_notify(APP_TASK_NET);
-    APP_LOGI(TAG, "wifi_apply_ble", "ssid_len=%u psk_len=%u",
+    /* 日志名不再带 _ble：V1.9 起覆盖页/扫码/SoftAP 都走同一条 net_apply_wifi()，
+     * 「只受理、不宣称成功」语义不变（结果由 STA_DISCONNECTED / GOT_IP 决定）。 */
+    APP_LOGI(TAG, "wifi_apply", "ssid_len=%u psk_len=%u",
              (unsigned)strlen(ssid), (unsigned)psk_len);
     return APP_OK;
 }

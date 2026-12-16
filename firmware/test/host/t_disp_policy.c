@@ -290,7 +290,20 @@ int main(void)
             t_eq_int((long)f.strip_hint, (long)DISP_STRIP_NONE,
                      "WIFI_* 不显示 S4 横条（页面自带标题）");
             t_true(!app_scene_shows_wifi_badge(wifi[i]), "可见性真源：WIFI_* 隐藏");
+            /* A8/A13：「再扫一次」按钮只在 SCAN 页可见（列表/密码页同一坐标是行/键） */
+            t_true(f.wifi_scan == (wifi[i] == SCENE_WIFI_SCAN),
+                   "仅 SCENE_WIFI_SCAN 置 frame.wifi_scan");
         }
+
+        ui_model_snapshot_t s_scan = mk_snap(SCENE_WIFI_SCAN);
+        ui_model_snapshot_t s_list = mk_snap(SCENE_WIFI_LIST);
+        const disp_frame_t fa = disp_policy_resolve(&s_scan, &cold, &env);
+        const disp_frame_t fb = disp_policy_resolve(&s_list, &cold, &env);
+        t_true(fa.wifi_scan && !fb.wifi_scan, "SCAN 显示重扫按钮、LIST 不显示");
+        t_true(!disp_frame_equal(&fa, &fb), "SCAN 与 LIST 帧不等");
+        disp_frame_t fc = fa;
+        fc.wifi_scan = false;
+        t_true(!disp_frame_equal(&fa, &fc), "wifi_scan 位变化必须被帧比较感知");
     }
 
     /* ================= 5. 文字透传 ================= */

@@ -248,6 +248,29 @@ int main(void)
         t_true(!touch_policy_wifi_back(800, 55, 766, 34), "屏高不足返回键不可点");
     }
 
+    /* ================= 7d. A8/A13：扫描态「再扫一次」 =================
+     * 场景闸门（app_scene_is_wifi_scan）在 app_touch；这里只钉坐标判据。 */
+    {
+        t_true(touch_policy_wifi_retry(CAND_PANEL_W, CAND_PANEL_H, 400, 182),
+               "重扫按钮中心命中");
+        t_true(touch_policy_wifi_retry(CAND_PANEL_W, CAND_PANEL_H, 280, 150),
+               "重扫按钮左上角（闭）命中");
+        t_true(touch_policy_wifi_retry(CAND_PANEL_W, CAND_PANEL_H, 519, 213),
+               "重扫按钮右下内侧命中");
+        t_true(!touch_policy_wifi_retry(CAND_PANEL_W, CAND_PANEL_H, 520, 182),
+               "重扫按钮右边界（开）不命中");
+        t_true(!touch_policy_wifi_retry(CAND_PANEL_W, CAND_PANEL_H, 400, 214),
+               "重扫按钮下边界（开）不命中");
+        t_true(!touch_policy_wifi_retry(CAND_PANEL_W, CAND_PANEL_H, 766, 34),
+               "返回键不落入重扫按钮");
+        t_true(!touch_policy_wifi_retry(CAND_PANEL_W, CAND_PANEL_H, 400, 240),
+               "键盘区不落入重扫按钮");
+        t_true(!touch_policy_wifi_retry(CAND_PANEL_W, CAND_PANEL_H, -1, -1),
+               "(-1,-1) 不命中重扫");
+        t_true(!touch_policy_wifi_retry(40, 40, 0, 0), "小屏重扫不可点");
+        t_true(!touch_policy_wifi_retry(800, 200, 400, 182), "屏高不足重扫不可点");
+    }
+
     /* ================= 长按（设备端解绑的唯一入口） ================= */
     {
         const int16_t x = 400;

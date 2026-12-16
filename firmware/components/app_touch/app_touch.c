@@ -219,6 +219,24 @@ app_err_t touch_handle_gesture(int16_t x0, int16_t y0, int16_t x1, int16_t y1)
     }
 
     /* V1.9 T36：Wi-Fi 列表与密码页只接收专用事件，不复用候选条或配对键盘。 */
+    /* A8/A13：扫描态（搜索中 / 没找到 / 出问题）的「再扫一次」出口。
+     * 必须判在列表 / 密码分支之前（它们共用同一块屏幕中部坐标）：
+     * 只有 app_scene_is_wifi_scan() 为真时这里才把 y=150..214 解释成重扫。
+     * 复用 EV_UI_WIFI_OPEN（与点灰标同一条事件：ui_model 清旧列表并回「正在搜索」，
+     * app_wifisetup 重新 begin_scan），不新增事件、不新建状态。 */
+    if (app_scene_is_wifi_scan((app_scene_id_t)st.scene) &&
+        touch_policy_wifi_retry(CAND_PANEL_W, CAND_PANEL_H, x0, y0)) {
+        app_event_t ev = {0};
+        ev.id  = EV_UI_WIFI_OPEN;
+        ev.len = 0;
+        const app_err_t err = app_event_post(&ev);
+        APP_LOGI(TAG, "wifi_retry", "x=%d y=%d err=%d", (int)x0, (int)y0, (int)err);
+        if (err != APP_OK) {
+            APP_LOGW(TAG, "wifi_retry_dropped", "x=%d y=%d", (int)x0, (int)y0);
+        }
+        return APP_OK;
+    }
+
     if (app_scene_is_wifi_list((app_scene_id_t)st.scene)) {
         const int16_t row = touch_policy_wifi_list_row(
             CAND_PANEL_W, CAND_PANEL_H, x0, y0);

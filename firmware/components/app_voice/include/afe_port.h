@@ -39,18 +39,28 @@ typedef struct {
 } afe_out_t;
 
 /**
- * 建 AFE：aec=false / se=false / ns=true / vad=true / wakenet=true。
+ * 建 AFE：输入格式 "MR"（主麦 + 播放参考），aec=true / se=false / ns=true / vad=true /
+ * wakenet=true。AEC 用 SR_LOW_COST（16k 推荐）+ 4×chunk 滤波长度，覆盖约 128ms
+ * 的 I2S DMA + 声音传播时延。
  *
  * 失败返回 APP_ERR_AFE（模型分区缺失、PSRAM 不足、esp-sr 建实例失败都在这里汇总，
  * 具体原因看 ERROR 日志的 `stage=` 字段）。
  */
 app_err_t afe_port_init(void);
 
-/** 每次要喂多少样本（= afe->get_feed_chunksize()）。**不写死 512**：换 esp-sr 版本
- *  或换采样率时这里自动跟随，而 carry 累加器是按它算的 */
+/** AFE 实例是否真的开了 AEC（控制台 `voice stat` 自检用；未 init 时返回 false） */
+bool afe_port_aec_enabled(void);
+
+/** 每次要喂多少**每通道**样本（= afe->get_feed_chunksize()）。开启 AEC 后 16k 下
+ *  由 160 变为 512（AEC 帧长）；`afe_port_feed()` 实际收 2×本值个交织样本。
+ *  **不写死数字**：换 esp-sr 版本时自动跟随，carry 累加器按它算 */
 uint32_t afe_port_chunk_samples(void);
 
-/** 喂一帧（必须是 chunk_samples() 个样本）。每个 feed 对应一次 fetch */
+/**
+ * 喂一帧"MR"交织数据：长度 2×chunk_samples() 个 int16，偶数下标 M、奇数下标 R。
+ * 无播放时 R 必须是全零帧而不是缺帧 —— AEC 需要连续时间基。
+ * 每个 feed 对应一次 fetch。返回 feed 原始字节数 >0 即成功（见 voice_feed.h）。
+ */
 app_err_t afe_port_feed(const int16_t *pcm);
 
 /**

@@ -106,6 +106,13 @@ bool touch_policy_wifi_back(int16_t screen_w, int16_t screen_h, int16_t x, int16
     return ui_wifi_back_hit(screen_w, screen_h, x, y);
 }
 
+bool touch_policy_wifi_retry(int16_t screen_w, int16_t screen_h, int16_t x, int16_t y)
+{
+    /* 场景闸门在 app_touch（app_scene_is_wifi_scan）；这里只判坐标，
+     * 几何与显示共用 ui_wifi_retry_rect()。 */
+    return ui_wifi_retry_hit(screen_w, screen_h, x, y);
+}
+
 int16_t touch_policy_wifi_list_row(int16_t screen_w, int16_t screen_h,
                                    int16_t x, int16_t y)
 {

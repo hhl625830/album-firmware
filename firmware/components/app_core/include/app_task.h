@@ -24,7 +24,7 @@ typedef enum {
     /* 只读 I2S 20ms 帧 → 双通道降单声道 → 推给 voice 任务。**不做 AFE、不做唤醒**：
      * AFE 跑在 APP_TASK_VOICE（prio 19），理由见 app_task.c 文件头「为什么 AFE 不放 audio_in」。 */
     APP_TASK_AUDIO_IN = 0,
-    APP_TASK_AUDIO_OUT,    /* 播放喂 I2S + AEC reference 回灌 */
+    APP_TASK_AUDIO_OUT,    /* 播放喂 I2S；同时把 TX PCM 按 20ms 时隙存为 AEC 回采参考 */
     /* AFE feed/fetch + WakeNet9 + VAD + 语音状态机 + 上行 ASR（v1.1 插入，见 app_task.c）。
      * 插在第 3 位而不是末尾：枚举值必须等于表下标（app_task_check_table 校验），
      * 而表里「同一核内优先级严格递减」正是按这一列排下来的 —— 插到末尾会让 voice 行

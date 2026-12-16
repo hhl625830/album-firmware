@@ -18,7 +18,10 @@
 
 static const char *TAG = "app_wifisetup";
 
-/* 扫描收敛轮询：100ms 一次，仅 SCANNING 期间运行；用 esp_timer 而不是新任务。
+/* WPA2-PSK 口令上限 63 字节（ASCII 可打印）；与 app_ui_model 的掩码计数同一上限。 */
+#define WIFI_PSK_MAX 63U
+
+/* 扫描收敛轮询：100ms 一次，仅 SCANNING/CONNECTING 期间运行；用 esp_timer 而不是新任务。
  * 回调只做 480B 拷贝 + post_ref，不做 IO。 */
 #define WIFI_SCAN_POLL_MS 100U
 
@@ -26,6 +29,7 @@ static esp_timer_handle_t s_poll_timer = NULL;
 
 static void wifi_setup_on_event(const app_event_t *ev, void *ctx);
 static void poll_timer_cb(void *arg);
+static void post_connect_result(uint8_t cls);
 static void publish_result(void);
 static void start_poll(void);
 static void stop_poll(void);
@@ -39,6 +43,9 @@ static char                 s_target_ssid[33];
 static char                 s_psk[65];
 static bool                 s_shift;
 static uint32_t             s_connect_deadline_ms;
+/* ref 槽满时的日志节流计数：100ms 一拍重试，不节流的话槽满 1 秒就刷 10 条。
+ * 只降日志频率，不改重试节奏（每拍仍重试一次）。 */
+static uint8_t              s_ref_busy_ticks;
 
 /** 单任务状态机（后续在 UI/事件任务里调用），状态字段不加锁。 */
 static void set_state(app_wifisetup_state_t st)
@@ -239,7 +246,7 @@ app_err_t app_wifisetup_key(uint8_t key)
         return app_wifisetup_cancel();
     }
     if (key == WIFI_KEY_BKSP) {
-        const size_t n = strnlen(s_psk, sizeof(s_psk) - 1U);
+        const size_t n = strnlen(s_psk, WIFI_PSK_MAX);
         if (n > 0U) {
             s_psk[n - 1U] = '\0';
         }
@@ -248,7 +255,11 @@ app_err_t app_wifisetup_key(uint8_t key)
     if (key == WIFI_KEY_ENTER) {
         const app_err_t err = net_apply_wifi(s_target_ssid, s_psk);
         if (err != APP_OK) {
-            set_state(APP_WIFISETUP_ST_AUTH_FAILED);
+            /* 受理失败（参数/内部状态）：留在密码页并通知 UI，不能静默 ——
+             * 否则用户看到的是「按了确定什么都没发生」，只能出去重进。
+             * 按认证失败类通知：ui_model 会清掩码提示重输，与密码错同一套恢复动作。 */
+            APP_LOGW(TAG, "apply_fail", "err=%d", (int)err);
+            post_connect_result(1U);
             return err;
         }
         set_state(APP_WIFISETUP_ST_CONNECTING);
@@ -261,8 +272,8 @@ app_err_t app_wifisetup_key(uint8_t key)
         if (s_shift && ch >= 'a' && ch <= 'z') {
             ch = (uint8_t)(ch - 'a' + 'A');
         }
-        const size_t n = strnlen(s_psk, sizeof(s_psk) - 1U);
-        if (n < sizeof(s_psk) - 1U) {
+        const size_t n = strnlen(s_psk, WIFI_PSK_MAX);
+        if (n < WIFI_PSK_MAX) {
             s_psk[n] = (char)ch;
             s_psk[n + 1U] = '\0';
         }
@@ -275,12 +286,24 @@ app_err_t app_wifisetup_key(uint8_t key)
 void app_wifisetup_connect_result(uint8_t cls)
 {
     stop_poll();
+    /* 状态必须回到「下一步能重试」的那个状态，不能停在失败态：
+     *   - 认证失败 → PASSWORD（= ui_model 的 SCENE_WIFI_PASS：屏还停在密码页），
+     *     PSK 清空、SSID 保留，用户重输即可再按确定提交（A12）；
+     *   - 超时/DHCP → LIST（= ui_model 的 SCENE_WIFI_LIST：屏回到列表），
+     *     允许点列表重选重试（A13）。
+     * 历史事故：这里置的是 AUTH_FAILED / CONNECT_TIMEOUT，而 select() 只认 LIST、
+     * key() 只认 PASSWORD —— 结果「密码错重输」与「超时重试」两条出路全被状态机自己
+     * 拒掉（APP_ERR_INVALID_STATE），重试永远无效，且与 ui_model 显示的页面不一致。
+     * AUTH_FAILED / CONNECT_TIMEOUT 枚举值保留（ABI 只追加不改），仅作诊断态名。 */
+    memset(s_psk, 0, sizeof(s_psk));
+    s_shift = false;
     if (cls == 1U) {
-        set_state(APP_WIFISETUP_ST_AUTH_FAILED);
-        memset(s_psk, 0, sizeof(s_psk));
+        set_state(APP_WIFISETUP_ST_PASSWORD);
+        APP_LOGW(TAG, "connect_fail", "cls=1 state=password");
         return;
     }
-    set_state(APP_WIFISETUP_ST_CONNECT_TIMEOUT);
+    set_state(APP_WIFISETUP_ST_LIST);
+    APP_LOGW(TAG, "connect_fail", "cls=%u state=list", (unsigned)cls);
 }
 
 const char *app_wifisetup_target_ssid(void)
@@ -320,6 +343,17 @@ static void post_scan_failed(uint8_t cls)
     APP_LOGW(TAG, "scan_failed", "class=%u", (unsigned)cls);
 }
 
+/** 连接结果通知 UI：1=认证失败（留密码页）/ 2=超时（回列表）。 */
+static void post_connect_result(uint8_t cls)
+{
+    app_event_t ev;
+    memset(&ev, 0, sizeof(ev));
+    ev.id = EV_WIFI_CONNECT_RESULT;
+    ev.len = 1U;
+    ev.p.raw[0] = cls;
+    (void)app_event_post(&ev);
+}
+
 /**
  * 把已完成的结果发成句柄事件。列表先走 app_ui_model 的 PSRAM 表；
  * 本组件自己的 480B 表只用于 T36 选网时取 SSID。
@@ -330,8 +364,13 @@ static void publish_result(void)
     case APP_WIFISETUP_ST_LIST: {
         app_ref_t *h = NULL;
         if (app_ref_alloc(sizeof(app_wifi_scan_payload_t), &h) != APP_OK || h == NULL) {
-            /* 槽池满：保持 LIST 与 timer，下一拍重试（不降级成「扫描失败」骗用户）。 */
-            APP_LOGW(TAG, "result_ref_busy", "retry_ms=%u", (unsigned)WIFI_SCAN_POLL_MS);
+            /* 槽池满：保持 LIST 与 timer，下一拍重试（不降级成「扫描失败」骗用户）。
+             * 日志每 10 拍（≈1s）一条：槽满时 100ms 一拍重试，不节流 1 秒刷 10 条。 */
+            if ((s_ref_busy_ticks % 10U) == 0U) {
+                APP_LOGW(TAG, "result_ref_busy", "retry_ms=%u ticks=%u",
+                         (unsigned)WIFI_SCAN_POLL_MS, (unsigned)s_ref_busy_ticks);
+            }
+            s_ref_busy_ticks = (uint8_t)(s_ref_busy_ticks + 1U);
             return;
         }
         const uint8_t n = s_ap_count;
@@ -348,7 +387,13 @@ static void publish_result(void)
             return;
         }
         stop_poll();
-        s_ap_count = 0U; /* 表已交给 ui_model，避免下次进入看到旧列表 */
+        s_ref_busy_ticks = 0U;
+        /* s_ap_count 不清：本组件的 s_aps 表还要供 select() 取 SSID（选网闸门就是
+         * index < s_ap_count）。历史事故：这里曾写 `s_ap_count = 0`（"表已交给
+         * ui_model"），而 UI 读的是 ui_model 自己那份副本 —— 屏上列表照常显示、
+         * 点行也照常切密码页，但 wifisetup_select() 永远返回 INVALID_ARG，状态停在
+         * LIST，后续键盘/确定全被拒，设备永远不会调 net_apply_wifi()。
+         * 下次进入由 begin_scan() 开头清零，不靠这里清。 */
         APP_LOGI(TAG, "result_posted", "count=%u", (unsigned)n);
         break;
     }
@@ -377,11 +422,7 @@ static void poll_timer_cb(void *arg)
         const uint32_t now = (uint32_t)(esp_timer_get_time() / 1000LL);
         if (s_connect_deadline_ms != 0U && (int32_t)(now - s_connect_deadline_ms) >= 0) {
             app_wifisetup_connect_result(2U);
-            app_event_t ev = {0};
-            ev.id = EV_WIFI_CONNECT_RESULT;
-            ev.len = 1;
-            ev.p.raw[0] = 2U;
-            (void)app_event_post(&ev);
+            post_connect_result(2U);
         }
         return;
     }

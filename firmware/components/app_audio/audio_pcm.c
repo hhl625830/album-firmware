@@ -44,3 +44,40 @@ void audio_pcm_downmix(const int16_t *interleaved2ch, size_t frames, uint8_t mod
             break;
     }
 }
+
+void audio_pcm_mono_to_stereo(const int16_t *mono, size_t frames, int16_t *interleaved2ch)
+{
+    if (mono == NULL || interleaved2ch == NULL || frames == 0U) {
+        return;
+    }
+    /* 两个 slot 都给同一个样本：板级只有一路功放/一个喇叭，双声道槽位是 I2S 格式要求，
+     * 不是立体声。留注释是防止以后有人「顺手做个声道分离」——那会让 mono 输入只在一侧响。 */
+    for (size_t i = 0; i < frames; i++) {
+        const int16_t s = mono[i];
+        interleaved2ch[2U * i]       = s;
+        interleaved2ch[2U * i + 1U]  = s;
+    }
+}
+
+size_t audio_pcm_pack_frame_2ch(const int16_t *mono, size_t avail_samples, size_t frame_samples,
+                                int16_t *out_interleaved2ch)
+{
+    if (out_interleaved2ch == NULL || frame_samples == 0U) {
+        return 0U;
+    }
+
+    size_t n = 0U;
+    if (mono != NULL && avail_samples > 0U) {
+        n = (avail_samples < frame_samples) ? avail_samples : frame_samples;
+        for (size_t i = 0; i < n; i++) {
+            const int16_t s = mono[i];
+            out_interleaved2ch[2U * i]      = s;
+            out_interleaved2ch[2U * i + 1U] = s;
+        }
+    }
+    /* 尾帧补零：s_tx_buf 是静态复用的，不补零会把上一帧的尾巴当成这一帧播出去 */
+    for (size_t k = 2U * n; k < 2U * frame_samples; k++) {
+        out_interleaved2ch[k] = 0;
+    }
+    return n;
+}
