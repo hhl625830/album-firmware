@@ -20,15 +20,14 @@
  * 任务）自己写，任何一次抢占都会把 DMA 饿空 → 断音；audio_out 排在所有业务任务之前，
  * 只按 20ms 帧喂数（任务表里这一行本来就冻结着，此前从未创建）。
  *
- * 「AEC 全双工回采」：ES8389 的 mute（reg0x20）与 bias（0x61/0x64/0x03/0x00）是
- * **整芯片级**，而 audio_adc / audio_dac 是同一颗芯片上的两个 BSP 实例。播放期间
- * **不再关麦**：DAC open 只做 bias_on + unmute（与 ADC 已开状态一致），于是麦克风帧
- * 与 I2S TX 播放帧同时存在，AFE 才能拿到真回采参考。关 DAC 会把整芯片重新 mute/standby，
- * 因此播放任务在 close 之后立刻重建 ADC 的 bias/unmute（`mic_restore_after_dac()`），
- * 这段 ~70ms 空窗由 voice 侧 carry + afe reset 门控吸收。
+ * 播放与采集共用 ES8389：mute（reg0x20）与 bias（0x61/0x64/0x03/0x00）是**整芯片级**，
+ * 而 audio_adc / audio_dac 是同一颗芯片上的两个 BSP 实例。播放期间麦克风不关：
+ * DAC open 只做 bias_on + unmute（与 ADC 已开状态一致）。关 DAC 会把整芯片重新
+ * mute/standby，因此播放任务在 close 之后立刻重建 ADC 的 bias/unmute
+ * （`mic_restore_after_dac()`），这段 ~70ms 空窗由 voice 侧 carry + afe reset 门控吸收。
  *
- * 回采的 R 信号是**写进 I2S TX 的那份 PCM 本身**，按 20ms 绝对时隙存进参考环；
- * audio_in 取采集帧时按同一时隙取回，交给 voice 拼成 "MR" 交织帧。无播放时全零。
+ * AEC 参考回采已移除（voice 回退单声道 "M" 后无消费者，2026-12-16）：当年为此留的
+ * s_ring_ref / s_aec_ref 两个 10KB 静态环已删除，腾回 20KB 内部 RAM。
  *
  * 降级：audio_adc 失败 → audio_init 返回错误（录音是主链路）；audio_dac 失败 → 只告警，
  * 麦克风照常用，播放接口返回 APP_ERR_NOT_SUPPORTED。
@@ -145,69 +144,13 @@ static void mic_state_set(audio_mic_state_t st)
  * 结论：代码段 cache miss 不是本链路抖动主因，不 IRAM 化。最坏执行时间（WCET）留待
  * 真机用逻辑分析仪实测（M0 验收），不在此凭估计标注。 */
 static int16_t      s_ring[APP_AUDIO_RING_FRAMES][AUDIO_FRAME_SAMPLES];
-static int16_t      s_ring_ref[APP_AUDIO_RING_FRAMES][APP_AUDIO_MONO_SAMPLES];
 static uint32_t     s_head;
 static uint32_t     s_count;
 static portMUX_TYPE s_mux = portMUX_INITIALIZER_UNLOCKED;
 
-/* ---- AEC 参考环（写者 audio_out，读者 audio_in，按时隙号配对）----
- * 每槽 320 个 int16 = 640B，16 槽共 10KB。放在内部 RAM：实时域读端不能吃 PSRAM cache miss。
- * s_ref_slot[] 是 seqlock 的序号：写端先标 EMPTY、 memcpy 完再写时隙号；读端看到
- * EMPTY 或两次读到的时隙号不一致就当这一槽无效。640B 的 memcpy 不需要关中断。 */
-#define AEC_REF_EMPTY UINT32_MAX
-#define AEC_20MS_SLOT_US (APP_AUDIO_FRAME_MS * 1000U)
-static int16_t      s_aec_ref[APP_AUDIO_AEC_REF_SLOTS][APP_AUDIO_MONO_SAMPLES];
-static volatile uint32_t s_aec_ref_slot[APP_AUDIO_AEC_REF_SLOTS];
-static uint32_t     s_aec_ref_wr;
-
-static uint32_t aec_slot_now(void)
-{
-    return (uint32_t)((uint64_t)esp_timer_get_time() / AEC_20MS_SLOT_US);
-}
-
-/** 播放任务写一帧参考。slot 是生成这一帧时取的时隙号，必须在写 I2S 之前调用 */
-static void aec_ref_put(uint32_t slot, const int16_t *mono)
-{
-    const uint32_t i = s_aec_ref_wr % APP_AUDIO_AEC_REF_SLOTS;
-    s_aec_ref_wr++;
-    s_aec_ref_slot[i] = AEC_REF_EMPTY;
-    memcpy(s_aec_ref[i], mono, APP_AUDIO_MONO_SAMPLES * sizeof(int16_t));
-    s_aec_ref_slot[i] = slot;
-}
-
-/**
- * 采集任务按时隙取回参考：允许当拍或前一拍（两个任务各自 20ms 节拍，边界会差一拍）。
- * 时隙对不上就填零：AEC 要的是连续时间基，绝不能把旧播放帧当"现在正在放的音频"。
- */
-static void aec_ref_take(uint32_t slot, int16_t *out)
-{
-    bool found = false;
-    for (uint32_t k = 0U; k < APP_AUDIO_AEC_REF_SLOTS; k++) {
-        const uint32_t stored = s_aec_ref_slot[k];
-        if (stored == AEC_REF_EMPTY || stored > slot || (slot - stored) > 1U) {
-            continue;
-        }
-        int16_t tmp[APP_AUDIO_MONO_SAMPLES];
-        memcpy(tmp, s_aec_ref[k], sizeof(tmp));
-        if (s_aec_ref_slot[k] != stored) {
-            continue; /* 写端正在改这一槽，下一轮再用 */
-        }
-        memcpy(out, tmp, sizeof(tmp));
-        found = true;
-        break;
-    }
-    if (!found) {
-        memset(out, 0, APP_AUDIO_MONO_SAMPLES * sizeof(int16_t));
-    }
-}
-
-static void aec_ref_reset(void)
-{
-    for (uint32_t i = 0U; i < APP_AUDIO_AEC_REF_SLOTS; i++) {
-        s_aec_ref_slot[i] = AEC_REF_EMPTY;
-    }
-    s_aec_ref_wr = 0U;
-}
+/* 注：AEC 参考回采（s_ring_ref / s_aec_ref 两块 10KB 内部 RAM 静态环）已随语音侧
+ * 回退单声道（"M"）一并移除 —— 采集/播放都不再产出或消费参考帧，留着只白占
+ * 20KB 内部 RAM（2026-12-16 内部 RAM 已紧到 SD 读扇区 DMA 分配失败）。 */
 
 /* ---- 帧节拍期限看门狗 ----
  * TWDT（10s）证明任务「还活着」，这个证明帧「没迟到」。I2S 每 20ms 出一帧，若抖动
@@ -236,15 +179,13 @@ static void ring_reset(void)
     if (s_frame_sem != NULL) {
         (void)xSemaphoreTake(s_frame_sem, 0);
     }
-    /* 关麦期间播放参考必须一起作废：旧时隙的播放帧不能被下次开麦当作"现在正在放" */
-    aec_ref_reset();
 }
 
 /**
- * 推一帧进环（采集 2 路交织 + 同一时隙的 AEC 参考单声道）。
+ * 推一帧进环（采集 2 路交织）。
  * 满了丢最旧的一帧（读端跟不上是读端的问题，不能把整环倒掉）
  */
-static bool ring_push(const int16_t *frame, const int16_t *ref)
+static bool ring_push(const int16_t *frame)
 {
     bool     overflow = false;
     uint32_t tail;
@@ -263,11 +204,6 @@ static bool ring_push(const int16_t *frame, const int16_t *ref)
 
     /* 该槽既不在 head..head+count-1 内，也没有第二个写者会抢（写者只有一个） */
     memcpy(s_ring[tail], frame, APP_AUDIO_FRAME_BYTES_2CH);
-    if (ref != NULL) {
-        memcpy(s_ring_ref[tail], ref, APP_AUDIO_MONO_SAMPLES * sizeof(int16_t));
-    } else {
-        memset(s_ring_ref[tail], 0, APP_AUDIO_MONO_SAMPLES * sizeof(int16_t));
-    }
 
     taskENTER_CRITICAL(&s_mux);
     s_count++;
@@ -314,11 +250,6 @@ static void audio_in_task(void *arg)
         }
         fails = 0;
 
-        /* AEC 回采按绝对 20ms 时隙配对；参考帧取不到（无播放/错位）就全零 */
-        const uint32_t slot = aec_slot_now();
-        int16_t ref[APP_AUDIO_MONO_SAMPLES];
-        aec_ref_take(slot, ref);
-
         /* 帧节拍判定：只在这条「帧确实到了」的路径上喂时间戳 */
         const bool degraded = audio_deadline_observe(&s_deadline, (uint64_t)esp_timer_get_time());
         if (degraded != s_deadline_degraded) {
@@ -331,7 +262,7 @@ static void audio_in_task(void *arg)
             }
         }
 
-        if (ring_push(frame, ref)) {
+        if (ring_push(frame)) {
             /* 溢出是「读端太慢」的唯一直接证据，只在发生的那一帧报一次 */
             app_event_t ev = { .id = EV_AUDIO_OVERFLOW, .len = sizeof(int32_t) };
             ev.p.i32 = (int32_t)APP_AUDIO_RING_FRAMES;
@@ -580,8 +511,8 @@ void audio_deadline_stats(uint32_t *violations, uint32_t *late_count, uint32_t *
     }
 }
 
-/** 从环里原子地取一帧（可选同时取 AEC 参考）。两个输出不得重叠 */
-static app_err_t ring_pop(int16_t *buf, int16_t *ref, uint32_t timeout_ms)
+/** 从环里原子地取一帧（deinterleave 由调用方决定）。 */
+static app_err_t ring_pop(int16_t *buf, uint32_t timeout_ms)
 {
     TickType_t ticks = pdMS_TO_TICKS(timeout_ms);
     for (;;) {
@@ -593,9 +524,6 @@ static app_err_t ring_pop(int16_t *buf, int16_t *ref, uint32_t timeout_ms)
         taskENTER_CRITICAL(&s_mux);
         if (s_count > 0U) {
             memcpy(buf, s_ring[s_head], APP_AUDIO_FRAME_BYTES_2CH);
-            if (ref != NULL) {
-                memcpy(ref, s_ring_ref[s_head], APP_AUDIO_MONO_SAMPLES * sizeof(int16_t));
-            }
             s_head = (s_head + 1U) % APP_AUDIO_RING_FRAMES;
             s_count--;
             ok = true;
@@ -623,7 +551,7 @@ app_err_t audio_read_frame(int16_t *buf, size_t cap_samples, size_t *got_samples
         return APP_ERR_INVALID_STATE;
     }
 
-    const app_err_t err = ring_pop(buf, NULL, timeout_ms);
+    const app_err_t err = ring_pop(buf, timeout_ms);
     if (err != APP_OK) {
         return err;
     }
@@ -651,7 +579,7 @@ app_err_t audio_read_frame_mono(int16_t *buf, size_t cap_samples, size_t *got_sa
         *got_samples = 0;
     }
 
-    const app_err_t err = ring_pop(s_mono_scratch, NULL, timeout_ms);
+    const app_err_t err = ring_pop(s_mono_scratch, timeout_ms);
     if (err != APP_OK) {
         return err;
     }
@@ -661,30 +589,6 @@ app_err_t audio_read_frame_mono(int16_t *buf, size_t cap_samples, size_t *got_sa
      * 这样 voice、控制台、以及以后任何只读单声道的消费者拿到的都是同一份数据。 */
     audio_pcm_downmix(s_mono_scratch, APP_AUDIO_MONO_SAMPLES, (uint8_t)APP_AUDIO_MONO_SLOT, buf);
 
-    if (got_samples != NULL) {
-        *got_samples = APP_AUDIO_MONO_SAMPLES;
-    }
-    return APP_OK;
-}
-
-app_err_t audio_read_frame_aec(int16_t *mono, int16_t *ref, size_t cap_samples, size_t *got_samples,
-                               uint32_t timeout_ms)
-{
-    if (mono == NULL || ref == NULL || mono == ref || cap_samples < APP_AUDIO_MONO_SAMPLES) {
-        return APP_ERR_INVALID_ARG;
-    }
-    if (got_samples != NULL) {
-        *got_samples = 0;
-    }
-    if (s_dev == NULL || s_frame_sem == NULL || s_mic_state != AUDIO_MIC_ON) {
-        return APP_ERR_INVALID_STATE;
-    }
-
-    const app_err_t err = ring_pop(s_mono_scratch, ref, timeout_ms);
-    if (err != APP_OK) {
-        return err;
-    }
-    audio_pcm_downmix(s_mono_scratch, APP_AUDIO_MONO_SAMPLES, (uint8_t)APP_AUDIO_MONO_SLOT, mono);
     if (got_samples != NULL) {
         *got_samples = APP_AUDIO_MONO_SAMPLES;
     }
@@ -795,8 +699,6 @@ app_err_t audio_mic_scan(uint8_t channel, uint32_t duration_ms, uint32_t *rms_ou
 /* 输出帧缓冲 20ms 立体声（640 samples = 1280B）静态放内部 RAM：实时域禁堆，
  * 也不放在 audio_out 任务栈上（4KB 栈要留给 esp_codec_dev 调用链）。 */
 static int16_t s_tx_buf[APP_AUDIO_FRAME_SAMPLES_2CH];
-/** AEC 参考帧 scratch：从即将写进 TX 的双声道帧取主 slot，640B 静态放内部 RAM */
-static int16_t s_tx_ref[APP_AUDIO_MONO_SAMPLES];
 
 static bool play_expired(uint64_t deadline_us)
 {
@@ -817,7 +719,6 @@ static bool mic_restore_after_dac(void)
     }
     const esp_err_t cerr = esp_codec_dev_close(s_dev);
     const app_err_t oerr = mic_hw_open_mono(false);
-    aec_ref_reset(); /* 播放已结束：旧参考时隙不能再被采到 */
     if (cerr != ESP_CODEC_DEV_OK || oerr != APP_OK) {
         APP_LOGE(TAG, "mic_restore_fail", "close=%d open=%d", (int)cerr, (int)oerr);
         mic_state_set(AUDIO_MIC_OFF);
@@ -856,11 +757,6 @@ static app_err_t play_stream(audio_play_src_t src, const int16_t *pcm, size_t sa
                        (APP_AUDIO_FRAME_SAMPLES - n) * APP_AUDIO_CHANNELS * sizeof(int16_t));
             }
         }
-
-        /* AEC 同源回采：存的是「这一帧即将写进 TX 的样本」，不是从喇叭旁再采一次。
-         * 采样率/帧长/时间基与采集帧一致（16k / 20ms / 绝对时隙），AFE 端按 M/R 交织喂。 */
-        audio_pcm_downmix(s_tx_buf, APP_AUDIO_MONO_SAMPLES, (uint8_t)APP_AUDIO_MONO_SLOT0, s_tx_ref);
-        aec_ref_put(aec_slot_now(), s_tx_ref);
 
         /* 写一帧 1280B（20ms）。正常时阻塞在 DMA 上自然按采样率节拍返回；
          * 超时上限 1000ms 是 BSP 的 DEFAULT_WAIT_TIMEOUT，不会无限挂死。 */

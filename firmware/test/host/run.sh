@@ -177,6 +177,9 @@ run t_ble_frag "$HERE/t_ble_frag.c" "$BLE/ble_frag.c"
 run t_cred_body "$HERE/t_cred_body.c" "$BLE/cred_body.c"
 # 首屏三态：未绑定直接出码 / 已绑定绝不显示码。纯内联判据，不链接任何 .c。
 run t_home_scene "$HERE/t_home_scene.c"
+# 主图加载失败的有界重试（2026-12-17 真机 SD DMA OOM →「照片无法显示」）：
+# 纯头文件决策器，host 逐拍推进验「延时到点、可重试/不可重试、次数上限、回绕」。
+run t_photo_retry "$HERE/t_photo_retry.c"
 # feed 失败决策器：真机 FEED 环死锁的回归测试。数学（t_voice_pcm）全绿也漏掉的控制流 bug，
 # 靠注入 [-302,-302,OK] 验证「失败不 consume carry + 连续失败 reset + 成功清零」。
 run t_voice_feed "$HERE/t_voice_feed.c" "$VOICE/voice_feed.c"

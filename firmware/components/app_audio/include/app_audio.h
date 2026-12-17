@@ -33,13 +33,6 @@ extern "C" {
 #define APP_AUDIO_RING_FRAMES    16U
 #define APP_AUDIO_RING_MS        (APP_AUDIO_FRAME_MS * APP_AUDIO_RING_FRAMES)
 
-/**
- * AEC 参考环的时隙数（每个时隙一帧 20ms / 320 样本单声道，共 10KB 内部 RAM）。
- * 播放任务按 20ms 绝对时隙把「正要写进 I2S TX 的那帧」存进来，采集任务按同一时隙取回，
- * 因此 M 与 R 天然同帧长、同时间基；时隙对不上就填零帧（没有播放）。
- */
-#define APP_AUDIO_AEC_REF_SLOTS 16U
-
 /** 采集帧：交织的 2×320 samples = 1280B */
 #define APP_AUDIO_FRAME_SAMPLES_2CH (APP_AUDIO_FRAME_SAMPLES * APP_AUDIO_CHANNELS)
 #define APP_AUDIO_FRAME_BYTES_2CH   (APP_AUDIO_FRAME_SAMPLES_2CH * 2U)
@@ -124,10 +117,9 @@ app_err_t audio_init(void);
  * I2S TX + ES8389 DAC + PA → 按 20ms 帧写 `esp_codec_dev_write` → 尾部补 6 帧静音把
  * I2S TX DMA 队列顶空 → 关 PA / codec 进入 standby。
  *
- * 「AEC 同源回采」：播放任务把每帧送进 I2S TX 前的 PCM/tone 样本按 20ms 时隙存进参考环
- * （`audio_read_frame_aec()` 按同一时隙取回），AFE 以 "MR" 交织帧消费，所以播报时不再
- * 自听自答。ES8389 的 mute/bias 是整芯片级，两个 BSP 实例同时开时由播放任务统一收尾：
+ * ES8389 的 mute/bias 是整芯片级，两个 BSP 实例同时开时由播放任务统一收尾：
  * 关 DAC 后会重建 ADC 的 bias/unmute 状态（约 70ms），这段空窗由 voice 的 carry 吸收。
+ * （AEC 参考回采已随 voice 回退单声道移除，见 app_audio.c 文件头。）
  *
  * 缓冲生命周期：`pcm` 必须在函数返回前保持有效。返回时 audio_out 任务已不再读它 ——
  * 即使超时或被 stop，也是先停下当前帧再返回。
@@ -204,17 +196,6 @@ app_err_t audio_read_frame(int16_t *buf, size_t cap_samples, size_t *got_samples
  */
 app_err_t audio_read_frame_mono(int16_t *buf, size_t cap_samples, size_t *got_samples,
                                 uint32_t timeout_ms);
-
-/**
- * 取一帧 20ms，同时交出**同一时隙**的播放参考（供 AFE "MR" 喂帧）。
- *
- * `mono` 与 `ref` 都至少 APP_AUDIO_MONO_SAMPLES 个样本；两者的时间基由
- * 20ms 绝对时隙号绑定，不靠「两个 FIFO 同时 pop」猜对齐。无播放 / 时隙对不上时
- * `ref` 全零 —— AEC 需要连续参考流，缺帧比全零帧更糟。
- * 两个输出缓冲不得重叠。超时语义同 `audio_read_frame_mono()`。
- */
-app_err_t audio_read_frame_aec(int16_t *mono, int16_t *ref, size_t cap_samples, size_t *got_samples,
-                               uint32_t timeout_ms);
 
 app_err_t audio_mic_enable(bool enable);
 app_err_t audio_set_volume(uint8_t percent);

@@ -28,6 +28,7 @@
 #include "cand_layout.h" /* 候选条几何：决定本页有几格要解缩略图 */
 #include "night_policy.h"
 #include "photo_view.h"
+#include "photo_retry.h"
 #include "icons/default_photo.h"
 
 /* 面板一律由 BSP 的 `display_lcd` 设备描述（800x480 RGB565、PCLK/DE/HS/VS 与 16 根数据线
@@ -60,6 +61,8 @@ static int                    s_fb_count;
 static disp_env_t   s_env;
 static disp_frame_t s_last;
 static bool         s_has_last = false;
+/* 主图加载失败的有界重试状态（见 photo_retry.h；真机 SD DMA OOM 的修复） */
+static photo_retry_t s_photo_retry;
 static uint32_t     s_last_asset_revision;
 /* 夜间策略状态：1Hz 节拍更新，与 33ms 帧回调解耦。 */
 static night_policy_t s_night;
@@ -224,6 +227,7 @@ app_err_t display_init(void)
     memset(s_last_asset, 0, sizeof(s_last_asset));
     s_has_last = false;
     s_last_asset_revision = 0U;
+    photo_retry_reset(&s_photo_retry);
     s_env.led_enabled = true;
     s_new_photo_hint = false;
     (void)app_event_subscribe(EV_NEW_PHOTO_HINT, on_new_photo_hint, NULL);
@@ -342,6 +346,7 @@ void display_tick(void)
     if (app_state_get(&st) != APP_OK) {
         return;
     }
+    const uint32_t now_ms = app_core_uptime_ms();
 
     /* 挑选态超时：本函数是系统里唯一的周期节拍（30fps），闲置回收只能挂在这里。
      * 放在读环境之前 —— 本帧要画的是「超时退出之后」的样子。
@@ -403,7 +408,11 @@ void display_tick(void)
      * 字段会因为「某格多了张图」而变化。 */
     const bool thumbs_due = f.show_strip && photo_view_thumb_due();
 
-    if (same_frame && same_text && same_asset && same_asset_revision && !thumbs_due) {
+    /* 瞬时加载失败后到了重试时刻：绕过节流提前返回，否则 READY 无像素会永远停在
+     * 「照片无法显示」（失败那拍没有渲染新帧，帧却已记进 s_last，靠这个标志唤醒）。 */
+    const bool photo_retry_due = photo_retry_is_due(&s_photo_retry, now_ms);
+    if (same_frame && same_text && same_asset && same_asset_revision && !thumbs_due &&
+        !photo_retry_due) {
         return; /* 30fps 循环里绝大多数时候什么都不用做 */
     }
 
@@ -477,8 +486,18 @@ void display_tick(void)
             const app_err_t derr = photo_view_load(snap.asset_id, &main_px);
             if (derr == APP_OK) {
                 set.photo = &main_px;
+                photo_retry_reset(&s_photo_retry);
             } else {
                 APP_LOGW(TAG, "photo_unavailable", "asset=%.8s err=%d", snap.asset_id, (int)derr);
+                if (photo_retry_on_fail(&s_photo_retry, (int)derr, now_ms)) {
+                    /* 瞬时失败（SD 读扇区 DMA 分配不到 / PSRAM 暂缺 / 文件暂时不可读）：
+                     * 不画「照片无法显示」，也不覆盖上一帧 —— 保持原画面，到点再来。
+                     * 真机 2026-12-17：回到照片页的那一帧 sdmmc allocate_dma_buf OOM
+                     * → cfs_read err=-103 → 旧实现把屏永久钉在「照片无法显示」。 */
+                    photo_view_reset();
+                    return;
+                }
+                /* 解码失败（图本身坏）或重试用尽：走终态「照片无法显示」 */
                 main_decode_failed = true;
             }
         }
@@ -486,6 +505,7 @@ void display_tick(void)
         /* 没有照片 / 还在下载：忘掉当前 asset。下次同一张回来时会重新解一次，
          * 但这正是「缓存被淘汰后又能显示」所必需的。 */
         photo_view_reset();
+        photo_retry_reset(&s_photo_retry);
     }
 
     /*
